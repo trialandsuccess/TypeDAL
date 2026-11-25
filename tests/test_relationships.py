@@ -146,6 +146,7 @@ class TaggableMixin:
 
 @db.define()
 class Role(TypedTable, TaggableMixin):
+    gid = TypedField(str, default=uuid4)
     name: str
     users = relationship(list["User"], lambda self, other: other.roles.contains(self.id))
 
@@ -588,10 +589,14 @@ def test_condition_and_counts_match_combined_condition():
         combined_page = combined.paginate(limit=1)
         additional_page = additional.paginate(limit=1)
         assert combined_page.as_list() == additional_page.as_list()
-        assert (additional.count(), additional_page.pagination["total_items"]) == (
-            combined.count(),
-            combined_page.pagination["total_items"],
-        ) == (3, 2)
+        assert (
+            (additional.count(), additional_page.pagination["total_items"])
+            == (
+                combined.count(),
+                combined_page.pagination["total_items"],
+            )
+            == (3, 2)
+        )
         assert additional.count(distinct=Parent.id) == combined.count(distinct=Parent.id) == 2
         assert additional_page.pagination["total_pages"] == combined_page.pagination["total_pages"] == 2
 

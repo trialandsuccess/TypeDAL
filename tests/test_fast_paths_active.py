@@ -1,0 +1,51 @@
+"""Verify that every fast path activates on an unmodified PyDAL adapter instead of silently falling back."""
+
+import typing as t
+
+import pytest
+
+from pydal.objects import Row
+
+from src.typedal import TypeDAL, TypedTable, parsing, tables
+from src.typedal.caching import _dependency_probe_sql
+from src.typedal.helpers import _stock_select, plain_rows
+
+
+
+class CanaryThing(TypedTable):
+    name: str
+    amount: int
+
+
+@pytest.fixture
+def cdb(db_cached: TypeDAL) -> t.Any:
+    db_cached.define(CanaryThing)
+    db_cached.commit()
+    return db_cached
+
+
+def test_fast_paths_are_active_on_stock_adapters(
+    cdb: t.Any, statements: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statements.clear()
+    rows = CanaryThing.bulk_insert([{"name": f"n{i}", "amount": i} for i in range(5)])
+    inserts = [s for s in statements if s.startswith("INSERT")]
+    assert len(rows) == 5
+    assert len(inserts) == 1 and " RETURNING " in inserts[0]
+
+    # check that the select calls `_column_plan` because both parsers return the same rows
+    planned: list[int] = []
+    plan = parsing._column_plan
+    monkeypatch.setattr(parsing, "_column_plan", lambda *a: planned.append(1) or plan(*a))
+    selected = cdb(cdb.canary_thing).select()
+    assert planned
+
+    selection = cdb(cdb.canary_thing)
+    assert _stock_select(selection, cdb._adapter, {})
+    assert plain_rows(selection)
+
+    assert _dependency_probe_sql(cdb, "canary_thing") is not None
+    assert "canary_thing" in vars(cdb)["_typedal_dependency_probes"]
+
+    assert tables.stock_hydration(CanaryThing)
+    assert type(selected[0]) is Row and tables._plain_storage(selected[0].__dict__)
