@@ -307,6 +307,8 @@ _SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all
 
 def plain_rows(selection: t.Any) -> bool:
     """Whether this Set selects with pydal's own code and classes, so `first_column` gives what its Rows would."""
+    from .parsing import fast_parse
+
     db = selection.db
     adapter = db._adapter
     return (
@@ -315,9 +317,11 @@ def plain_rows(selection: t.Any) -> bool:
         and type(selection).select is PydalSet.select
         and "select" not in vars(selection)
         and type(adapter).__module__.startswith("pydal.adapters.")
+        and type(adapter).parse is BaseAdapter.parse
+        and getattr(adapter.parse, "__func__", None) in (BaseAdapter.parse, fast_parse)  # fast_parse: TypeDAL's own
         and all(
             getattr(getattr(adapter, name), "__func__", None) is getattr(BaseAdapter, name)
-            for name in ("parse", "_parse", "parse_value", "_parse_expand_colnames")
+            for name in ("_parse", "parse_value", "_parse_expand_colnames")
         )
         and not any(name in vars(adapter) for name in _SELECT_PATH)
     )
