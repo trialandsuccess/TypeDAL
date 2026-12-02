@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
-from collections import defaultdict
 import types
 import typing as t
+from collections import defaultdict
 
 from pydal.adapters.base import BaseAdapter, SQLAdapter
 from pydal.objects import Row
@@ -217,4 +217,4 @@ def install_parse(adapter: BaseAdapter) -> None:
         return
     if any(getattr(cls, name, None) is not stock for name, stock in _STOCK_METHODS.items()):
         return
-    adapter.parse = types.MethodType(fast_parse, adapter)
+    adapter.parse = types.MethodType(fast_parse, adapter)  # ty: ignore[invalid-assignment]
