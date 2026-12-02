@@ -17,6 +17,7 @@ from pydal import DAL
 from pydal.adapters.base import BaseAdapter
 from pydal.objects import Set as PydalSet
 
+from .parsing import fast_parse
 from .types import AnyDict, Expression, Field, Row, Rows, Table, Template
 
 try:
@@ -307,8 +308,6 @@ _SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all
 
 def plain_rows(selection: t.Any) -> bool:
     """Whether this Set selects with pydal's own code and classes, so `first_column` gives what its Rows would."""
-    from .parsing import fast_parse
-
     db = selection.db
     adapter = db._adapter
     return (

@@ -10,7 +10,7 @@ import typing as t
 from pathlib import Path
 
 import pytest
-from pydal.helpers.classes import ExecutionHandler
+from pydal.helpers.classes import TimingHandler
 
 from src.typedal import TypeDAL, TypedTable
 from src.typedal.caching import (
@@ -18,6 +18,7 @@ from src.typedal.caching import (
     AfterUpdateCacheHook,
     BeforeDeleteCacheHook,
     cache_models,
+    _dependency_probe_sql,
     has_cache_dependencies,
 )
 
@@ -30,20 +31,21 @@ class ProbePet(TypedTable):
     name: str
 
 
-class Recorder(ExecutionHandler):
-    """Records every statement that passes through PyDAL's execution handlers."""
+@pytest.fixture(autouse=True)
+def recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record statements on `db.statements` through TypeDAL's own timing handler (an extra handler stops batching)."""
+    original = TimingHandler.before_execute
 
-    def before_execute(self, command: str) -> None:
+    def before_execute(self: t.Any, command: str) -> None:
         getattr(self.adapter.db, "statements", []).append(command)
+        original(self, command)
 
-
-class RecordingDAL(TypeDAL):
-    execution_handlers = [*TypeDAL.execution_handlers, Recorder]
+    monkeypatch.setattr(TimingHandler, "before_execute", before_execute)
 
 
 @pytest.fixture
 def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path, cls=RecordingDAL, enable_typedal_caching=True)
+    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
     try:
         db.define(ProbePet)
         for name in ("a", "b", "c"):
@@ -102,12 +104,19 @@ def test_writes_with_cache_entries_invalidate(pdb: t.Any) -> None:
     assert names() == ["a", "b", "c", "d"]
 
 
-def test_probe_sql_is_reused_per_table(pdb: t.Any) -> None:
+def test_probe_is_built_per_call_through_db_where(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    original = TypeDAL.where
+
+    def where(self: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TypeDAL, "where", where)
     has_cache_dependencies(pdb, "probe_pet")
-    probes = pdb.__dict__["_typedal_dependency_probes"]
-    first = probes["probe_pet"]
+    first = len(calls)
     has_cache_dependencies(pdb, "probe_pet")
-    assert probes["probe_pet"] is first
+    assert first and len(calls) == 2 * first  # a `where` override sees every probe, as on the regular path
 
 
 @pytest.mark.parametrize("which", ["cache", "dependency"])
@@ -233,7 +242,7 @@ def test_read_committed_race_is_unchanged(pdb: t.Any, writer: Writer, command: s
     writer.send("commit")
     pdb.commit()
     # known limitation (also before the probe): a reader caching before the writer commits keeps a stale entry;
-    # with the probe that window starts one statement earlier (accepted, DECISIONS row 1)
+    # with the probe that window starts one statement earlier (accepted)
     assert names() == ["a", "b", "c"]
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == list(after)
 
@@ -270,3 +279,12 @@ def test_a_failing_probe_raises(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(pdb._adapter, "fetchall", broken)
     with pytest.raises(RuntimeError, match="fetch failed"):
         ProbePet.insert(name="d")
+
+
+def test_an_after_delete_hook_on_the_cache_table_disables_the_probe(pdb: t.Any) -> None:
+    cache_table = cache_models(pdb)[0]._table
+    cache_table._after_delete.append(lambda s: None)
+    try:
+        assert _dependency_probe_sql(pdb, "probe_pet") is None  # every invalidation runs its delete, as before
+    finally:
+        cache_table._after_delete.pop()

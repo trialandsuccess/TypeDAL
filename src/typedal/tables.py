@@ -1252,11 +1252,11 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable(id=1)
             MyTable(MyTable.id == 1)
         """
-        if _class_attribute(type(cls), "__getattribute__") is _META_GETATTRIBUTE:
+        if _type_getattribute(type(cls), "__getattribute__") is _META_GETATTRIBUTE:
             # past TableMeta's column lookup (field names can't start with "_"): this runs for every hydrated row
-            ensure = _class_attribute(cls, "_ensure_table_defined")
+            ensure = _type_getattribute(cls, "_ensure_table_defined")
             if getattr(ensure, "__func__", None) is _ENSURE_TABLE and ensure.__self__ is cls:
-                table = _class_attribute(cls, "_table") or ensure()  # what TableMeta's own version does
+                table = _type_getattribute(cls, "_table") or ensure()  # what TableMeta's own version does
             else:
                 table = ensure()  # a model's own version
         else:
@@ -1816,7 +1816,7 @@ def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
 
 
 # plain class attribute lookup, without TableMeta.__getattribute__'s check for a column of that name
-_class_attribute = type.__getattribute__
+_type_getattribute = type.__getattribute__
 # TableMeta's own _ensure_table_defined, as it was at import (see TypedTable.__new__)
 _ENSURE_TABLE = TableMeta._ensure_table_defined
 _META_GETATTRIBUTE = TableMeta.__getattribute__

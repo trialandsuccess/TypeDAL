@@ -202,21 +202,20 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     cache, dependency = cache_models(db)
     cache_table = cache._ensure_table_defined()
     dep_table = dependency._ensure_table_defined()
-    if any(t_._common_filter is not None or db._request_tenant in t_.fields for t_ in (cache_table, dep_table)) or any(
-        hook is not delete_uploaded_files for hook in cache_table._before_delete
+    if (
+        any(t_._common_filter is not None or db._request_tenant in t_.fields for t_ in (cache_table, dep_table))
+        or any(hook is not delete_uploaded_files for hook in cache_table._before_delete)
+        or cache_table._after_delete
     ):
         # filters see other predicates on the regular path, and its cache delete runs these hooks: don't second-guess
         return None
 
-    probes: dict[str, tuple[t.Any, str]] = db.__dict__.setdefault("_typedal_dependency_probes", {})
-    if (cached := probes.get(table)) and cached[0] is dep_table:
-        return cached[1]
-
-    # same shape as the regular path's first statement (cache ids via a dependency subquery), so the same locks
-    related = db(dep_table.table == table)._select(dep_table.entry)
-    sql = str(db(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False))
-    probes[table] = (dep_table, sql)
-    return sql
+    # built per call through db.where, as the regular path's queries are (an override may depend on context);
+    # same shape as its first statement (cache ids via a dependency subquery), so the same locks
+    related = db.where(dep_table.table == table)._select(dep_table.entry)
+    return str(
+        db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
+    )
 
 
 def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:
