@@ -1330,7 +1330,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             return [expression_without_direction if direction.upper() in {"ASC", "DESC"} else orderby]
 
         if isinstance(orderby, Field):
-            return t.cast(list[OrderBy], [orderby])
+            return [orderby]
 
         fields = []
         first = getattr(orderby, "first", None)
