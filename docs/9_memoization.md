@@ -145,6 +145,9 @@ When you call `db.memoize(func, *args, **kwargs)`:
 5. When any tracked row changes, the cache entry is invalidated
 
 The cache is stored in the `typedal_cache` (and `typedal_cache_dependency`) table (same as query-level caching).
+When a table is written to, TypeDAL first checks whether any cached entry depends on that table and skips the
+invalidation delete when nothing is cached for it (see
+[Cache invalidation probing](./10_advanced_apis.md#cache-invalidation-probing)).
 
 ## Disabling Dependency Tracking
 
