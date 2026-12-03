@@ -159,9 +159,11 @@ def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t
         or _custom_handlers(adapter)
         # pydal calls callables right before each insert, and SQL expressions see the rows inserted before them
         or any(callable(value) or isinstance(value, (Expression, Query)) for row in values for _, value in row)
-        or not (values and _plain_table(table, values))  # after the hooks, which may change the table or handlers
+        # fewer than two rows: nothing to batch, and asking the database about the table costs more than it saves
+        or len(values) < 2
+        or not _plain_table(table, values)  # after the hooks, which may change the table or handlers
     ):
-        # a before-insert hook or a value needs pydal's loop: finish exactly as pydal does
+        # a before-insert hook or a value needs pydal's loop, or it is as fast: finish exactly as pydal does
         return _insert_like_pydal(table, data, values)
 
     prefix = f"INSERT INTO {table._rname}"
