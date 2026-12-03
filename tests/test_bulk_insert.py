@@ -130,6 +130,16 @@ def test_batches_of_batch_size_and_one_cache_probe(bdb: t.Any) -> None:
     assert len([s for s in bdb.statements if "typedal_cache_dependency" in s]) == 1
 
 
+def test_a_single_row_uses_pydals_insert(bdb: t.Any) -> None:
+    rows = BulkThing.bulk_insert([{"s": "only", "i": 1}])
+
+    assert [r.s for r in rows] == ["only"]
+    assert len(inserts(bdb)) == 1
+    assert " RETURNING " not in inserts(bdb)[0]  # pydal's own statement
+    # and the database isn't asked whether the table is plain: with one row there is nothing to batch
+    assert not [s for s in bdb.statements if "pg_catalog" in s or "sqlite_master" in s]
+
+
 def test_different_columns_and_empty_rows_split_batches(bdb: t.Any) -> None:
     items: list[dict[str, t.Any]] = [{"s": "a"}, {"s": "b"}, {"i": 1}, {}, {"s": "c"}, {"s": "d"}]
     rows = sorted(BulkThing.bulk_insert(items), key=lambda r: r.id)
