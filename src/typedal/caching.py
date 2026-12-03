@@ -210,11 +210,37 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
         # filters see other predicates on the regular path, and its cache delete runs these hooks: don't second-guess
         return None
 
-    # built per call through db.where, as the regular path's queries are (an override may depend on context);
-    # same shape as its first statement (cache ids via a dependency subquery), so the same locks
+    # with TypeDAL's own `where` and pydal's own select the statement only depends on the two tables: built once
+    remember = _stock_query_building(db)
+    known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
+    if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
+        return found[2]
+
+    # otherwise built per call through db.where, as the regular path's queries are (an override may depend on
+    # context); same shape as its first statement (cache ids via a dependency subquery), so the same locks
     related = db.where(dep_table.table == table)._select(dep_table.entry)
-    return str(
+    sql = str(
         db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
+    )
+    if remember:
+        known[table] = (cache_table, dep_table, sql)
+    return sql
+
+
+# adapter methods the probe's SQL is built with; an instance-level override of any of them is custom
+_SELECT_BUILDING = ("_select", "_select_wcols", "_select_aux")
+
+
+def _stock_query_building(db: "TypeDAL") -> bool:
+    """Whether `db.where(...)._select(...)` gives the same SQL for the same tables every time."""
+    from .core import STOCK_WHERE  # here: core imports this module
+
+    adapter = db._adapter
+    return (
+        type(db).where is STOCK_WHERE
+        and "where" not in vars(db)
+        and type(adapter).__module__.startswith("pydal.adapters.")
+        and not any(name in vars(adapter) for name in _SELECT_BUILDING)
     )
 
 

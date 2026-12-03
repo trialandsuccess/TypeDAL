@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from pydal.helpers.classes import TimingHandler
+from pydal.objects import Set as PydalSet
 
 from src.typedal import TypeDAL, TypedTable
 from src.typedal.caching import (
@@ -19,6 +20,7 @@ from src.typedal.caching import (
     BeforeDeleteCacheHook,
     cache_models,
     _dependency_probe_sql,
+    _stock_query_building,
     has_cache_dependencies,
 )
 
@@ -117,6 +119,66 @@ def test_probe_is_built_per_call_through_db_where(pdb: t.Any, monkeypatch: pytes
     first = len(calls)
     has_cache_dependencies(pdb, "probe_pet")
     assert first and len(calls) == 2 * first  # a `where` override sees every probe, as on the regular path
+
+
+def count_selects_built(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    built: list[int] = []
+    original = PydalSet._select
+    monkeypatch.setattr(PydalSet, "_select", lambda self, *a, **k: built.append(1) or original(self, *a, **k))
+    return built
+
+
+def test_probe_sql_is_built_once_with_stock_query_building(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _stock_query_building(pdb)
+    built = count_selects_built(monkeypatch)
+    vars(pdb)["_typedal_dependency_probes"].clear()  # the inserts of the fixture built it already
+    first = _dependency_probe_sql(pdb, "probe_pet")
+    assert built
+    built.clear()
+    assert _dependency_probe_sql(pdb, "probe_pet") == first
+    assert not built  # remembered
+    assert _dependency_probe_sql(pdb, "other_table") != first  # per table
+    assert built
+
+    # and it still does its job: caching a query makes the probe find it
+    assert not has_cache_dependencies(pdb, "probe_pet")
+    names()
+    assert has_cache_dependencies(pdb, "probe_pet")
+
+
+def test_probe_sql_is_rebuilt_for_other_cache_tables(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = _dependency_probe_sql(pdb, "probe_pet")
+    known = vars(pdb)["_typedal_dependency_probes"]
+    _, dep_table, _ = known["probe_pet"]
+    known["probe_pet"] = (object(), dep_table, "stale")  # as if the cache table was defined again
+    assert _dependency_probe_sql(pdb, "probe_pet") == first
+    assert known["probe_pet"][2] == first
+
+
+@pytest.mark.parametrize("custom", ["subclass", "instance", "adapter"])
+def test_custom_query_building_builds_the_probe_per_call(
+    compat_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: str
+) -> None:
+    class OwnWhere(TypeDAL):
+        def where(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+            return super().where(*args, **kwargs)
+
+    db = make_db(compat_uri, tmp_path, cls=OwnWhere if custom == "subclass" else TypeDAL, enable_typedal_caching=True)
+    try:
+        db.define(ProbePet)
+        if custom == "instance":
+            vars(db)["where"] = db.where
+        elif custom == "adapter":
+            db._adapter._select = db._adapter._select
+        assert not _stock_query_building(db)
+        built = count_selects_built(monkeypatch)
+        first = _dependency_probe_sql(db, "probe_pet")
+        built.clear()
+        assert _dependency_probe_sql(db, "probe_pet") == first
+        assert built  # built again
+        assert "probe_pet" not in vars(db)["_typedal_dependency_probes"]
+    finally:
+        drop_all(db)
 
 
 @pytest.mark.parametrize("which", ["cache", "dependency"])
