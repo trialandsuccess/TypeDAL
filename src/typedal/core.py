@@ -746,6 +746,9 @@ TypeDAL.representers.setdefault("rows_render", default_representer)
 
 # note: these imports exist at the bottom of this file to prevent circular import issues:
 
+# TypeDAL's own `where`, as it was at import: a subclass or patch replacing it is noticed (see caching)
+STOCK_WHERE = TypeDAL.where
+
 from .fields import *  # noqa: E402 F403 # isort: skip ; to fill globals() scope
 from .define import TableDefinitionBuilder  # noqa: E402
 from .rows import TypedRows, TypedSet  # noqa: E402

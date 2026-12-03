@@ -15,7 +15,7 @@ from pydal.objects import Row
 
 from src.typedal import TypedTable, parsing, tables
 from src.typedal.bulk_insert import _can_batch, _plain_table
-from src.typedal.caching import _dependency_probe_sql
+from src.typedal.caching import _dependency_probe_sql, _stock_query_building
 from src.typedal.helpers import plain_rows
 
 from .compat_support import compat_uri, drop_all, make_db  # noqa: F401 - fixture
@@ -66,6 +66,7 @@ def test_fast_paths_are_active_on_stock_adapters(cdb: t.Any, monkeypatch: pytest
 
     # cache invalidation: writes probe first instead of always deleting
     assert _dependency_probe_sql(cdb, "canary_thing") is not None
+    assert _stock_query_building(cdb)  # and its SQL is built once per table
 
     # hydration: TableMeta's lookup is recognised and a selected Row's storage can be copied as it is
     assert type.__getattribute__(type(CanaryThing), "__getattribute__") is tables._META_GETATTRIBUTE
