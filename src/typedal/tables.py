@@ -266,9 +266,14 @@ class TableMeta(type):
         """
         Insert multiple rows, returns a TypedRows set of new instances.
         """
+        from .bulk_insert import bulk_insert_ids
+
         table = self._ensure_table_defined()
         require_permission(self._permissions, "insert")
-        result = table.bulk_insert(items)
+        result = bulk_insert_ids(table, items)
+        if result is None:
+            result = table.bulk_insert(items)
+        # selected again, so values set by the database (defaults, triggers) are there
         return self.where(lambda row: row.id.belongs(result)).collect()
 
     def update_or_insert(
@@ -1247,7 +1252,15 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable(id=1)
             MyTable(MyTable.id == 1)
         """
-        table = cls._ensure_table_defined()
+        if _type_getattribute(type(cls), "__getattribute__") is _META_GETATTRIBUTE:
+            # past TableMeta's column lookup (field names can't start with "_"): this runs for every hydrated row
+            ensure = _type_getattribute(cls, "_ensure_table_defined")
+            if getattr(ensure, "__func__", None) is _ENSURE_TABLE and ensure.__self__ is cls:
+                table = _type_getattribute(cls, "_table") or ensure()  # what TableMeta's own version does
+            else:
+                table = ensure()  # a model's own version
+        else:
+            table = cls._ensure_table_defined()  # a metaclass with its own lookup
         inst = super().__new__(cls)
 
         if isinstance(row_or_id, TypedTable):
@@ -1269,7 +1282,11 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
 
         inst._row = t.cast(Row, row)
 
-        if hasattr(row, "id"):
+        storage = row.__dict__ if type(row) is Row and type(row.__dict__) is dict else None
+        if storage is not None and "id" in storage and _plain_storage(storage):
+            # pydal's own Row whose keys() and row[key] just read row.__dict__
+            inst.__dict__.update(storage)
+        elif hasattr(row, "id"):
             inst.__dict__.update(row)
         else:
             # deal with _extra (and possibly others?)
@@ -1786,6 +1803,31 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
 
 # backwards compat:
 TypedRow = TypedTable
+
+
+def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
+    """Whether a pydal Row with this __dict__ maps each of its keys to storage[key] (as rows from a select do)."""
+    return (
+        "_extra" not in storage  # row[key] would look in _extra first
+        and "keys" not in storage  # dict.update(row) would call this instead of Row.keys
+        and storage.keys().isdisjoint(_ROW_DATA_DESCRIPTORS)
+        and all(type(key) is str for key in storage)  # row[key] looks up str(key)
+    )
+
+
+# plain class attribute lookup, without TableMeta.__getattribute__'s check for a column of that name
+_type_getattribute = type.__getattribute__
+# TableMeta's own _ensure_table_defined, as it was at import (see TypedTable.__new__)
+_ENSURE_TABLE = TableMeta._ensure_table_defined
+_META_GETATTRIBUTE = TableMeta.__getattribute__
+# names a Row's attribute lookup resolves on its class before its own storage (__class__, __dict__, ...)
+_ROW_DATA_DESCRIPTORS = frozenset(
+    name
+    for klass in Row.__mro__
+    for name, found in vars(klass).items()
+    if hasattr(type(found), "__set__") or hasattr(type(found), "__delete__")
+)
+
 
 # note: at the bottom to prevent circular import issues:
 from .fields import TypedField, is_typed_field  # noqa: E402
