@@ -42,6 +42,7 @@ _STOCK_METHODS: dict[str, t.Any] = {
     "_add_operators_to_parsed_row": BaseAdapter._add_operators_to_parsed_row,
     "_add_reference_sets_to_parsed_row": BaseAdapter._add_reference_sets_to_parsed_row,
 }
+_STOCK_PARSE = _STOCK_METHODS["parse"]
 
 
 def _stock(adapter: SQLAdapter) -> bool:
@@ -101,6 +102,13 @@ def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -
 
 def fast_parse(adapter: SQLAdapter, *args: t.Any, **kwargs: t.Any) -> Rows:
     """`SQLAdapter.parse`, with the per-column decisions of `_parse` and `parse_value` taken once."""
+    try:
+        small = len(args[0]) < _PLAN_MIN_ROWS
+    except (IndexError, TypeError):  # rows passed by keyword, or an iterator: _fast_parse sorts those out
+        small = False
+    if small and type(adapter).parse is _STOCK_PARSE:
+        # too few rows to plan for (a select by id): pydal's own parse, without paying for the checks below
+        return t.cast(Rows, _STOCK_PARSE(adapter, *args, **kwargs))
     if not _stock(adapter):
         # parsing was customised after this was installed: what would run without it, called the same way
         return t.cast(Rows, _class_attribute(adapter, "parse")(*args, **kwargs))

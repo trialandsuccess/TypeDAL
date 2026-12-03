@@ -20,7 +20,7 @@ from src.typedal.fields import TextField
 from src.typedal.helpers import plain_rows
 from src.typedal.parsing import fast_parse, install_parse
 
-from .compat_support import compat_uri, drop_all, make_db
+from .compat_support import compat_uri, drop_all, make_db, norm
 
 __all__ = ["compat_uri"]
 
@@ -179,6 +179,24 @@ def test_select_paths_use_fast_parse(db: TypeDAL, monkeypatch: pytest.MonkeyPatc
     planned.clear()
     db(db.thing.name == "full").select()
     assert not planned  # one row: pydal's own loop
+
+
+def test_small_results_skip_the_stock_check(db: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
+    define_everything(db)
+    expected = norm(db(db.thing.name == "full").select())
+    checked: list[int] = []
+    stock = parsing._stock
+    monkeypatch.setattr(parsing, "_stock", lambda adapter: checked.append(1) or stock(adapter))
+
+    assert norm(db(db.thing.name == "full").select()) == expected
+    assert not checked  # one row (a select by id): straight to pydal's parse
+    db(db.thing).select()
+    assert checked  # enough rows to plan for
+
+    # rows passed by keyword are not measured up front and still get pydal's loop
+    fields = [db.thing.id, db.thing.name]
+    by_keyword = db._adapter.parse(rows=[(1, "a")], fields=fields, colnames=[str(f) for f in fields])
+    assert [r.name for r in by_keyword] == ["a"]
 
 
 def test_partial_and_joined_selects(db: TypeDAL) -> None:
