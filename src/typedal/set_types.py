@@ -51,7 +51,7 @@ def key_value(fields: list[Field], values: t.Sequence[UpsertKeyValue]) -> Primar
 
 def match_fields(pairs: t.Iterable[tuple[Field, t.Any]]) -> Query:
     """AND together `field == value` for every pair; there must be at least one."""
-    return t.cast("Query", functools.reduce(operator.and_, (field == value for field, value in pairs)))
+    return functools.reduce(operator.and_, (field == value for field, value in pairs))
 
 
 def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
@@ -61,7 +61,7 @@ def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
         return fields[0].belongs(ids)
     # composite keys (more than one key field) are always tuples, see key_value
     matches = [match_fields(zip(fields, t.cast("tuple[UpsertKeyValue, ...]", key), strict=True)) for key in ids]
-    return t.cast("Query", functools.reduce(operator.or_, matches))
+    return functools.reduce(operator.or_, matches)
 
 
 def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
