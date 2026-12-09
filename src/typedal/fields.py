@@ -221,37 +221,37 @@ class TypedField[T_Value](Expression):  # pragma: no cover
         # try on actual field:
         return getattr(self._field, key)
 
-    def __eq__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __eq__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing == on a Field will result in a Query.
         """
         return t.cast(Query, self._field == other)
 
-    def __ne__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __ne__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing != on a Field will result in a Query.
         """
         return t.cast(Query, self._field != other)
 
-    def __gt__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __gt__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing > on a Field will result in a Query.
         """
         return t.cast(Query, self._field > other)
 
-    def __lt__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __lt__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing < on a Field will result in a Query.
         """
         return t.cast(Query, self._field < other)
 
-    def __ge__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __ge__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing >= on a Field will result in a Query.
         """
         return t.cast(Query, self._field >= other)
 
-    def __le__(self, other: t.Any) -> Query:  # ty: ignore[invalid-method-override]
+    def __le__(self, other: t.Any) -> Query:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performing <= on a Field will result in a Query.
         """
