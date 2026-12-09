@@ -18,10 +18,10 @@ PYDAL_BACKENDS_LAYOUT = find_spec("pydal.backend_base") is not None
 if t.TYPE_CHECKING:
     # Type checkers always see the older layout (and Unknown where it isn't installed): the newer one annotates its
     # registry decorators as returning `type`, which erases the registered dialect classes.
-    from pydal.adapters.base import BaseAdapter, SQLAdapter  # ty: ignore[unresolved-import]
-    from pydal.dialects.base import SQLDialect  # ty: ignore[unresolved-import]
-    from pydal.dialects.postgre import PostgreDialect as PostgresDialect  # ty: ignore[unresolved-import]
-    from pydal.dialects.sqlite import SQLiteDialect  # ty: ignore[unresolved-import]
+    from pydal.adapters.base import BaseAdapter, SQLAdapter  # ty: ignore[import-not-found]
+    from pydal.dialects.base import SQLDialect  # ty: ignore[import-not-found]
+    from pydal.dialects.postgre import PostgreDialect as PostgresDialect  # ty: ignore[import-not-found]
+    from pydal.dialects.sqlite import SQLiteDialect  # ty: ignore[import-not-found]
 # Only one of these branches runs in a given environment; CI covers both by testing against both PyDAL layouts.
 elif PYDAL_BACKENDS_LAYOUT:  # pragma: no cover
     from pydal.backend_base import BaseAdapter, SQLAdapter, SQLDialect

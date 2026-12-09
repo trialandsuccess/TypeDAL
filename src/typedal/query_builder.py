@@ -230,16 +230,16 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
     # Newer pyDAL (20261107.0+) translates a `belongs(subquery)` into its AST from these Select internals instead of
     # calling `_compile`, so they describe the same query as `_qfields` (and as `to_sql`):
     @property
-    def _db(self) -> TypeDAL:
+    def _db(self) -> TypeDAL:  # ty: ignore[incompatible-property-override]
         return self._get_db()
 
     @property
-    def _query(self) -> Query:
+    def _query(self) -> Query:  # ty: ignore[incompatible-property-override]
         query, _, _ = self._before_query({}, add_id=False)
         return query
 
     @property
-    def _attributes(self) -> AnyDict:
+    def _attributes(self) -> AnyDict:  # ty: ignore[incompatible-property-override]
         _, _, select_kwargs = self._before_query({}, add_id=False)
         return dict(select_kwargs)
 
