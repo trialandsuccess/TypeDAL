@@ -282,6 +282,27 @@ registered converter *while a select is being parsed* is not supported.
   the `Set`, adapter, `Row`, or `Rows` class is customized.
 - **Model hydration:** `TypedTable(row)` and `TypedRows.from_rows()` bypass metaclass column lookups and copy plain
   `Row` storage directly into model instances when neither the model, metaclass, nor `Row` storage customizes lookup.
+  The instance methods (`as_dict`, `update_record`, ...) are stored the same way, unless the model (or a mixin) has
+  its own `__setattr__` or `_setup_instance_methods`, or a data descriptor under one of those names.
+
+### `collect()`: one SQL build, no garbage collection pauses
+
+- **One SQL build:** `collect()` keeps the SQL it ran in `metadata["sql"]`. PyDAL's `select` builds and executes its
+  SQL in one step, so TypeDAL used to build it a second time for the metadata. On stock adapters it now takes those
+  two steps itself and builds the SQL once. A custom `Set` or adapter `select`, PyDAL's own `cache=` option, and
+  `for_update` on SQLite keep the old behavior.
+- **Garbage collector:** while `collect()` and `execute()` select and hydrate rows, Python's cyclic garbage collector
+  is switched off (`gc.disable()`) and switched back on afterwards. A large result allocates many objects and frees
+  almost none, which made the collector scan the growing result repeatedly: about half the time of a 10,000-row
+  `collect()`. Reference counting is unaffected, a collector you disabled yourself stays disabled, and cycles created
+  during the call are picked up by the next collection. `gc.disable()` is process-wide, so other threads don't run
+  cyclic collections during that window either.
+
+### `first()` and `chunk()` without a count query
+
+`first()`, `chunk()` and their async twins used to go through `paginate()`, which runs a `COUNT` over every matching
+row to fill in the page numbers. They now only add the `LIMIT`/`OFFSET`. Use `paginate()` when you need the
+pagination metadata: the rows returned by `chunk()` no longer carry `metadata["pagination"]`.
 
 ### Benchmarks
 
