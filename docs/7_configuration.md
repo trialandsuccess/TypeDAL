@@ -31,6 +31,8 @@ async_workers = 4
   Can be overridden per relationship. See [4. Relationships](./4_relationships.md) for details.
 - **`async_workers`**: Worker threads (and thus connections) behind the async API
   (default: `max(4, pool_size)`). See [11. Async](./11_async.md).
+- **`async_read_workers`**: Extra connections that only read, for flat async selects on PostgreSQL
+  (default: `0`, off). See "Read-only workers" in [11. Async](./11_async.md).
 
 ## Migrations
 

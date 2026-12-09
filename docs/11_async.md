@@ -222,6 +222,43 @@ model py4web and web2py use.
 `await db.close_async()` stops the worker threads and closes their connections. `db.close()` does it
 too, so this is only needed when the database outlives its async usage.
 
+### Read-only workers
+
+A flat read costs three round trips on PostgreSQL: `BEGIN`, the `SELECT`, and the `COMMIT` that keeps
+the connection from sitting idle in a transaction. With the database on another host, two thirds of a
+simple lookup is waiting for statements that do nothing.
+
+`async_read_workers` adds a second, separate set of workers for exactly those reads. It is off by
+default.
+
+```python
+db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
+```
+
+Their connections are put in a read-only autocommit session, so a select is one round trip and never
+leaves a transaction open. The read-only part is enforced by PostgreSQL itself, not by TypeDAL
+guessing what a query does: any statement that would write is refused by the server before it changes
+anything.
+
+Only flat `collect_async()`, `first_async()`, `count_async()`, `exists_async()`, `execute_async()`
+and the pages of `chunk_async()` go there, and only when nothing but the select runs: no
+`for_update`, no cache, no collect or execute hooks, no custom execution handlers, no `_init` callback,
+and no model that customises how its rows are built. Everything else, including anything inside
+`db.session()` and every write, uses the ordinary workers and their transactions as before.
+
+A select can still write, through a function such as `nextval()`. PostgreSQL refuses it (SQLSTATE
+25006) and TypeDAL runs that call again on an ordinary worker, where it behaves as it always did.
+Nothing was changed by the refused attempt, so the statement takes effect once. A lambda passed to
+`.where()` may be evaluated twice in that case.
+
+Things to know before turning it on:
+
+- It needs PostgreSQL with psycopg2. On any other database the option is ignored.
+- These are extra connections: up to `async_workers + async_read_workers` in total.
+- Each select sees the latest committed data, like any flat call. A flat call never saw a session's
+  uncommitted work, and still does not.
+- With the database on the same host there is little to gain; the saved round trips are the point.
+
 ### SQLite
 
 SQLite allows one writer at a time; that is the database, not the engine. Two overlapping write
