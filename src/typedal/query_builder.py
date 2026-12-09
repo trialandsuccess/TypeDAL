@@ -29,7 +29,9 @@ from .helpers import (
     first_column,
     looks_like,
     normalize_table_keys,
+    paused_gc,
     plain_rows,
+    prepare_select,
     throw,
 )
 from .tables import TableMeta, TypedTable, _TypedTable
@@ -1073,7 +1075,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         for fn_before in db._before_execute:
             fn_before(self)
 
-        rows: Rows = db(query).select(*select_args, **select_kwargs)
+        with paused_gc():
+            rows: Rows = db(query).select(*select_args, **select_kwargs)
 
         for fn_after in db._after_execute:
             fn_after(self, rows)
@@ -1124,31 +1127,32 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
                 category=UnusedWindowWarning,
             )
 
-        metadata["sql"] = db(query)._select(*select_args, **select_kwargs)
+        metadata["sql"], run_select = prepare_select(db(query), select_args, select_kwargs)
 
         if verbose:  # pragma: no cover
             print(metadata["sql"])
 
-        start_time = time.perf_counter()
-        rows: Rows = db(query).select(*select_args, **select_kwargs)
-        duration = time.perf_counter() - start_time
+        with paused_gc():  # from the first parsed row to the last model instance
+            start_time = time.perf_counter()
+            rows: Rows = run_select()
+            duration = time.perf_counter() - start_time
 
-        metadata["final_query"] = str(query)
-        metadata["final_args"] = [str(_) for _ in select_args]
-        metadata["final_kwargs"] = select_kwargs
-        metadata["select_duration"] = duration
+            metadata["final_query"] = str(query)
+            metadata["final_args"] = [str(_) for _ in select_args]
+            metadata["final_kwargs"] = select_kwargs
+            metadata["select_duration"] = duration
 
-        if verbose:  # pragma: no cover
-            print(rows)
+            if verbose:  # pragma: no cover
+                print(rows)
 
-        if not self.relationships:
-            # easy
-            typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
-        else:
-            # harder: try to match rows to the belonging objects
-            # assume structure of {'table': <data>} per row.
-            # if that's not the case, return default behavior again
-            typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
+            if not self.relationships:
+                # easy
+                typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
+            else:
+                # harder: try to match rows to the belonging objects
+                # assume structure of {'table': <data>} per row.
+                # if that's not the case, return default behavior again
+                typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
 
         for fn_after in db._after_collect:
             fn_after(self, typed_rows, rows)
