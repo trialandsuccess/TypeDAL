@@ -105,10 +105,12 @@ def test_converting(at_temp_dir):
 
 
 def test_typescript_output_from_toml(at_temp_dir):
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     typescript_output = "types/models.ts"
-    """))
+    """)
+    )
 
     config = load_config()
     assert config.typescript_output == "types/models.ts"
@@ -132,22 +134,26 @@ def test_async_workers_has_a_config_default_matching_the_constructor(at_temp_dir
     assert db._async_workers._max_workers == config.async_workers == 4
 
     # above the floor it follows `pool_size`:
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "postgres://user:pass@localhost:9631/postgres"
     pool_size = 10
-    """))
+    """)
+    )
 
     assert load_config().async_workers == 10
 
 
 def test_async_workers_from_pyproject(at_temp_dir):
     """A value in `[tool.typedal]` reaches the pool, exactly like `pool_size` does."""
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "sqlite:memory"
     async_workers = 7
-    """))
+    """)
+    )
 
     assert load_config().async_workers == 7
 
@@ -168,13 +174,34 @@ def test_async_workers_from_env(at_temp_dir, monkeypatch):
     assert db._async_workers._max_workers == 9
 
 
+def test_async_read_workers_is_off_unless_configured(at_temp_dir, monkeypatch):
+    """Read-only workers are opt-in: 0 by default, and settable like any other option."""
+    assert load_config(_use_pyproject=False).async_read_workers == 0
+
+    Path("pyproject.toml").write_text(
+        dedent("""
+    [tool.typedal]
+    database = "sqlite:memory"
+    async_read_workers = 3
+    """)
+    )
+    assert load_config().async_read_workers == 3
+
+    monkeypatch.setenv("TYPEDAL_ASYNC_READ_WORKERS", "5")
+    config = load_config(_use_pyproject=False)
+    assert config.async_read_workers == 5
+    assert isinstance(config.async_read_workers, int)
+
+
 def test_async_workers_kwarg_wins_from_the_config(at_temp_dir):
     """The keyword stays the last layer, as it is for every other setting."""
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "sqlite:memory"
     async_workers = 7
-    """))
+    """)
+    )
 
     db = TypeDAL(attempts=1, async_workers=2)
 
