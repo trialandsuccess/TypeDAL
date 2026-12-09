@@ -1873,6 +1873,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         query, distinct = self.__count(db, distinct=distinct, include_left_for_distinct=False)
         return self.__execute_count(db, query, distinct)
 
+    def __limit(self, limit: int, page: int = 1) -> "QueryBuilder[T_MetaInstance]":
+        """The rows of one page, without counting how many pages there are (see __paginate for that)."""
+        return self._extend(select_kwargs={"limitby": (limit * (page - 1), limit * page)})
+
     def __paginate(
         self,
         limit: int,
@@ -1939,7 +1943,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         page = 1
 
-        while rows := self.__paginate(chunk_size, page).collect():
+        while rows := self.__limit(chunk_size, page).collect():
             yield rows
             page += 1
 
@@ -1950,7 +1954,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         Also adds paginate, since it would be a waste to select more rows than needed.
         """
         require_permission(self._permissions, "read")
-        row = self.paginate(page=1, limit=1, verbose=verbose).first()
+        # not paginate(): that counts every matching row first, for page numbers nobody reads here
+        row = self.__limit(1).collect(verbose=verbose).first()
         if not row:
             return None
 
@@ -1961,7 +1966,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return self.model.from_row(row)  # ty: ignore[invalid-argument-type]
 
     def _first(self) -> str:
-        return self._paginate(page=1, limit=1)
+        return self.__limit(1)._collect()
 
     def first_or_fail(self, exception: t.Optional[BaseException] = None, verbose: bool = False) -> T_MetaInstance:
         """
@@ -2099,8 +2104,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         page = 1
 
         def fetch_page(number: int) -> TypedRows[T_MetaInstance]:
-            # on the worker thread: `__paginate` runs a count query of its own
-            return self.__paginate(chunk_size, number).collect()
+            return self.__limit(chunk_size, number).collect()
 
         while rows := await run_async(db, fetch_page, page):
             yield rows
