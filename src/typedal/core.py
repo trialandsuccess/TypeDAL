@@ -20,7 +20,9 @@ from .asynchronous import (
     AsyncSession,
     BlockingAccessHandler,
     ConnectionWorkerPool,
+    ReadWorker,
     current_session,
+    read_workers_supported,
     run_async,
 )
 from .config import LazyPolicy, TypeDALConfig, default_async_workers, load_config
@@ -227,6 +229,7 @@ class TypeDAL(_TypeDALBase):
 
     # thread offload engine backing every `*_async` method (see typedal.asynchronous):
     _async_workers: ConnectionWorkerPool
+    _async_readers: ConnectionWorkerPool | None
 
     # pydal runs these around every statement; drop BlockingAccessHandler to disable the guard.
     execution_handlers: list[type[ExecutionHandler]] = [
@@ -266,6 +269,7 @@ class TypeDAL(_TypeDALBase):
         config: Optional[TypeDALConfig] = None,
         lazy_policy: LazyPolicy | None = None,
         async_workers: Optional[int] = None,  # default: `default_async_workers(pool_size)`
+        async_read_workers: Optional[int] = None,  # default 0: no read-only workers
     ) -> None:
         """
         Adds some internal tables after calling pydal's default init.
@@ -286,6 +290,7 @@ class TypeDAL(_TypeDALBase):
             pool_size=pool_size,
             lazy_policy=lazy_policy,
             async_workers=async_workers,
+            async_read_workers=async_read_workers,
         )
 
         if async_workers is None and derived_workers:
@@ -305,6 +310,7 @@ class TypeDAL(_TypeDALBase):
         # session that awaits another one (a child task, say) waits for a worker that is only
         # released when it itself finishes. no threads are started until the first async call.
         self._async_workers = ConnectionWorkerPool(self, config.async_workers)
+        self._async_readers = None  # needs the adapter: see the end of __init__
 
         if config.folder:
             Path(config.folder).mkdir(exist_ok=True)
@@ -336,6 +342,11 @@ class TypeDAL(_TypeDALBase):
         )
 
         install_extensions(self._adapter)
+
+        if config.async_read_workers > 0 and read_workers_supported(self._adapter):
+            self._async_readers = ConnectionWorkerPool(
+                self, config.async_read_workers, worker_class=ReadWorker, name="typedal-async-read"
+            )
 
         if config.caching:
             define_cache_models(self)
@@ -391,11 +402,18 @@ class TypeDAL(_TypeDALBase):
 
         Only needed when the database outlives its async usage; `close()` does this too.
         """
-        await asyncio.get_running_loop().run_in_executor(None, self._async_workers.shutdown)
+        await asyncio.get_running_loop().run_in_executor(None, self._shutdown_async_workers)
+
+    def _shutdown_async_workers(self) -> None:
+        try:
+            self._async_workers.shutdown()
+        finally:
+            if self._async_readers is not None:
+                self._async_readers.shutdown()
 
     def close(self) -> None:
         """Close the database connection and unbind all defined TypedTable models."""
-        self._async_workers.shutdown()
+        self._shutdown_async_workers()
         adapter = self._adapter
         try:
             super().close()

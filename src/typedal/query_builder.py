@@ -16,7 +16,7 @@ from collections import defaultdict
 
 from pydal.helpers.classes import SQLALL
 
-from .asynchronous import run_async
+from .asynchronous import run_async, run_read_async
 from .constants import DEFAULT_JOIN_OPTION, JOIN_OPTIONS
 from .core import TypeDAL
 from .exceptions import AliasedTableMismatchError, ImplicitCrossJoinError
@@ -34,7 +34,7 @@ from .helpers import (
     prepare_select,
     throw,
 )
-from .tables import TableMeta, TypedTable, _TypedTable
+from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
 from .types import (
     CacheMetadata,
     Condition,
@@ -1990,6 +1990,57 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
     # `async with db.session()` block each call commits on its own; inside one they all share
     # the session's connection and transaction.
 
+    def _only_reads(
+        self,
+        into: t.Type[_TypedTable] | None = None,
+        init: t.Callable[..., None] | None = None,
+    ) -> bool:
+        """
+        Whether running this builder sends SELECTs only and runs no application code but that of building the query.
+
+        That is what a read worker (see `run_read_async`) can serve, and what can be run a second time unnoticed if
+        the database refuses a statement there. Anything that may write or that someone could observe twice goes the
+        ordinary way: caching, collect and execute hooks, `init` callbacks, models that build their own instances,
+        `for_update`, pydal's `cache` option and custom execution handlers.
+        """
+        db = self._get_db()
+        if db._async_readers is None:
+            return False
+
+        from .bulk_insert import _custom_handlers
+
+        if (
+            init is not None
+            or self.metadata.get("cache", {}).get("enabled")
+            or db._before_collect
+            or db._after_collect
+            or db._before_execute
+            or db._after_execute
+            or self.select_kwargs.get("for_update")
+            or self.select_kwargs.get("cache")
+            or _custom_handlers(db._adapter)
+        ):
+            return False
+
+        models: list[t.Any] = [self.model, into]
+        pending = list(self.relationships.values())
+        while pending:
+            relation = pending.pop()
+            models.append(relation.get_table(db))
+            pending.extend(relation.nested.values())
+
+        return all(stock_hydration(model) for model in models if isinstance(model, type))
+
+    def _run_async[**P, T](
+        self,
+        fn: t.Callable[P, T],
+        into: t.Type[_TypedTable] | None = None,
+        init: t.Callable[..., None] | None = None,
+    ) -> t.Callable[P, t.Awaitable[T]]:
+        """`run_async` bound to this builder's database, by way of a read worker where `_only_reads` allows it."""
+        run = run_read_async if self._only_reads(into, init) else run_async
+        return functools.partial(run, self._get_db(), fn)
+
     async def delete_async(self) -> list[int]:
         """
         Async twin of `delete()`.
@@ -2006,7 +2057,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `execute()`.
         """
-        return await run_async(self._get_db(), self.execute, add_id=add_id)
+        return await self._run_async(self.execute)(add_id=add_id)
 
     async def collect_async(
         self,
@@ -2019,9 +2070,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `collect()`.
         """
-        return await run_async(
-            self._get_db(),
-            self.collect,
+        return await self._run_async(self.collect, _into, _init)(
             verbose=verbose,
             _to=_to,
             add_id=add_id,
@@ -2078,13 +2127,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `count()`.
         """
-        return await run_async(self._get_db(), self.count, distinct)
+        return await self._run_async(self.count)(distinct)
 
     async def exists_async(self) -> bool:
         """
         Async twin of `exists()`.
         """
-        return await run_async(self._get_db(), self.exists)
+        return await self._run_async(self.exists)()
 
     async def paginate_async(self, limit: int, page: int = 1, verbose: bool = False) -> "PaginatedRows[T_MetaInstance]":
         """
@@ -2104,13 +2153,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if "limitby" in self.select_kwargs:
             raise ValueError("chunk_async() cannot be combined with an existing limitby")
 
-        db = self._get_db()
         page = 1
 
         def fetch_page(number: int) -> TypedRows[T_MetaInstance]:
             return self.__limit(chunk_size, number).collect()
 
-        while rows := await run_async(db, fetch_page, page):
+        while rows := await self._run_async(fetch_page)(page):
             yield rows
             page += 1
 
@@ -2118,7 +2166,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `first()`.
         """
-        return await run_async(self._get_db(), self.first, verbose=verbose)
+        return await self._run_async(self.first)(verbose=verbose)
 
     async def first_or_fail_async(
         self,

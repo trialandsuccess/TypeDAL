@@ -1862,6 +1862,29 @@ def _plain_instance_methods(cls: type) -> bool:
         return plain
 
 
+# what a model can define to run its own code while rows become instances
+_HYDRATION_HOOKS = ("__new__", "__init__", "__setattr__", "_setup_instance_methods", "from_row")
+_STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
+
+
+def stock_hydration(cls: type) -> bool:
+    """Whether instances of this model are built by TypeDAL's own code only (decided once per class)."""
+    try:
+        return _STOCK_HYDRATION[cls]
+    except KeyError:
+        stock = _STOCK_HYDRATION[cls] = (
+            type(cls) is TableMeta
+            and not any(
+                name in vars(klass)
+                for klass in cls.__mro__
+                if klass not in (TypedTable, _TypedTable, object)
+                for name in _HYDRATION_HOOKS
+            )
+            and _plain_instance_methods(cls)
+        )
+        return stock
+
+
 # TableMeta's own _ensure_table_defined, as it was at import (see TypedTable.__new__)
 _ENSURE_TABLE = TableMeta._ensure_table_defined
 _META_GETATTRIBUTE = TableMeta.__getattribute__
