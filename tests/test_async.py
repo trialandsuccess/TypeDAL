@@ -27,7 +27,7 @@ import pytest
 import pytest_asyncio
 
 from src.typedal import TypeDAL, TypedField, TypedTable
-from src.typedal.asynchronous import AsyncSession, BlockingDatabaseAccessWarning, ConnectionWorker
+from src.typedal.asynchronous import AsyncSession, BlockingDatabaseAccessWarning, ConnectionWorker, run_async
 from src.typedal.fields import DecimalField, JSONField
 from src.typedal import TypedRows
 
@@ -1955,3 +1955,134 @@ async def test_worker_shutdown_closes_its_connection_without_a_pool(tmp_path: Pa
             connection.execute("SELECT 1;")
     finally:
         db.close()
+
+
+# --- flat calls are started by the pool itself (ConnectionWorkerPool.submit) -----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_flat_call_gives_its_worker_back_before_the_caller_resumes(db_async: TypeDAL):
+    """
+    The worker's own thread returns it to the pool. If the caller could resume first, its next
+    call would find the pool empty and open a second connection for strictly sequential code.
+    """
+    db = db_async
+    pool = db._async_workers
+
+    for _ in range(50):
+        await run_async(db, lambda: None)
+        assert len(pool._idle) == 1
+        assert pool._created == 1
+
+    with pytest.raises(ZeroDivisionError):
+        await run_async(db, lambda: 1 / 0)
+    assert len(pool._idle) == 1 and pool._created == 1
+
+
+@pytest.mark.asyncio
+async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: TypeDAL):
+    """A session waiting for a worker is not overtaken by flat calls that came later, nor the other way around."""
+    db = db_async
+    pool = db._async_workers
+    pool._max_workers = 1
+    order: list[str] = []
+
+    worker = await pool.acquire_async()  # saturates the pool
+    await worker.run(lambda: None)
+
+    async def claim(name: str) -> None:
+        claimed = await pool.acquire_async()
+        order.append(name)
+        pool.release(claimed)
+
+    first = asyncio.create_task(run_async(db, lambda: order.append("flat 1")))
+    await asyncio.sleep(0.02)
+    second = asyncio.create_task(claim("claim 2"))
+    await asyncio.sleep(0.02)
+    third = asyncio.create_task(run_async(db, lambda: order.append("flat 3")))
+    await asyncio.sleep(0.02)
+    assert len(pool._waiters) == 3
+
+    pool.release(worker)
+    await asyncio.wait_for(asyncio.gather(first, second, third), timeout=5)
+
+    assert order == ["flat 1", "claim 2", "flat 3"]
+    assert len(pool._idle) == 1 and pool._created == 1
+
+
+@pytest.mark.asyncio
+async def test_a_flat_call_cancelled_while_queued_never_runs(db_async: TypeDAL):
+    """Cancelled before a worker was free: the statement must not reach the database afterwards."""
+    db = db_async
+    pool = db._async_workers
+    pool._max_workers = 1
+    ran: list[str] = []
+
+    worker = await pool.acquire_async()
+    await worker.run(lambda: None)
+
+    cancelled = asyncio.create_task(run_async(db, lambda: ran.append("cancelled")))
+    kept = asyncio.create_task(run_async(db, lambda: ran.append("kept")))
+    await asyncio.sleep(0.02)
+    assert len(pool._waiters) == 2
+
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    pool.release(worker)
+    await asyncio.wait_for(kept, timeout=5)
+    assert ran == ["kept"]
+    assert len(pool._idle) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_flat_call_cancelled_while_running_still_settles(db_async: TypeDAL):
+    """Cancelling the await does not stop the thread: the job finishes, commits and frees its worker."""
+    db = db_async
+    pool = db._async_workers
+
+    @db.define()
+    class AsyncThingHandoff(TypedTable):
+        qty: TypedField[int]
+
+    await run_async(db, lambda: None)
+    started, proceed = threading.Event(), threading.Event()
+
+    def slow_insert() -> None:
+        started.set()
+        proceed.wait(5)
+        AsyncThingHandoff.insert(qty=1)
+
+    task = asyncio.create_task(run_async(db, slow_insert))
+    await _wait_until(started.is_set)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not pool._idle  # still busy: not handed to anyone else in the meantime
+
+    proceed.set()
+    await _wait_until(lambda: len(pool._idle) == 1)
+    assert await AsyncThingHandoff.count_async() == 1  # committed, visible to whichever worker answers
+
+
+@pytest.mark.asyncio
+async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
+    """Queued flat calls get the same explicit error as queued worker claims."""
+    db = db_async
+    pool = db._async_workers
+    pool._max_workers = 1
+
+    worker = await pool.acquire_async()
+    await worker.run(lambda: None)
+
+    queued = asyncio.create_task(run_async(db, lambda: "never"))
+    await asyncio.sleep(0.02)
+    assert pool._waiters
+
+    await asyncio.get_running_loop().run_in_executor(None, pool.shutdown)
+    try:
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await asyncio.wait_for(queued, timeout=5)
+    finally:
+        pool.release(worker)
