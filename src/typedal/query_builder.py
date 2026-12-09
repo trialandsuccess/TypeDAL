@@ -16,7 +16,7 @@ from collections import defaultdict
 
 from pydal.helpers.classes import SQLALL
 
-from .asynchronous import run_async
+from .asynchronous import run_async, run_read_async
 from .constants import DEFAULT_JOIN_OPTION, JOIN_OPTIONS
 from .core import TypeDAL
 from .exceptions import AliasedTableMismatchError, ImplicitCrossJoinError
@@ -29,10 +29,12 @@ from .helpers import (
     first_column,
     looks_like,
     normalize_table_keys,
+    paused_gc,
     plain_rows,
+    prepare_select,
     throw,
 )
-from .tables import TableMeta, TypedTable, _TypedTable
+from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
 from .types import (
     CacheMetadata,
     Condition,
@@ -1073,7 +1075,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         for fn_before in db._before_execute:
             fn_before(self)
 
-        rows: Rows = db(query).select(*select_args, **select_kwargs)
+        with paused_gc():
+            rows: Rows = db(query).select(*select_args, **select_kwargs)
 
         for fn_after in db._after_execute:
             fn_after(self, rows)
@@ -1124,31 +1127,32 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
                 category=UnusedWindowWarning,
             )
 
-        metadata["sql"] = db(query)._select(*select_args, **select_kwargs)
+        metadata["sql"], run_select = prepare_select(db(query), select_args, select_kwargs)
 
         if verbose:  # pragma: no cover
             print(metadata["sql"])
 
-        start_time = time.perf_counter()
-        rows: Rows = db(query).select(*select_args, **select_kwargs)
-        duration = time.perf_counter() - start_time
+        with paused_gc():  # from the first parsed row to the last model instance
+            start_time = time.perf_counter()
+            rows: Rows = run_select()
+            duration = time.perf_counter() - start_time
 
-        metadata["final_query"] = str(query)
-        metadata["final_args"] = [str(_) for _ in select_args]
-        metadata["final_kwargs"] = select_kwargs
-        metadata["select_duration"] = duration
+            metadata["final_query"] = str(query)
+            metadata["final_args"] = [str(_) for _ in select_args]
+            metadata["final_kwargs"] = select_kwargs
+            metadata["select_duration"] = duration
 
-        if verbose:  # pragma: no cover
-            print(rows)
+            if verbose:  # pragma: no cover
+                print(rows)
 
-        if not self.relationships:
-            # easy
-            typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
-        else:
-            # harder: try to match rows to the belonging objects
-            # assume structure of {'table': <data>} per row.
-            # if that's not the case, return default behavior again
-            typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
+            if not self.relationships:
+                # easy
+                typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
+            else:
+                # harder: try to match rows to the belonging objects
+                # assume structure of {'table': <data>} per row.
+                # if that's not the case, return default behavior again
+                typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
 
         for fn_after in db._after_collect:
             fn_after(self, typed_rows, rows)
@@ -1873,6 +1877,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         query, distinct = self.__count(db, distinct=distinct, include_left_for_distinct=False)
         return self.__execute_count(db, query, distinct)
 
+    def __limit(self, limit: int, page: int = 1) -> "QueryBuilder[T_MetaInstance]":
+        """The rows of one page, without counting how many pages there are (see __paginate for that)."""
+        return self._extend(select_kwargs={"limitby": (limit * (page - 1), limit * page)})
+
     def __paginate(
         self,
         limit: int,
@@ -1939,7 +1947,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         page = 1
 
-        while rows := self.__paginate(chunk_size, page).collect():
+        while rows := self.__limit(chunk_size, page).collect():
             yield rows
             page += 1
 
@@ -1950,7 +1958,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         Also adds paginate, since it would be a waste to select more rows than needed.
         """
         require_permission(self._permissions, "read")
-        row = self.paginate(page=1, limit=1, verbose=verbose).first()
+        # not paginate(): that counts every matching row first, for page numbers nobody reads here
+        row = self.__limit(1).collect(verbose=verbose).first()
         if not row:
             return None
 
@@ -1961,7 +1970,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return self.model.from_row(row)  # ty: ignore[invalid-argument-type]
 
     def _first(self) -> str:
-        return self._paginate(page=1, limit=1)
+        return self.__limit(1)._collect()
 
     def first_or_fail(self, exception: t.Optional[BaseException] = None, verbose: bool = False) -> T_MetaInstance:
         """
@@ -1981,6 +1990,57 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
     # `async with db.session()` block each call commits on its own; inside one they all share
     # the session's connection and transaction.
 
+    def _only_reads(
+        self,
+        into: t.Type[_TypedTable] | None = None,
+        init: t.Callable[..., None] | None = None,
+    ) -> bool:
+        """
+        Whether running this builder sends SELECTs only and runs no application code but that of building the query.
+
+        That is what a read worker (see `run_read_async`) can serve, and what can be run a second time unnoticed if
+        the database refuses a statement there. Anything that may write or that someone could observe twice goes the
+        ordinary way: caching, collect and execute hooks, `init` callbacks, models that build their own instances,
+        `for_update`, pydal's `cache` option and custom execution handlers.
+        """
+        db = self._get_db()
+        if db._async_readers is None:
+            return False
+
+        from .bulk_insert import _custom_handlers
+
+        if (
+            init is not None
+            or self.metadata.get("cache", {}).get("enabled")
+            or db._before_collect
+            or db._after_collect
+            or db._before_execute
+            or db._after_execute
+            or self.select_kwargs.get("for_update")
+            or self.select_kwargs.get("cache")
+            or _custom_handlers(db._adapter)
+        ):
+            return False
+
+        models: list[t.Any] = [self.model, into]
+        pending = list(self.relationships.values())
+        while pending:
+            relation = pending.pop()
+            models.append(relation.get_table(db))
+            pending.extend(relation.nested.values())
+
+        return all(stock_hydration(model) for model in models if isinstance(model, type))
+
+    def _run_async[**P, T](
+        self,
+        fn: t.Callable[P, T],
+        into: t.Type[_TypedTable] | None = None,
+        init: t.Callable[..., None] | None = None,
+    ) -> t.Callable[P, t.Awaitable[T]]:
+        """`run_async` bound to this builder's database, by way of a read worker where `_only_reads` allows it."""
+        run = run_read_async if self._only_reads(into, init) else run_async
+        return functools.partial(run, self._get_db(), fn)
+
     async def delete_async(self) -> list[int]:
         """
         Async twin of `delete()`.
@@ -1997,7 +2057,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `execute()`.
         """
-        return await run_async(self._get_db(), self.execute, add_id=add_id)
+        return await self._run_async(self.execute)(add_id=add_id)
 
     async def collect_async(
         self,
@@ -2010,9 +2070,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `collect()`.
         """
-        return await run_async(
-            self._get_db(),
-            self.collect,
+        return await self._run_async(self.collect, _into, _init)(
             verbose=verbose,
             _to=_to,
             add_id=add_id,
@@ -2069,13 +2127,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `count()`.
         """
-        return await run_async(self._get_db(), self.count, distinct)
+        return await self._run_async(self.count)(distinct)
 
     async def exists_async(self) -> bool:
         """
         Async twin of `exists()`.
         """
-        return await run_async(self._get_db(), self.exists)
+        return await self._run_async(self.exists)()
 
     async def paginate_async(self, limit: int, page: int = 1, verbose: bool = False) -> "PaginatedRows[T_MetaInstance]":
         """
@@ -2095,14 +2153,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if "limitby" in self.select_kwargs:
             raise ValueError("chunk_async() cannot be combined with an existing limitby")
 
-        db = self._get_db()
         page = 1
 
         def fetch_page(number: int) -> TypedRows[T_MetaInstance]:
-            # on the worker thread: `__paginate` runs a count query of its own
-            return self.__paginate(chunk_size, number).collect()
+            return self.__limit(chunk_size, number).collect()
 
-        while rows := await run_async(db, fetch_page, page):
+        while rows := await self._run_async(fetch_page)(page):
             yield rows
             page += 1
 
@@ -2110,7 +2166,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `first()`.
         """
-        return await run_async(self._get_db(), self.first, verbose=verbose)
+        return await self._run_async(self.first)(verbose=verbose)
 
     async def first_or_fail_async(
         self,

@@ -28,6 +28,7 @@ from collections import deque
 from types import TracebackType
 
 import pydal
+import pydal.connection
 from pydal.helpers.classes import ExecutionHandler
 
 if t.TYPE_CHECKING:  # pragma: no cover
@@ -40,10 +41,14 @@ __all__ = [
     "BlockingDatabaseAccessWarning",
     "ConnectionWorker",
     "ConnectionWorkerPool",
+    "FlatJob",
+    "ReadWorker",
     "SessionBinding",
     "current_session",
+    "read_workers_supported",
     "run_and_commit",
     "run_async",
+    "run_read_async",
 ]
 
 
@@ -95,6 +100,103 @@ class ConnectionWorker:
         adapter.close(action="rollback")
 
 
+class ReadWorker(ConnectionWorker):
+    """
+    A worker whose connection only reads: autocommit, in a session the database itself keeps read-only.
+
+    Opt-in (`async_read_workers`), PostgreSQL with psycopg2 only. A SELECT on an ordinary connection is three round
+    trips (BEGIN, the statement, COMMIT); here it is one, and no transaction is left open that could block others.
+    """
+
+    def _close_connection(self) -> None:
+        adapter = getattr(self._db, "_adapter", None)
+        if adapter is None:  # pragma: no cover
+            return
+
+        connection = getattr(pydal.connection.THREAD_LOCAL, adapter._connection_uname_, None)
+        if connection is None:
+            return
+
+        try:
+            # pydal may recycle this connection into its pool, where anyone can pick it up: as it was made
+            make_read_write(connection)
+        except Exception:
+            adapter.close(action=_refuse_recycling)  # can't be restored: closed for good, never pooled
+        else:
+            adapter.close(action="rollback")
+
+
+def read_workers_supported(adapter: t.Any) -> bool:
+    """Whether read workers can be used with this adapter: PostgreSQL through psycopg2 (other setups ignore them)."""
+    return (
+        getattr(adapter, "dbengine", None) == "postgres"
+        and getattr(getattr(adapter, "driver", None), "__name__", "") == "psycopg2"
+    )
+
+
+def _refuse_recycling(_adapter: t.Any) -> None:
+    """A close `action` that fails, which is how pydal is told not to put the connection in its pool."""
+    raise RuntimeError("this connection must not be reused")
+
+
+def make_read_only(connection: t.Any) -> None:
+    """Put a psycopg2 connection in autocommit, in a session the server keeps read-only (one round trip)."""
+    if connection.status != psycopg2_extensions().STATUS_READY:  # pragma: no cover - readers leave nothing open
+        connection.rollback()
+    connection.set_session(readonly=True, autocommit=True)
+
+
+def make_read_write(connection: t.Any) -> None:
+    """Undo `make_read_only`: transactions again, and the server's own default for read-only."""
+    if connection.autocommit or connection.readonly is not None:
+        connection.autocommit = True  # the session setting can only be reset outside a transaction
+        connection.readonly = None
+        connection.autocommit = False
+
+
+def psycopg2_extensions() -> t.Any:
+    """psycopg2.extensions, imported when a read worker first needs it (psycopg2 is an optional driver)."""
+    from psycopg2 import extensions
+
+    return extensions
+
+
+# SQLSTATE read_only_sql_transaction: the statement would have written
+READ_ONLY_REFUSED = "25006"
+
+
+def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
+    """
+    Run `call` on a read worker's thread. Nothing to settle afterwards: there is no transaction.
+
+    The mode is checked on every job, since pydal replaces a connection that dropped.
+    """
+    connection = db._adapter.connection
+    if not (connection.autocommit and connection.readonly):
+        make_read_only(connection)
+
+    return call()
+
+
+class FlatJob[T]:
+    """
+    One flat `*_async` call: what to run, and the future its caller awaits.
+
+    It waits in the pool's queue like a claim for a worker, but is started by the pool itself
+    (see `ConnectionWorkerPool.submit`) instead of being handed a worker to use.
+    """
+
+    __slots__ = ("call", "future")
+
+    def __init__(self, call: t.Callable[[], T]) -> None:
+        """Pair `call` with a fresh future."""
+        self.call = call
+        self.future: concurrent.futures.Future[T] = concurrent.futures.Future()
+
+
+type Waiter = "concurrent.futures.Future[ConnectionWorker] | FlatJob[t.Any]"
+
+
 class ConnectionWorkerPool:
     """
     A bounded set of `ConnectionWorker`s for one `TypeDAL`.
@@ -104,14 +206,63 @@ class ConnectionWorkerPool:
     pool can serve several event loops (tests get a fresh loop per test).
     """
 
-    def __init__(self, db: "TypeDAL", max_workers: int) -> None:
+    def __init__(
+        self,
+        db: "TypeDAL",
+        max_workers: int,
+        worker_class: type[ConnectionWorker] = ConnectionWorker,
+        name: str = "typedal-async",
+    ) -> None:
         """Set up an empty pool that lazily creates up to `max_workers` workers."""
         self._db = db
         self._max_workers = max(1, max_workers)
+        self._worker_class = worker_class
+        self._name = name
         self._lock = threading.Lock()
         self._idle: list[ConnectionWorker] = []
-        self._waiters: deque[concurrent.futures.Future[ConnectionWorker]] = deque()
+        self._waiters: deque[Waiter] = deque()
         self._created = 0
+
+    def submit[T](self, call: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
+        """
+        Run `call` on a worker and give that worker back, without the caller ever holding it.
+
+        Borrowing a worker with `acquire`, running one job and releasing it takes two extra trips
+        through the event loop per call; here the worker's own thread moves on to whoever is next
+        in line. The queue and its order are the same one `acquire` uses.
+        """
+        job = FlatJob(call)
+        with self._lock:
+            if self._idle:
+                worker = self._idle.pop()
+            elif self._created < self._max_workers:
+                self._created += 1
+                worker = self._worker_class(self._db, f"{self._name}-{self._created}")
+            else:
+                self._waiters.append(job)
+                return job.future
+
+            job.future.set_running_or_notify_cancel()  # a fresh future: this only marks it as started
+            self._start(worker, job)
+
+        return job.future
+
+    def _start(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
+        """Queue `job` on `worker`, whose future is already marked as running."""
+        worker.submit(functools.partial(self._run, worker, job))
+
+    def _run(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
+        """On the worker's thread: run the job, pass the worker on, then tell the caller."""
+        try:
+            result = job.call()
+        except BaseException as e:
+            # the worker is given back before the caller hears about it, as when the caller released it itself:
+            # its next call finds this worker instead of opening another connection.
+            self.release(worker)
+            job.future.set_exception(e)
+        else:
+            self.release(worker)
+            job.future.set_result(result)
 
     def acquire(self) -> "concurrent.futures.Future[ConnectionWorker]":
         """Claim a worker, or queue for one if the pool is saturated."""
@@ -121,7 +272,7 @@ class ConnectionWorkerPool:
                 worker = self._idle.pop()
             elif self._created < self._max_workers:
                 self._created += 1
-                worker = ConnectionWorker(self._db, f"typedal-async-{self._created}")
+                worker = self._worker_class(self._db, f"{self._name}-{self._created}")
             else:
                 self._waiters.append(future)
                 return future
@@ -140,20 +291,28 @@ class ConnectionWorkerPool:
                 self.release(future.result())
             raise
 
-    def _next_waiter(self) -> "concurrent.futures.Future[ConnectionWorker] | None":
+    def _next_waiter(self) -> "Waiter | None":
         """The longest-waiting claimant that hasn't cancelled, if any. Caller holds `self._lock`."""
         while self._waiters:
             waiter = self._waiters.popleft()
-            if waiter.set_running_or_notify_cancel():
+            future = waiter.future if isinstance(waiter, FlatJob) else waiter
+            if future.set_running_or_notify_cancel():
                 return waiter
 
         return None
+
+    def _hand_over(self, worker: ConnectionWorker, waiter: Waiter) -> None:
+        """Give `worker` to a claimant, or start a flat job on it. Caller holds `self._lock`."""
+        if isinstance(waiter, FlatJob):
+            self._start(worker, waiter)
+        else:
+            waiter.set_result(worker)
 
     def release(self, worker: ConnectionWorker) -> None:
         """Give a worker back, straight to the longest-waiting claimant if there is one."""
         with self._lock:
             if waiter := self._next_waiter():
-                waiter.set_result(worker)
+                self._hand_over(worker, waiter)
                 return
 
             self._idle.append(worker)
@@ -169,7 +328,7 @@ class ConnectionWorkerPool:
             self._created -= 1
             if waiter := self._next_waiter():
                 self._created += 1
-                waiter.set_result(ConnectionWorker(self._db, f"typedal-async-{self._created}"))
+                self._hand_over(self._worker_class(self._db, f"{self._name}-{self._created}"), waiter)
 
         worker.shutdown()
 
@@ -187,8 +346,9 @@ class ConnectionWorkerPool:
 
         while waiters:
             waiter = waiters.popleft()
-            if waiter.set_running_or_notify_cancel():  # pragma: no branch - a cancelled waiter needs nothing
-                waiter.set_exception(RuntimeError("The async worker pool is shutting down."))
+            future = waiter.future if isinstance(waiter, FlatJob) else waiter
+            if future.set_running_or_notify_cancel():  # pragma: no branch - a cancelled waiter needs nothing
+                future.set_exception(RuntimeError("The async worker pool is shutting down."))
 
         errors: list[Exception] = []
         for worker in workers:
@@ -387,12 +547,30 @@ async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, 
     if session := current_session(db):
         return await session.run_sync(call)
 
-    pool = db._async_workers
-    worker = await pool.acquire_async()
+    return await asyncio.wrap_future(db._async_workers.submit(functools.partial(run_and_commit, db, call)))
+
+
+async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """
+    `run_async` for a call that only sends SELECTs and runs no application code besides building its query.
+
+    With read workers configured (and outside a session) it runs on one of those. Should the database refuse a
+    statement there because it would write after all (a function with side effects, `FOR UPDATE`), nothing has
+    happened yet and the call is made again the ordinary way. Callers decide what qualifies: see
+    `QueryBuilder._only_reads`.
+    """
+    readers = db._async_readers
+    if readers is None or current_session(db):
+        return await run_async(db, fn, *args, **kwargs)
+
+    call = functools.partial(fn, *args, **kwargs)
     try:
-        return await worker.run(functools.partial(run_and_commit, db, call))
-    finally:
-        pool.release(worker)
+        return await asyncio.wrap_future(readers.submit(functools.partial(run_read_only, db, call)))
+    except Exception as e:
+        if getattr(e, "pgcode", None) != READ_ONLY_REFUSED:
+            raise
+
+    return await run_async(db, fn, *args, **kwargs)
 
 
 class BlockingDatabaseAccessWarning(RuntimeWarning):

@@ -12,6 +12,7 @@ import json
 import types
 import typing as t
 import uuid
+import weakref
 
 import pydal
 from pydal._globals import DEFAULT
@@ -1280,20 +1281,39 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         if not row:
             return None  # type: ignore
 
-        inst._row = t.cast(Row, row)
+        # a model with its own __setattr__ or _setup_instance_methods sees every assignment, as before
+        direct = (
+            _type_getattribute(cls, "__setattr__") is _SETATTR
+            and _type_getattribute(cls, "_setup_instance_methods") is _SETUP_INSTANCE_METHODS
+            and _plain_instance_methods(cls)
+        )
+        own = inst.__dict__
+        if direct:
+            own["_row"] = row  # what __setattr__ does while there is no row yet
+        else:
+            inst._row = t.cast(Row, row)
 
         storage = row.__dict__ if type(row) is Row and type(row.__dict__) is dict else None
         if storage is not None and "id" in storage and _plain_storage(storage):
             # pydal's own Row whose keys() and row[key] just read row.__dict__
-            inst.__dict__.update(storage)
+            own.update(storage)
         elif hasattr(row, "id"):
-            inst.__dict__.update(row)
+            own.update(row)
         else:
             # deal with _extra (and possibly others?)
             # Row <{actual: {}, _extra: ...}>
-            inst.__dict__.update(row[str(cls)])
+            own.update(row[str(cls)])
 
-        inst._setup_instance_methods()
+        if direct:
+            # _setup_instance_methods without __setattr__: it only looks at the row for values that aren't callable
+            own["as_dict"] = inst._as_dict
+            own["__json__"] = own["as_json"] = inst._as_json
+            own["as_xml"] = inst._as_xml
+            own["update"] = inst._update
+            own["delete_record"] = inst._delete_record
+            own["update_record"] = inst._update_record
+        else:
+            inst._setup_instance_methods()
         return inst
 
     def __iter__(self) -> t.Generator[t.Any, None, None]:
@@ -1811,12 +1831,60 @@ def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
         "_extra" not in storage  # row[key] would look in _extra first
         and "keys" not in storage  # dict.update(row) would call this instead of Row.keys
         and storage.keys().isdisjoint(_ROW_DATA_DESCRIPTORS)
-        and all(type(key) is str for key in storage)  # row[key] looks up str(key)
+        and set(map(type, storage)) == _STR_ONLY  # row[key] looks up str(key)
     )
 
 
 # plain class attribute lookup, without TableMeta.__getattribute__'s check for a column of that name
 _type_getattribute = type.__getattribute__
+_STR_ONLY = {str}
+# TypedTable's own versions, as they were at import (see TypedTable.__new__)
+_SETATTR = TypedTable.__setattr__
+_SETUP_INSTANCE_METHODS = TypedTable._setup_instance_methods
+# the names _setup_instance_methods sets on every instance
+_INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
+_INSTANCE_ATTRIBUTES = ("_row", *_INSTANCE_METHODS)
+_PLAIN_INSTANCE_METHODS: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
+
+
+def _plain_instance_methods(cls: type) -> bool:
+    """Whether storing the instance methods in the instance's __dict__ is all setattr would do (once per class)."""
+    try:
+        return _PLAIN_INSTANCE_METHODS[cls]
+    except KeyError:
+        plain = _PLAIN_INSTANCE_METHODS[cls] = not any(
+            # a __setattr__ behind TypedTable's (a mixin) is called by it for every assignment
+            ("__setattr__" in vars(klass) and klass is not TypedTable and klass is not object)
+            # a data descriptor (e.g. a property) of that name on the model would receive the assignment instead
+            or any(hasattr(type(vars(klass)[name]), "__set__") for name in _INSTANCE_ATTRIBUTES if name in vars(klass))
+            for klass in cls.__mro__
+        )
+        return plain
+
+
+# what a model can define to run its own code while rows become instances
+_HYDRATION_HOOKS = ("__new__", "__init__", "__setattr__", "_setup_instance_methods", "from_row")
+_STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
+
+
+def stock_hydration(cls: type) -> bool:
+    """Whether instances of this model are built by TypeDAL's own code only (decided once per class)."""
+    try:
+        return _STOCK_HYDRATION[cls]
+    except KeyError:
+        stock = _STOCK_HYDRATION[cls] = (
+            type(cls) is TableMeta
+            and not any(
+                name in vars(klass)
+                for klass in cls.__mro__
+                if klass not in (TypedTable, _TypedTable, object)
+                for name in _HYDRATION_HOOKS
+            )
+            and _plain_instance_methods(cls)
+        )
+        return stock
+
+
 # TableMeta's own _ensure_table_defined, as it was at import (see TypedTable.__new__)
 _ENSURE_TABLE = TableMeta._ensure_table_defined
 _META_GETATTRIBUTE = TableMeta.__getattribute__
