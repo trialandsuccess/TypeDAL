@@ -70,8 +70,8 @@ def setup_web2py_tables(db: TypeDAL, migrate: bool = False) -> None:
     """
     Setup all the (default) web2py required tables.
     """
-    db.define(AuthUser, redefine=True, migrate=migrate)
-    db.define(AuthGroup, rname="w2p_auth_group", redefine=True, migrate=migrate)
-    db.define(AuthMembership, rname="w2p_auth_membership", redefine=True, migrate=migrate)
-    db.define(AuthPermission, rname="w2p_auth_permission", redefine=True, migrate=migrate)
-    db.define(AuthEvent, rname="w2p_auth_event", redefine=True, migrate=migrate)
+    type(db).define(db, AuthUser, redefine=True, migrate=migrate)
+    type(db).define(db, AuthGroup, rname="w2p_auth_group", redefine=True, migrate=migrate)
+    type(db).define(db, AuthMembership, rname="w2p_auth_membership", redefine=True, migrate=migrate)
+    type(db).define(db, AuthPermission, rname="w2p_auth_permission", redefine=True, migrate=migrate)
+    type(db).define(db, AuthEvent, rname="w2p_auth_event", redefine=True, migrate=migrate)

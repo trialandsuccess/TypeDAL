@@ -80,7 +80,7 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
         (_TypedalCacheDependency,),
         {"__module__": __name__, "entry": TypedField(cache)},
     )
-    return db.try_define(cache), db.try_define(dependency)
+    return type(db).try_define(db, cache), type(db).try_define(db, dependency)
 
 
 def cache_models(db: "TypeDAL") -> CacheModels:

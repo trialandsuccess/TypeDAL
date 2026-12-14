@@ -7,6 +7,7 @@ from __future__ import annotations
 # noinspection PyUnusedImports
 import asyncio
 import datetime as dt
+import functools
 import sys
 import typing as t
 import warnings
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 import pydal
+from pydal.base import TABLE_ARGS
 from pydal.helpers.classes import ExecutionHandler
 
 from .asynchronous import (
@@ -63,6 +65,14 @@ def _expression_subclasses() -> t.Iterator[type[Expression]]:
                 stack.append(subclass)
 
     return iter(seen)
+
+
+@functools.cache
+def _own_attributes(cls: type) -> frozenset[str]:
+    """
+    Return public attribute names defined on `cls` that do not exist on `pydal.DAL`.
+    """
+    return frozenset(name for name in dir(cls) if not name.startswith("_") and not hasattr(pydal.DAL, name))
 
 
 def _purge_dialect_expressions(adapter: t.Any) -> None:
@@ -340,6 +350,32 @@ class TypeDAL(_TypeDALBase):
         if config.caching:
             define_cache_models(self)
 
+    def define_table(self, tablename: str, *fields: Field | Table | str, **kwargs: t.Any) -> Table:
+        """
+        Define a pydal table, allowing names that collide with TypeDAL attributes.
+
+        pydal rejects table names that already exist as attributes on the DAL instance. For names added by
+        TypeDAL, this defines the table and binds it to `db.<tablename>`, shadowing the attribute on this
+        instance only. TypeDAL calls its own methods via the class; callers can reach a shadowed method the
+        same way (e.g. `TypeDAL.session(db)`).
+        """
+        if not isinstance(tablename, str) or tablename in self.tables or tablename not in _own_attributes(type(self)):
+            # redefines pass through: pydal skips its attribute check for tables already in self.tables
+            return super().define_table(tablename, *fields, **kwargs)
+
+        # pydal's define_table checks, without hasattr(self, tablename):
+        if invalid_kwargs := set(kwargs) - TABLE_ARGS:
+            raise SyntaxError(f'invalid table "{tablename}" attributes: {invalid_kwargs}')
+        if not fields and "fields" in kwargs:
+            fields = kwargs["fields"]
+        if self._check_reserved:
+            self.check_reserved_keyword(tablename)
+
+        # define eagerly: lazy tables rely on __getattr__, which is bypassed when a class attribute exists
+        table = self.lazy_define_table(tablename, *fields, **kwargs)
+        self.tables.append(tablename)
+        return table
+
     def session(self) -> AsyncSession:
         """
         Open an async transaction: `async with db.session(): ...`.
@@ -451,11 +487,12 @@ class TypeDAL(_TypeDALBase):
         Try to define a model with migrate or fall back to fake migrate.
         """
         try:
-            return self.define(model, migrate=self._migrate)
+            return type(self).define(self, model, migrate=self._migrate)
         except Exception as e:
             # clean up:
             self.rollback()
-            if (tablename := self.to_snake(model.__name__)) and tablename in dir(self):  # pragma: no branch
+            # check instance attributes only so a matching class method is not passed to delattr
+            if (tablename := type(self).to_snake(model.__name__)) and tablename in vars(self):  # pragma: no branch
                 delattr(self, tablename)
 
             if verbose:
@@ -467,7 +504,7 @@ class TypeDAL(_TypeDALBase):
                 )
 
             # try again:
-            return self.define(model, migrate=self._migrate, fake_migrate=self._migrate, redefine=True)
+            return type(self).define(self, model, migrate=self._migrate, fake_migrate=self._migrate, redefine=True)
 
     default_kwargs: t.ClassVar[AnyDict] = {
         # fields are 'required' (notnull) by default:
@@ -727,7 +764,7 @@ class TypeDAL(_TypeDALBase):
             names = {
                 model.__name__
                 for table in tables
-                if (model := (self.find_model(table) if isinstance(table, str) else table))
+                if (model := (type(self).find_model(self, table) if isinstance(table, str) else table))
             }
 
             do_filter = lambda name: name in names  # noqa: E731

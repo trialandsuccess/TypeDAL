@@ -28,7 +28,7 @@ dependencies = [
     # Note: pydal's newer 3.YYYYMMDD versions sort *below* this under PEP 440 and are excluded on purpose for now.
     # 20261107.0 moved adapters/dialects into pydal.backend_base/pydal.backends and is not supported yet.
     "pydal >= 20260520.0, < 20261107.0",
-    "pydal-stubs >= 0.2.0", # improved typing for pydal
+    "pydal-stubs >= 20260520.0, < 20261107.0", # improved typing for pydal; versioned with pydal
     "dill < 1", # caching
     "configuraptor >= 2.1.0, < 3", # config
     "Configurable-JSON < 2", # json dumping

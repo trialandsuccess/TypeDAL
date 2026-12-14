@@ -63,7 +63,7 @@ def setup_py4web_tables(db: TypeDAL) -> None:
     """
     Setup all the (default) required auth table.
     """
-    db.define(AuthUser, migrate=False, redefine=True)
+    type(db).define(db, AuthUser, migrate=False, redefine=True)
 
 
 __all__ = [
