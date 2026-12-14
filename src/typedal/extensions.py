@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 from pydal.adapters.base import BaseAdapter
 
+from .parsing import install_parse
 from .updates import install_update
 from .upsert import install_upsert
 
@@ -48,7 +49,8 @@ def install_decimal_guard(adapter: BaseAdapter) -> None:
 
 
 def install_extensions(adapter: BaseAdapter) -> None:
-    """Install the decimal guard and the upsert and affected-ID update extensions on `adapter`."""
+    """Install the decimal guard, the upsert and affected-ID update extensions and the row parser on `adapter`."""
     install_decimal_guard(adapter)
     install_upsert(adapter)
     install_update(adapter)
+    install_parse(adapter)

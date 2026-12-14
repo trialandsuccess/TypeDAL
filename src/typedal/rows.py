@@ -440,14 +440,13 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         Internal method to convert a Rows object to a TypedRows.
         """
         target_model = into or model
-
-        def build(row: Row) -> T_MetaInstance:
+        records: dict[int, T_MetaInstance] = {}
+        for row in rows:  # the order of the comprehension this replaces: id, instance, init
+            idx = cls._get_id(row, model)
             instance = t.cast(T_MetaInstance, target_model(row))
             if init:
                 init(instance, row)
-            return instance
-
-        records = {cls._get_id(row, model): build(row) for row in rows}
+            records[idx] = instance
         return cls(rows, model, records=records, metadata=metadata)
 
     def __getstate__(self) -> AnyDict:

@@ -228,6 +228,67 @@ typedal typescript.generate --output-file src/types/typedal.ts
 Configuration details for `typescript.generate` (including `typescript_output`) are documented in
 [7. Configuration](./7_configuration.md).
 
+## Performance and fast paths
+
+TypeDAL includes several automatic fast paths over PyDAL's default execution. Each one checks whether the table,
+adapter, parser, or model is stock and falls back to PyDAL's standard path whenever custom behavior is present.
+
+### Batched `bulk_insert`
+
+On PostgreSQL and SQLite 3.35+ (backends supporting `RETURNING`), `Model.bulk_insert(items)` inserts rows using
+multi-row `INSERT ... RETURNING` statements in batches of up to 500 rows (capped by statement size: 1 MiB, or
+SQLite's `SQLITE_LIMIT_SQL_LENGTH`), then re-selects the inserted rows into a `TypedRows` result. When only TypeDAL's
+own cache invalidation hook is attached, the cache is probed once per `bulk_insert` call rather than once per row.
+
+TypeDAL falls back to PyDAL's row-by-row `bulk_insert` whenever batching cannot guarantee identical per-row behavior:
+
+- Backends without `RETURNING` support (such as MySQL or older SQLite)
+- Autocommit connections
+- Custom adapters, execution handlers, table classes, or `SQLCustomType` fields
+- Tables with `_on_insert_error`, keyed tables (`primarykey=[...]`), or user-registered `after_insert` hooks
+- Rows containing callable values or SQL `Expression`/`Query` values
+- Non-plain database tables: triggers, self-referencing foreign keys, database defaults on omitted columns, PostgreSQL
+  rules / `CHECK` constraints / partitioned or inherited tables, or SQLite `ON CONFLICT` clauses
+
+When batching is active, a failing row (for example a constraint violation) fails its entire batch rather than leaving
+earlier rows from the same batch inserted; transaction handling remains with the caller.
+
+### Cache invalidation probing
+
+Tables defined with `cache_dependency=True` (the default) register `after_insert`, `after_update`, and `before_delete`
+hooks to keep `typedal_cache` consistent. Before running an invalidation `DELETE`, TypeDAL probes
+`typedal_cache_dependency` (`LIMIT 1`) to check whether any cache entry depends on the modified table and skips the
+delete when nothing is cached for it.
+
+- Because no-op invalidations no longer issue a `DELETE` on `typedal_cache`, database triggers attached to the internal
+  `typedal_cache` table will not fire for them.
+- If `typedal_cache` or `typedal_cache_dependency` has a `_common_filter`, a `request_tenant` field, or custom delete
+  hooks, TypeDAL skips the probe and runs the regular invalidation path.
+
+### Per-column row parsing (`fast_parse`)
+
+TypeDAL installs a per-column row parser on stock PyDAL `SQLAdapter` instances. For selects of plain table fields
+returning 3 or more rows, it resolves per-column parsing decisions once (registered parser, `filter_out`, `id` alias,
+record operators, lazy reference sets) instead of repeating those lookups for every cell.
+
+Smaller result sets, non-field expressions, and customized adapters, `Parser`s, or `Row` classes (checked per call, so
+runtime overrides are respected too) fall back to PyDAL's `parse`. Mutating a field's `filter_out` or a parser's
+registered converter *while a select is being parsed* is not supported.
+
+### Lightweight delete IDs and model hydration
+
+- **Delete ID lookup:** `QueryBuilder.delete()` and the `before_delete` cache hook fetch matching IDs directly with a
+  lightweight `select("id", processor=first_column)` instead of building intermediate `Row` objects, falling back when
+  the `Set`, adapter, `Row`, or `Rows` class is customized.
+- **Model hydration:** `TypedTable(row)` and `TypedRows.from_rows()` bypass metaclass column lookups and copy plain
+  `Row` storage directly into model instances when neither the model, metaclass, nor `Row` storage customizes lookup.
+
+### Benchmarks
+
+The repository includes a benchmark suite under `benchmarks/` comparing TypeDAL against plain PyDAL across reads,
+writes, joins, hydration, and cold-start paths on SQLite and PostgreSQL. See `benchmarks/README.md` in the repository
+for usage (`python -m benchmarks --help`).
+
 ---
 
 Want the ORM without blocking the event loop?
