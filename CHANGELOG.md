@@ -2,6 +2,15 @@
 
 <!--next-version-placeholder-->
 
+## v6.1.2 (2026-12-14)
+
+### Fix
+* allow table names that clash with TypeDAL attributes such as `session`
+
+### Documentation
+* **style:** switch to a branded Material theme
+* **style:** increase readability on readthedocs theme
+
 ## v6.1.1 (2026-11-13)
 
 ### Fix
