@@ -3,6 +3,7 @@ Filtering on SQLCustomType fields: pydal 20261107.0 inlined their values unquote
 """
 
 import datetime as dt
+import typing as t
 import uuid
 from collections.abc import Iterator
 
@@ -10,7 +11,7 @@ import pytest
 from pydal.helpers.classes import SQLCustomType
 
 from src.typedal import TypeDAL, TypedField, TypedTable
-from src.typedal.fields import TimestampField, UUIDField
+from src.typedal.fields import TimestampField, UUIDField, safe_encode_native_timestamp
 
 NativeTextField = SQLCustomType(type="string", native="text", encoder=str)
 
@@ -76,6 +77,49 @@ def test_select_by_timestamp_field(db: TypeDAL):
 
     assert [row.id for row in rows] == [wanted.id]
     assert CustomTimestampRow.where(CustomTimestampRow.created > moment).count() == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        (dt.datetime(2026, 11, 7, 12, 30, 15, 123456), "'2026-11-07 12:30:15.123456'"),
+        (dt.date(2026, 11, 7), "'2026-11-07'"),
+        ("2026-11-07T12:30:15", "'2026-11-07 12:30:15'"),
+        ("2026-11-07", "'2026-11-07 00:00:00'"),
+    ],
+)
+def test_encode_native_timestamp(value: dt.datetime | dt.date | str | None, expected: str | None):
+    assert safe_encode_native_timestamp(value) == expected
+
+
+def test_encode_native_timestamp_rejects_other_values():
+    with pytest.raises(ValueError):
+        safe_encode_native_timestamp("2000-01-01' OR '1'='1")
+
+    with pytest.raises(TypeError):
+        safe_encode_native_timestamp(t.cast(t.Any, 20261107))
+
+
+def test_timestamp_field_accepts_iso_strings(db: TypeDAL):
+    moment = dt.datetime(2026, 11, 7, 12, 30, 15, 123456)
+    wanted = CustomTimestampRow.insert(created=moment.isoformat())
+    CustomTimestampRow.insert(created=moment + dt.timedelta(days=1))
+
+    rows = CustomTimestampRow.where(CustomTimestampRow.created == str(moment)).collect()
+
+    assert [row.id for row in rows] == [wanted.id]
+
+
+def test_timestamp_field_rejects_injection(db: TypeDAL):
+    CustomTimestampRow.insert(created=dt.datetime(2026, 11, 7))
+    hostile = "2000-01-01' OR '1'='1"
+
+    with pytest.raises(ValueError):
+        CustomTimestampRow.where(CustomTimestampRow.created == hostile).count()
+
+    with pytest.raises(ValueError):
+        CustomTimestampRow.insert(created=hostile)
 
 
 def test_custom_type_values_are_not_inlined_unquoted(db: TypeDAL):

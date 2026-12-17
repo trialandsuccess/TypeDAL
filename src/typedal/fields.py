@@ -519,14 +519,26 @@ Bigint = BigintField
 ## Custom:
 
 
-def safe_encode_native_timestamp(value: dt.datetime | None) -> str | None:
+def safe_encode_native_timestamp(value: dt.datetime | dt.date | str | None) -> str | None:
     """
-    Encode timestamp values for SQL without turning None into the string 'None'.
+    Encode timestamp values as a quoted SQL literal, without turning None into the string 'None'.
+
+    PyDAL puts this output into the SQL as-is (it only quotes and escapes custom types declared as string, text or
+    json), so strings are parsed first: anything that is not an ISO 8601 date or datetime raises a ValueError instead
+    of ending up in the query.
     """
     if value is None:
         return None
 
-    return f"'{value}'"
+    if isinstance(value, str):
+        value = dt.datetime.fromisoformat(value)
+
+    if isinstance(value, dt.datetime):
+        return f"'{value.isoformat(sep=' ')}'"
+    elif isinstance(value, dt.date):
+        return f"'{value.isoformat()}'"
+    else:
+        raise TypeError(f"Expected a datetime, date or ISO 8601 string for a timestamp field, got {type(value)}")
 
 
 NativeTimestampField = SQLCustomType(

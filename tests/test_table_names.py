@@ -70,3 +70,22 @@ def test_define_typed_table_named_session(db: TypeDAL) -> None:
 
     assert Session(row.id).token == "abc"
     assert db["session"]._tablename == "session"
+
+
+def test_typedal_attribute_name_rejects_invalid_table_arguments(db: TypeDAL) -> None:
+    with pytest.raises(SyntaxError, match="bogus"):
+        db.define_table("session", Field("token"), bogus=True)
+
+
+def test_typedal_attribute_name_accepts_fields_keyword(db: TypeDAL) -> None:
+    table = db.define_table("session", fields=[Field("token")])
+
+    assert table.fields == ["id", "token"]
+
+
+def test_typedal_attribute_name_is_checked_for_reserved_keywords() -> None:
+    with contextlib.closing(TypeDAL("sqlite:memory", check_reserved=["all"], enable_typedal_caching=False)) as database:
+        database.define_table("define", Field("token"))
+
+        with pytest.raises(SyntaxError, match="reserved"):
+            database.define_table("session", Field("token"))
