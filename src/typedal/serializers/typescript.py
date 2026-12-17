@@ -52,7 +52,7 @@ class TypedDictRegistry(Singleton):
         If the world is unavailable (typtyp not installed), registration is local only.
         """
         name = name or model.__name__
-        raw_typed_dict = t.TypedDict(name, fields or {})  # ty: ignore[invalid-argument-type, mismatched-type-name]
+        raw_typed_dict = t.TypedDict(name, fields or {})  # ty: ignore[invalid-argument-type, mismatched-typeddict-name]
         typed_dict = t.cast(type[dict[str, t.Any]], raw_typed_dict)
         self._types[model] = typed_dict
         self.add_to_world(typed_dict, name=name)

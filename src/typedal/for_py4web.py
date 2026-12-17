@@ -39,20 +39,20 @@ class DAL(TypeDAL, Fixture, metaclass=PY4WEB_DAL_SINGLETON):  # pragma: no cover
     Fixture similar to the py4web pydal fixture, but for typedal.
     """
 
-    def on_request(self, _: AnyDict) -> None:  # ty: ignore[invalid-method-override]
+    def on_request(self, _: AnyDict) -> None:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Make sure there is a database connection when a request comes in.
         """
         self.get_connection_from_pool_or_new()
         threadsafevariable.ThreadSafeVariable.restore(ICECUBE)
 
-    def on_error(self, _: AnyDict) -> None:  # ty: ignore[invalid-method-override]
+    def on_error(self, _: AnyDict) -> None:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Rollback db on error.
         """
         self.recycle_connection_in_pool_or_close("rollback")
 
-    def on_success(self, _: AnyDict) -> None:  # ty: ignore[invalid-method-override]
+    def on_success(self, _: AnyDict) -> None:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Commit db on success.
         """

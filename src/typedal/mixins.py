@@ -106,7 +106,7 @@ class HAS_UNIQUE_SLUG(IS_NOT_IN_DB):
         """
         super().__init__(db, field, error_message)
 
-    def validate[T](self, original: T, record_id: t.Optional[int] = None) -> T:  # ty: ignore[invalid-method-override]
+    def validate[T](self, original: T, record_id: t.Optional[int] = None) -> T:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performs checks to see if the slug already exists for a different row.
         """
@@ -370,7 +370,7 @@ class PydanticMixin(Mixin):
     @staticmethod
     def _make_instance_converter(model_cls: type, fields: dict[str, t.Any]) -> t.Callable[[t.Any], t.Any]:
         _PRIMITIVES = (str, float, bool, bytes)
-        relationship_names = set(model_cls.get_relationships()) if hasattr(model_cls, "get_relationships") else set()  # ty: ignore[call-non-callable]
+        relationship_names = set(model_cls.get_relationships()) if hasattr(model_cls, "get_relationships") else set()  # ty: ignore[not-callable]
 
         def convert(value: t.Any) -> t.Any:
             if isinstance(value, dict):

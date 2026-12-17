@@ -21,6 +21,7 @@ from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
 from .core import TypeDAL
 from .helpers import all_dict, classproperty, filter_out, throw
+from .pydal_compat import inline_sql
 from .serializers import as_json
 from .types import (
     AffectedSet,
@@ -260,7 +261,8 @@ class TableMeta(type):
     def _insert(self, **fields: t.Any) -> str:
         table = self._ensure_table_defined()
 
-        return str(table._insert(**fields))
+        with inline_sql(table._db._adapter):
+            return str(table._insert(**fields))
 
     def bulk_insert(self: t.Type[T_MetaInstance], items: list[AnyDict]) -> "TypedRows[T_MetaInstance]":
         """
@@ -565,13 +567,13 @@ class TableMeta(type):
         """
         Async twin of `insert()`.
         """
-        return await run_async(self._ensure_db(), self.insert, **fields)  # ty: ignore[invalid-return-type]
+        return await run_async(self._ensure_db(), self.insert, **fields)  # ty: ignore[invalid-explicit-return]
 
     async def bulk_insert_async(self: t.Type[T_MetaInstance], items: list[AnyDict]) -> "TypedRows[T_MetaInstance]":
         """
         Async twin of `bulk_insert()`.
         """
-        return await run_async(self._ensure_db(), self.bulk_insert, items)  # ty: ignore[invalid-return-type]
+        return await run_async(self._ensure_db(), self.bulk_insert, items)
 
     async def update_or_insert_async(
         self: t.Type[T_MetaInstance],
@@ -581,7 +583,7 @@ class TableMeta(type):
         """
         Async twin of `update_or_insert()`.
         """
-        return await run_async(  # ty: ignore[invalid-return-type]
+        return await run_async(  # ty: ignore[invalid-explicit-return]
             self._ensure_db(),
             self.update_or_insert,
             query,
@@ -597,7 +599,7 @@ class TableMeta(type):
         """Async twin of upsert(), including its before-hook policies and after-hook contract."""
         table = self._ensure_table_defined()
         check_before_hooks(table._before_insert, table._before_update, self._upsert_hook_registrations, self.__name__)
-        return await run_async(self._ensure_db(), self._upsert, key, **values)  # ty: ignore[invalid-return-type]
+        return await run_async(self._ensure_db(), self._upsert, key, **values)  # ty: ignore[invalid-explicit-return]
 
     async def validate_and_insert_async(
         self: t.Type[T_MetaInstance],
@@ -606,7 +608,7 @@ class TableMeta(type):
         """
         Async twin of `validate_and_insert()`.
         """
-        return await run_async(self._ensure_db(), self.validate_and_insert, **fields)  # ty: ignore[invalid-return-type]
+        return await run_async(self._ensure_db(), self.validate_and_insert, **fields)  # ty: ignore[invalid-explicit-return]
 
     async def validate_and_update_async(
         self: t.Type[T_MetaInstance],
@@ -616,7 +618,7 @@ class TableMeta(type):
         """
         Async twin of `validate_and_update()`.
         """
-        return await run_async(  # ty: ignore[invalid-return-type]
+        return await run_async(  # ty: ignore[invalid-explicit-return]
             self._ensure_db(),
             self.validate_and_update,
             query,
@@ -631,7 +633,7 @@ class TableMeta(type):
         """
         Async twin of `validate_and_update_or_insert()`.
         """
-        return await run_async(  # ty: ignore[invalid-return-type]
+        return await run_async(  # ty: ignore[invalid-explicit-return]
             self._ensure_db(),
             self.validate_and_update_or_insert,
             query,
@@ -1286,7 +1288,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         row = self._ensure_matching_row()
         yield from iter(row)
 
-    def __getitem__(self, item: str) -> t.Any:  # ty: ignore[invalid-method-override]
+    def __getitem__(self, item: str) -> t.Any:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Allows dictionary notation to get columns.
         """
