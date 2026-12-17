@@ -2,6 +2,11 @@
 
 <!--next-version-placeholder-->
 
+## v6.1.3 (2026-12-17)
+
+### Fix
+* **pydal:** support newer PyDAL releases
+
 ## v6.1.2 (2026-12-14)
 
 ### Fix
