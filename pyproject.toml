@@ -25,11 +25,13 @@ classifiers = [
 ]
 dependencies = [
     # core; 20260520.0 is the first release with Set._apply_update, which UpdateSet relies on.
-    # 20261107.0 moved adapters/dialects into pydal.backend_base and pydal.backends; typedal.pydal_compat
-    # handles both layouts and CI tests against both (see .github/workflows/checks.yml).
+    # 20261107.0 is excluded: its query translator drops the type of SQLCustomType fields (UUIDField,
+    # TimestampField, ...) and inlines values compared against them unquoted and unescaped, which breaks those
+    # filters and allows SQL injection. typedal.pydal_compat already handles its new module layout, so lift this cap
+    # once a PyDAL release passes tests/test_custom_type_queries.py (CI runs it against the latest PyDAL).
     # Note: pydal's newer 3.YYYYMMDD versions sort *below* this under PEP 440 and are excluded on purpose for now.
-    "pydal >= 20260520.0",
-    "pydal-stubs >= 20260520.0", # improved typing for pydal; versioned with pydal
+    "pydal >= 20260520.0, < 20261107.0",
+    "pydal-stubs >= 20260520.0, < 20261107.0", # improved typing for pydal; versioned with pydal
     "dill < 1", # caching
     "configuraptor >= 2.1.0, < 3", # config
     "Configurable-JSON < 2", # json dumping

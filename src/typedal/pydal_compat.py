@@ -5,6 +5,9 @@ PyDAL 20261107.0 merged the `adapters`, `dialects`, `parsers` and `representers`
 `pydal.backend_base` (the shared base classes) and `pydal.backends` (one module per database), and renamed
 `PostgreDialect` to `PostgresDialect`. The classes themselves kept their behavior, so TypeDAL only needs to know
 where to import them from. Everything else TypeDAL uses from PyDAL kept its location.
+
+TypeDAL currently requires PyDAL < 20261107.0 (see pyproject.toml): that release inlines values compared against
+SQLCustomType fields unquoted. The support for the new layout stays, so lifting the cap is a dependency change only.
 """
 
 import typing as t
