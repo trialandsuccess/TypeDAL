@@ -49,13 +49,13 @@ cli = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.3", # first release that supports pydal >= 20261107.0
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 migrations = [
     "tabulate",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.3", # first release that supports pydal >= 20261107.0
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
     "edwh-migrate>=0.8.0",
     # cli:
     "typer >=0.18, <0.19",
@@ -63,7 +63,7 @@ migrations = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.3", # first release that supports pydal >= 20261107.0
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 typescript = [
@@ -74,7 +74,7 @@ typescript = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.3", # first release that supports pydal >= 20261107.0
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 all = [
@@ -89,7 +89,7 @@ all = [
     "questionary",
     "tomlkit",
     "pydal2sql[all]>=1.3.5",
-    "pydal2sql-core>=0.7.3", # first release that supports pydal >= 20261107.0
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 dev = [
