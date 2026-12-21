@@ -18,10 +18,7 @@ Person.bulk_insert([{"name": "Bob"}, {"name": "Alice"}])
 
 Where pydal returns the ID of the newly inserted row, TypeDAL will return a Person instance.
 
-`bulk_insert()` inserts multiple rows and returns a `TypedRows` set of the new instances (re-selected so
-database-populated defaults and triggers are present). On PostgreSQL and SQLite 3.35+, plain inserts are sent as
-batched multi-row `INSERT ... RETURNING` statements instead of PyDAL's row-by-row loop; see
-[Performance and fast paths](./10_advanced_apis.md#performance-and-fast-paths) for fallback rules and caveats.
+`bulk_insert()` inserts multiple rows and returns a `TypedRows` set of the new instances. On PostgreSQL and SQLite 3.35+, plain inserts run as batched `INSERT ... RETURNING *` statements instead of PyDAL's row-by-row loop; see [Performance and fast paths](./10_advanced_apis.md#performance-and-fast-paths) for fallback rules.
 
 ## Select
 
@@ -290,8 +287,7 @@ class ...
 ```
 
 In order to enable this functionality, TypeDAL adds `after_insert`, `after_update`, and `before_delete` hooks to your
-tables, which manage the dependencies. When nothing is cached for a table, writes skip the invalidation delete after a
-lightweight probe. You can disable these hooks entirely by passing `cache_dependency=False` to `db.define`.
+tables. When nothing is cached for a table, writes skip the invalidation delete. You can disable these hooks by passing `cache_dependency=False` to `db.define`.
 Be aware doing this might break some caching functionality!
 
 **Note:** For caching function results (instead of just query results),
