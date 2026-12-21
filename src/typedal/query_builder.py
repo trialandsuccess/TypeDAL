@@ -28,13 +28,14 @@ from .helpers import (
     filter_out,
     first_column,
     looks_like,
+    normalize_table_key_name,
     normalize_table_keys,
     paused_gc,
     plain_rows,
     prepare_select,
     throw,
 )
-from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
+from .tables import TableMeta, TypedTable, _plain_storage, _TypedTable, stock_hydration
 from .types import (
     CacheMetadata,
     Condition,
@@ -1559,35 +1560,202 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         # id: [Row]
         raw_per_id: dict[t.Any, list[t.Any]] = defaultdict(list)
 
-        # Track what we've seen: (parent record, column, relation id) -> instance
-        seen_relations: SeenRelations = {}
+        object_new = object.__new__
+        row_cls = Row
+        main_table_name = str(main_table)
+        into_stock = stock_hydration(into)
+        if into_stock:
+            into._ensure_table_defined()
 
-        for row in rows:
-            main = row[main_table]
-            main_id = main.id
+        rel_cols = tuple(self.relationships.keys())
+        rel_defaults = tuple((col, rel.multiple) for col, rel in self.relationships.items())
 
-            raw_per_id[main_id].append(normalize_table_keys(row))
-
-            if main_id not in records:
-                records[main_id] = t.cast(T_MetaInstance, into(main))
-                if _init:
-                    _init(t.cast(_TypedTable, records[main_id]), row)
-                records[main_id]._with = list(self.relationships.keys())
-
-                # Setup all relationship defaults (once)
-                for col, relationship in self.relationships.items():
-                    records[main_id][col] = [] if relationship.multiple else None
-
-            # Process each top-level relationship
-            for column, relation in self.relationships.items():
-                self._process_relationship_data(
-                    row=row,
-                    column=column,
-                    relation=relation,
-                    parent_record=records[main_id],
-                    seen_relations=seen_relations,
-                    db=db,
+        # Pre-compile per-query relationship plan to avoid repeated alias/table/looks_like work per row
+        def _compile_plan(
+            rels: dict[str, Relationship[t.Any]],
+        ) -> tuple[tuple[t.Any, ...], ...]:
+            nodes: list[tuple[t.Any, ...]] = []
+            for col, rel in rels.items():
+                alias_key = _join_alias(col, rel)
+                fallback_name = rel.get_table_name()
+                rel_table = rel.get_table(db)
+                is_typed = looks_like(rel_table, TypedTable)
+                is_stock = is_typed and stock_hydration(rel_table)
+                if is_stock:
+                    rel_table._ensure_table_defined()
+                nested_plan = _compile_plan(rel.nested) if rel.nested else ()
+                # seen_by_parent: id(parent_record) -> {rel_id: instance}
+                nodes.append(
+                    (
+                        col,
+                        alias_key,
+                        fallback_name,
+                        rel_table,
+                        is_typed,
+                        is_stock,
+                        rel.multiple,
+                        nested_plan,
+                        {},
+                    )
                 )
+            return tuple(nodes)
+
+        plan = _compile_plan(self.relationships)
+
+        def _hydrate_stock(model_cls: t.Any, inner: Row) -> t.Any:
+            storage = inner.__dict__
+            if type(storage) is dict and "id" in storage and _plain_storage(storage):
+                inst = object_new(model_cls)
+                own = inst.__dict__
+                own["_row"] = inner
+                own.update(storage)
+                own["as_dict"] = inst._as_dict
+                own["__json__"] = own["as_json"] = inst._as_json
+                own["as_xml"] = inst._as_xml
+                own["update"] = inst._update
+                own["delete_record"] = inst._delete_record
+                own["update_record"] = inst._update_record
+                return inst
+            return model_cls(inner)
+
+        def _apply_plan(
+            rdict: dict[str, t.Any] | None,
+            row: t.Any,
+            parent_record: t.Any,
+            parent_stock: bool,
+            nodes: tuple[tuple[t.Any, ...], ...],
+        ) -> None:
+            parent_id = id(parent_record)
+            parent_own = parent_record.__dict__ if parent_stock else None
+            parent_row_dict = parent_own["_row"].__dict__ if (parent_own is not None and type(parent_own.get("_row")) is row_cls) else None
+
+            for (
+                col,
+                alias_key,
+                fallback_name,
+                rel_table,
+                is_typed,
+                is_stock,
+                multiple,
+                nested_plan,
+                seen_by_parent,
+            ) in nodes:
+                if rdict is not None:
+                    relation_data = rdict.get(alias_key)
+                    if relation_data is None and alias_key not in rdict:
+                        relation_data = rdict.get(fallback_name)
+                else:
+                    relation_data = row[alias_key] if alias_key in row else row.get(fallback_name)
+
+                if not relation_data:
+                    continue
+                if type(relation_data) is row_cls and type(relation_data.__dict__) is dict:
+                    rel_id = relation_data.__dict__.get("id")
+                else:
+                    rel_id = relation_data.id
+                if rel_id is None:
+                    continue
+
+                seen_for_parent = seen_by_parent.get(parent_id)
+                if seen_for_parent is not None:
+                    if (seen := seen_for_parent.get(rel_id)) is not None:
+                        if nested_plan:
+                            _apply_plan(rdict, row, seen, is_stock, nested_plan)
+                        continue
+                else:
+                    seen_for_parent = seen_by_parent[parent_id] = {}
+
+                if is_stock and type(relation_data) is row_cls:
+                    instance = _hydrate_stock(rel_table, relation_data)
+                elif is_typed:
+                    instance = rel_table(relation_data)
+                else:
+                    instance = relation_data
+                seen_for_parent[rel_id] = instance
+
+                if nested_plan:
+                    inst_own = instance.__dict__
+                    for n_col, _, _, _, _, _, n_mult, _, _ in nested_plan:
+                        if n_col not in inst_own:
+                            inst_own[n_col] = [] if n_mult else None
+                    _apply_plan(rdict, row, instance, is_stock, nested_plan)
+
+                if multiple:
+                    if parent_own is not None:
+                        parent_own[col].append(instance)
+                    else:
+                        parent_record[col].append(instance)
+                else:
+                    if parent_own is not None:
+                        parent_own[col] = instance
+                        if parent_row_dict is not None:
+                            parent_row_dict[col] = instance
+                    else:
+                        parent_record[col] = instance
+
+        # Precompute key normalization map once from the first exact Row
+        norm_first_keys: t.Any = None
+        norm_key_pairs: tuple[tuple[str, str], ...] = ()
+
+        # Iterate raw rows directly when possible (joined rows have len > 1, so Rows.__getitem__ returns them as-is)
+        raw_rows_iter: t.Iterable[t.Any] = (
+            rows.records if type(rows) is Rows else rows
+        )
+
+        for row in raw_rows_iter:
+            rdict = row.__dict__ if type(row) is row_cls and type(row.__dict__) is dict else None
+            if rdict is not None and "_extra" not in rdict:
+                main = rdict.get(main_table_name)
+                if main is None:
+                    main = row[main_table]
+                rkeys = rdict.keys()
+                if rkeys == norm_first_keys:
+                    norm_row = object_new(row_cls)
+                    norm_row.__dict__ = {nk: rdict[rk] for rk, nk in norm_key_pairs}
+                else:
+                    norm_first_keys = rkeys
+                    norm_key_pairs = tuple((k, normalize_table_key_name(k)) for k in rkeys)
+                    norm_row = object_new(row_cls)
+                    norm_row.__dict__ = {nk: rdict[rk] for rk, nk in norm_key_pairs}
+            else:
+                rdict = None
+                main = row[main_table]
+                norm_row = normalize_table_keys(row)
+
+            if type(main) is row_cls and type(main.__dict__) is dict and "id" in main.__dict__:
+                main_id = main.__dict__["id"]
+            else:
+                main_id = main.id
+
+            raw_per_id[main_id].append(norm_row)
+
+            parent_record = records.get(main_id)
+            if parent_record is None:
+                if into_stock and type(main) is row_cls:
+                    parent_record = t.cast(T_MetaInstance, _hydrate_stock(into, main))
+                else:
+                    parent_record = t.cast(T_MetaInstance, into(main))
+                records[main_id] = parent_record
+                if _init:
+                    _init(t.cast(_TypedTable, parent_record), row)
+                if into_stock:
+                    p_own = parent_record.__dict__
+                    p_row_dict = p_own["_row"].__dict__ if type(p_own.get("_row")) is row_cls else None
+                    with_list = list(rel_cols)
+                    p_own["_with"] = with_list
+                    if p_row_dict is not None:
+                        p_row_dict["_with"] = with_list
+                    for col, mult in rel_defaults:
+                        val: t.Any = [] if mult else None
+                        p_own[col] = val
+                        if p_row_dict is not None:
+                            p_row_dict[col] = val
+                else:
+                    parent_record._with = list(rel_cols)
+                    for col, mult in rel_defaults:
+                        parent_record[col] = [] if mult else None
+
+            _apply_plan(rdict, row, parent_record, into_stock, plan)
 
         return _to(rows, self.model, records, metadata=metadata, raw=raw_per_id)
 
@@ -1965,6 +2133,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         if not isinstance(self.model, TableMeta):
             # old-style pydal table: keep pydal semantics and return raw Row
+            return row
+
+        if type(row) is self.model and stock_hydration(self.model):
             return row
 
         return self.model.from_row(row)  # ty: ignore[invalid-argument-type]

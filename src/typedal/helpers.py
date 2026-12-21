@@ -700,7 +700,17 @@ def sql_expression(
     )
 
 
-def normalize_table_keys(row: Row, pattern: re.Pattern[str] = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")) -> Row:
+_NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
+
+
+def normalize_table_key_name(key: str, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> str:
+    """Strip a 5+ digit numeric hash suffix from a single table key name."""
+    if match := pattern.match(key):
+        return match.group(1)
+    return key
+
+
+def normalize_table_keys(row: Row, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> Row:
     """
     Normalize table keys in a PyDAL Row object by stripping numeric hash suffixes from table names.
 
