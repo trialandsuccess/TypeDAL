@@ -67,8 +67,36 @@ class SerializedJson(ConfigurableJsonEncoder):
         return _rules.get(_type, JSONRule(transform=self._default) if with_default else None)
 
 
+def _default_encode(o: t.Any) -> t.Any:
+    if type(o) is set:
+        return list(o)
+    if hasattr(o, "as_dict"):
+        return o.as_dict()
+    if hasattr(o, "asdict"):
+        return o.asdict()
+    if hasattr(o, "_asdict"):
+        return o._asdict()
+    if hasattr(o, "_as_dict"):
+        return o._as_dict()
+    if hasattr(o, "to_dict"):
+        return o.to_dict()
+    if hasattr(o, "todict"):
+        return o.todict()
+    if hasattr(o, "_todict"):
+        return o._todict()
+    if hasattr(o, "_to_dict"):
+        return o._to_dict()
+    if hasattr(o, "__json__"):
+        return o.__json__() if callable(o.__json__) else o.__json__
+    if hasattr(o, "__dict__"):
+        return o.__dict__
+    return str(o)
+
+
 def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str:
     """
     Encode anything to JSON with some improved defaults.
     """
-    return json.dumps(something, indent=indent, cls=SerializedJson, **kw)
+    if "cls" in kw or "default" in kw:
+        return json.dumps(something, indent=indent, **kw)
+    return json.dumps(something, indent=indent, default=_default_encode, **kw)

@@ -2343,7 +2343,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         def fetch_page(number: int) -> TypedRows[T_MetaInstance]:
             return self.__limit(chunk_size, number).collect()
 
-        while rows := await self._run_async(fetch_page)(page):
+        run_page = self._run_async(fetch_page)
+        while rows := await run_page(page):
             yield rows
             page += 1
 

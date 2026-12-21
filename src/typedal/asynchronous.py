@@ -431,7 +431,10 @@ def current_session(db: "TypeDAL") -> "AsyncSession | None":
     Bindings inherited from a parent task are ignored, so sibling tasks can't interleave
     statements on one connection.
     """
-    binding = ACTIVE_SESSIONS.get({}).get(id(db))
+    sessions = ACTIVE_SESSIONS.get(None)
+    if sessions is None:
+        return None
+    binding = sessions.get(id(db))
     if binding is None or binding.task is not asyncio.current_task():
         return None
 
@@ -496,8 +499,10 @@ class AsyncSession:
 
         It shares the session's connection and transaction.
         """
-        worker = await self._acquire()
-        return await worker.run(functools.partial(fn, *args, **kwargs))
+        if (worker := self._worker) is None:
+            worker = await self._acquire()
+        call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
+        return await worker.run(call)
 
     async def commit(self) -> None:
         """Commit this transaction and release the worker. A no-op if nothing ran yet."""
@@ -595,7 +600,7 @@ async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, 
     Inside a session it joins that session's worker and transaction. Outside one it borrows a
     worker and commits before returning, so the write isn't silently lost to the next borrower.
     """
-    call = functools.partial(fn, *args, **kwargs)
+    call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
 
     if session := current_session(db):
         return await session.run_sync(call)
@@ -616,7 +621,7 @@ async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.a
     if readers is None or current_session(db):
         return await run_async(db, fn, *args, **kwargs)
 
-    call = functools.partial(fn, *args, **kwargs)
+    call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
     try:
         return await asyncio.wrap_future(readers.submit(functools.partial(run_read_only, db, call)))
     except Exception as e:
