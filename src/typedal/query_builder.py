@@ -1627,7 +1627,11 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         ) -> None:
             parent_id = id(parent_record)
             parent_own = parent_record.__dict__ if parent_stock else None
-            parent_row_dict = parent_own["_row"].__dict__ if (parent_own is not None and type(parent_own.get("_row")) is row_cls) else None
+            parent_row_dict = (
+                parent_own["_row"].__dict__
+                if parent_own is not None and type(parent_own.get("_row")) is row_cls
+                else None
+            )
 
             for (
                 col,

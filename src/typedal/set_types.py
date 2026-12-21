@@ -59,7 +59,7 @@ def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
     fields = key_fields(table)
     if len(fields) == 1:
         if len(ids) == 1:
-            return t.cast("Query", fields[0] == ids[0])
+            return fields[0] == ids[0]
         return fields[0].belongs(ids)
     if not ids:
         return fields[0].belongs(ids)

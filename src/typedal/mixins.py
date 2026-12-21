@@ -269,7 +269,10 @@ except ImportError:
 
 
 _DUMP_PRIMITIVES = frozenset({str, int, float, bool, bytes})
-_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[t.Any, ...], tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]]]" = weakref.WeakKeyDictionary()
+type _PydanticFieldsEntry = tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]
+_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[t.Any, ...], _PydanticFieldsEntry]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:

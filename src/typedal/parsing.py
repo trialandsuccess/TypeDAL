@@ -9,12 +9,12 @@ import typing as t
 from collections import defaultdict
 
 from pydal.adapters.base import BaseAdapter, SQLAdapter
-from pydal.objects import Reference, Row
+from pydal.objects import Row
 from pydal.parsers import Parser, ParserMethodWrapper
 from pydal.parsers.base import BasicParser, DateTimeParser
 from pydal.parsers.sqlite import SQLiteParser
 
-from .types import Rows
+from .types import Reference, Rows
 
 # exact types for which parse_value's "try value.decode()" does nothing; other types take pydal's parse_value
 _PLAIN_TYPES: frozenset[type] = frozenset(
@@ -146,7 +146,7 @@ def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -
             and getattr(convert.call, "__func__", None) is _WRAPPER_CALL_WITH_EXTRAS
             and convert.f is _BASIC_REFERENCE
         ):
-            referee = convert.extra(convert.parser, field_type)["referee"]
+            referee = convert.extra(convert.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
             if "." in referee:
                 kind, convert = _RAW, None
             elif not adapter.db._lazy_tables:
@@ -297,13 +297,11 @@ def _parse_field_rows(
                     if value is not None and vtype not in plain_types:
                         value = parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_INT:
-                    if vtype is not int:
-                        if value is not None:
-                            value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
+                    if vtype is not int and value is not None:
+                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_FLOAT:
-                    if vtype is not float:
-                        if value is not None:
-                            value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
+                    if vtype is not float and value is not None:
+                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_BOOL:
                     if vtype is not bool and value is not None:
                         if value == extra[0]:
@@ -392,13 +390,11 @@ def _parse_field_rows(
                     if value is not None and vtype not in plain_types:
                         value = parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_INT:
-                    if vtype is not int:
-                        if value is not None:
-                            value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
+                    if vtype is not int and value is not None:
+                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_FLOAT:
-                    if vtype is not float:
-                        if value is not None:
-                            value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
+                    if vtype is not float and value is not None:
+                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
                 elif kind == _FAST_BOOL:
                     if vtype is not bool and value is not None:
                         if value == extra[0]:

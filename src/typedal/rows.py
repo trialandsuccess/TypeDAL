@@ -479,7 +479,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
                             if type(storage) is dict:
                                 idx = storage.get("id")
                                 if idx and plain_storage(storage):
-                                    inst = object_new(target_model)
+                                    inst = t.cast(TypedTable, object_new(target_model))
                                     own = inst.__dict__
                                     own["_row"] = inner
                                     own.update(storage)
