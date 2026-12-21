@@ -97,6 +97,7 @@ def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str
     """
     Encode anything to JSON with some improved defaults.
     """
-    if "cls" in kw or "default" in kw:
+    if "cls" in kw or kw.get("default") is not None:
         return json.dumps(something, indent=indent, **kw)
+    kw.pop("default", None)
     return json.dumps(something, indent=indent, default=_default_encode, **kw)

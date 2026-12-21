@@ -1745,10 +1745,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
                 if into_stock:
                     p_own = parent_record.__dict__
                     p_row_dict = p_own["_row"].__dict__ if type(p_own.get("_row")) is row_cls else None
-                    with_list = list(rel_cols)
-                    p_own["_with"] = with_list
-                    if p_row_dict is not None:
-                        p_row_dict["_with"] = with_list
+                    p_own["_with"] = list(rel_cols)
                     for col, mult in rel_defaults:
                         val: t.Any = [] if mult else None
                         p_own[col] = val

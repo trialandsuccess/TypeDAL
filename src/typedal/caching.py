@@ -100,12 +100,25 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
         {"__module__": __name__, "entry": entry_tf},
     )
 
-    f_key = Field("key", "string", notnull=True)
-    f_data = Field("data", "blob", notnull=True)
-    f_expires_at = Field("expires_at", "datetime", notnull=False)
-    f_cached_at = Field("cached_at", "datetime", notnull=True, default=get_now)
-    cache_table = db.define_table(CACHE_TABLE, f_key, f_data, f_expires_at, f_cached_at)
-    cached_at_tf.bind(f_cached_at, cache_table)
+    def _try_define_table(tablename: str, make_fields: t.Callable[[], tuple[Field, ...]]) -> t.Any:
+        try:
+            return db.define_table(tablename, *make_fields(), migrate=db._migrate)
+        except Exception:
+            db.rollback()
+            if tablename in dir(db):
+                delattr(db, tablename)
+            return db.define_table(tablename, *make_fields(), fake_migrate=True)
+
+    cache_table = _try_define_table(
+        CACHE_TABLE,
+        lambda: (
+            Field("key", "string", notnull=True),
+            Field("data", "blob", notnull=True),
+            Field("expires_at", "datetime", notnull=False),
+            Field("cached_at", "datetime", notnull=True, default=get_now),
+        ),
+    )
+    cached_at_tf.bind(cache_table["cached_at"], cache_table)
     cache.__set_internals__(db=db, table=cache_table, relationships={}, permissions=None)
     class_map = db._class_map
     class_map[str(cache_table)] = cache
@@ -113,11 +126,15 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
     class_map[cache_table._rname] = cache
     cache.__on_define__(db)
 
-    f_entry = Field("entry", f"reference {CACHE_TABLE}", notnull=True)
-    f_table = Field("table", "string", notnull=True)
-    f_idx = Field("idx", "integer", notnull=True)
-    dep_table = db.define_table(CACHE_DEPENDENCY_TABLE, f_entry, f_table, f_idx)
-    entry_tf.bind(f_entry, dep_table)
+    dep_table = _try_define_table(
+        CACHE_DEPENDENCY_TABLE,
+        lambda: (
+            Field("entry", f"reference {CACHE_TABLE}", notnull=True),
+            Field("table", "string", notnull=True),
+            Field("idx", "integer", notnull=True),
+        ),
+    )
+    entry_tf.bind(dep_table["entry"], dep_table)
     entry_rel = to_relationship(dependency, "entry", entry_tf)
     dependency.__set_internals__(
         db=db,
