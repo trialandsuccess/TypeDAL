@@ -154,9 +154,9 @@ def _insert_like_pydal(table: Table, data: list[t.Any], values: list[t.Any]) -> 
     return t.cast(list[t.Any], result)
 
 
-_INT_TYPES = frozenset({"integer", "bigint", "id"})
-_FLOAT_TYPES = frozenset({"double", "float"})
-_STR_TYPES = frozenset({"string", "text"})
+_INT_TYPES = frozenset(("integer", "bigint", "id"))
+_FLOAT_TYPES = frozenset(("double", "float"))
+_STR_TYPES = frozenset(("string", "text"))
 
 
 def _can_fast_format(adapter: SQLAdapter) -> bool:

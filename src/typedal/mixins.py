@@ -268,7 +268,7 @@ except ImportError:
     BaseModel = BaseModeProtocol
 
 
-_DUMP_PRIMITIVES = frozenset({str, int, float, bool, bytes})
+_DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
 type _PydanticFieldsEntry = tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]
 _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[t.Any, ...], _PydanticFieldsEntry]]" = (
     weakref.WeakKeyDictionary()
