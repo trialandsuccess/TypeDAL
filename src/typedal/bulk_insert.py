@@ -45,11 +45,14 @@ def _can_batch(table: Table) -> bool:
     )
 
 
-# PostgreSQL: something on the table runs on INSERT (or the table is partitioned or has child tables);
-# CHECK constraints count too, since they may call functions
+# PostgreSQL: the table isn't found (fail closed), has row-level security, is partitioned or has child tables, or
+# something on the table runs on INSERT; CHECK constraints count too, since they may call functions
 _PG_NOT_PLAIN = """
+SELECT 1 WHERE pg_catalog.to_regclass(%s) IS NULL
+UNION ALL
 SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass(%s) AND (
   c.relkind <> 'r'
+  OR c.relrowsecurity
   OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
   OR EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = c.oid AND NOT tgisinternal AND tgtype & 4 <> 0)
   OR EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class = c.oid AND ev_type = '3')
@@ -69,7 +72,10 @@ SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass(%s) AND
 _SQLITE_NOT_PLAIN = """
 SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
 UNION ALL SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
-UNION ALL SELECT 1 FROM sqlite_master WHERE type = 'table' AND tbl_name = ? COLLATE NOCASE AND sql LIKE '%ON CONFLICT%'
+UNION ALL SELECT 1 FROM sqlite_master
+  WHERE type = 'table' AND tbl_name = ? COLLATE NOCASE AND UPPER(sql) LIKE '%ON CONFLICT%'
+UNION ALL SELECT 1 FROM sqlite_temp_master
+  WHERE type = 'table' AND tbl_name = ? COLLATE NOCASE AND UPPER(sql) LIKE '%ON CONFLICT%'
 UNION ALL SELECT 1 FROM pragma_foreign_key_list(?) WHERE "table" = ? COLLATE NOCASE
 UNION ALL SELECT 1 FROM pragma_table_info(?) WHERE dflt_value IS NOT NULL AND name NOT IN ({given});"""
 
@@ -85,13 +91,18 @@ def _plain_table(table: Table, values: list[t.Any]) -> bool:
     given = set.intersection(*({field._raw_rname for field, _ in row} for row in values))
     given.add(table._id._raw_rname)
     if adapter.dbengine == "postgres":
-        adapter.execute(_PG_NOT_PLAIN, (table._rname, sorted(given)))
+        adapter.execute(_PG_NOT_PLAIN, (table._rname, table._rname, sorted(given)))
     elif isinstance(adapter.connection, sqlite3.Connection):
         name = table._raw_rname
         sql = _SQLITE_NOT_PLAIN.format(given=",".join("?" * len(given)))
-        if not _PLAIN_NAME.fullmatch(name) or len(sql) > _max_sql_bytes(adapter.connection):
+        params = (name,) * 7 + tuple(sorted(given))
+        if (
+            not _PLAIN_NAME.fullmatch(name)
+            or len(sql) > _max_sql_bytes(adapter.connection)
+            or len(params) > adapter.connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        ):
             return False  # a quoted name isn't what sqlite_master stores; a query that doesn't fit can't be asked
-        adapter.execute(sql, (name,) * 6 + tuple(sorted(given)))
+        adapter.execute(sql, params)
     else:  # pragma: no cover - only PostgreSQL and SQLite support RETURNING here
         return False
     return not adapter.fetchall()
@@ -157,6 +168,8 @@ def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t
         not _only_cache_hooks(table)
         or _autocommit(adapter.connection)
         or _custom_handlers(adapter)
+        or hasattr(table, "_on_insert_error")
+        or hasattr(table, "_primarykey")
         # pydal calls callables right before each insert, and SQL expressions see the rows inserted before them
         or any(callable(value) or isinstance(value, (Expression, Query)) for row in values for _, value in row)
         # fewer than two rows: nothing to batch, and asking the database about the table costs more than it saves

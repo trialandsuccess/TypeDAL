@@ -350,3 +350,41 @@ def test_an_after_delete_hook_on_the_cache_table_disables_the_probe(pdb: t.Any) 
         assert _dependency_probe_sql(pdb, "probe_pet") is None  # every invalidation runs its delete, as before
     finally:
         cache_table._after_delete.pop()
+
+
+def test_shadowed_db_where_table_still_builds_probe_sql(pdb: t.Any) -> None:
+    vars(pdb)["where"] = pdb.probe_pet
+    try:
+        sql = _dependency_probe_sql(pdb, "probe_pet")
+        assert sql is not None and "typedal_cache_dependency" in sql
+        assert not has_cache_dependencies(pdb, "probe_pet")
+    finally:
+        del vars(pdb)["where"]
+
+
+@pytest.mark.parametrize("kind", ["non_sql", "instance_delete", "class_delete"])
+def test_non_sql_or_custom_delete_adapter_disables_the_probe(
+    pdb: t.Any, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    adapter = pdb._adapter
+    if kind == "non_sql":
+
+        class FakeNoSQLAdapter:
+            pass
+
+        pdb._adapter = FakeNoSQLAdapter()
+        try:
+            assert _dependency_probe_sql(pdb, "probe_pet") is None
+            assert has_cache_dependencies(pdb, "probe_pet")
+        finally:
+            pdb._adapter = adapter
+        return
+    if kind == "instance_delete":
+        original = adapter.delete
+        monkeypatch.setattr(adapter, "delete", lambda *a, **k: original(*a, **k))
+    else:
+        original = type(adapter).delete
+        monkeypatch.setattr(type(adapter), "delete", lambda self, *a, **k: original(self, *a, **k))
+
+    assert _dependency_probe_sql(pdb, "probe_pet") is None
+    assert has_cache_dependencies(pdb, "probe_pet")

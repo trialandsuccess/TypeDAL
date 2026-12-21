@@ -4,12 +4,16 @@ Helpers to facilitate db-based caching.
 
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import json
 import typing as t
 
 import dill
+from pydal.adapters.base import SQLAdapter
+from pydal.adapters.sqlite import SQLite
 from pydal.helpers.methods import delete_uploaded_files
+from pydal.objects import Table as PydalTable
 
 from .fields import TypedField
 from .helpers import first_column, plain_rows
@@ -197,8 +201,21 @@ def _determine_dependencies(instance: TypedRows[t.Any], rows: Rows, depends_on: 
     return _get_dependency_ids(rows, dependency_keys)
 
 
+# stock pydal `delete` implementations, kept as they were at import so a later patch or override disables the probe
+_STOCK_DELETES = (SQLAdapter.delete, SQLite.delete)
+
+
 def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     """SQL returning a row when any cache entry depends on `table`, or None when only the regular path is exact."""
+    adapter = db._adapter
+    if (
+        not isinstance(adapter, SQLAdapter)
+        or type(adapter).delete not in _STOCK_DELETES
+        or "delete" in vars(adapter)
+    ):
+        # non-SQL adapters can't run raw SQL, and custom `delete` overrides may have their own side effects
+        return None
+
     cache, dependency = cache_models(db)
     cache_table = cache._ensure_table_defined()
     dep_table = dependency._ensure_table_defined()
@@ -218,10 +235,12 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
 
     # otherwise built per call through db.where, as the regular path's queries are (an override may depend on
     # context); same shape as its first statement (cache ids via a dependency subquery), so the same locks
-    related = db.where(dep_table.table == table)._select(dep_table.entry)
-    sql = str(
-        db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
-    )
+    where = getattr(db, "where", None)
+    if isinstance(where, PydalTable) or not callable(where):
+        # a user table or non-callable named "where" shadows DAL.where on the instance
+        where = functools.partial(type(db).where, db)
+    related = where(dep_table.table == table)._select(dep_table.entry)
+    sql = str(where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False))
     if remember:
         known[table] = (cache_table, dep_table, sql)
     return sql

@@ -653,3 +653,70 @@ def test_a_sqlite_limit_below_the_catalog_query_keeps_the_row_by_row_loop(tmp_pa
         assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
+
+
+def test_sqlite_variable_limit_keeps_the_row_by_row_loop(tmp_path: Path) -> None:
+    db = make_db(f"sqlite://{tmp_path / 'vars.db'}", tmp_path, enable_typedal_caching=False)
+    try:
+        db.define(BulkBare)
+        db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+        db.statements = []
+        assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
+        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("temp", [False, True])
+def test_sqlite_lowercase_on_conflict_with_case_sensitive_like_keeps_row_by_row_loop(
+    tmp_path: Path, temp: bool
+) -> None:
+    db = make_db(f"sqlite://{tmp_path / f'ci_{temp}.db'}", tmp_path, enable_typedal_caching=False)
+    try:
+        db.executesql("PRAGMA case_sensitive_like = ON;")
+        prefix = "CREATE TEMP TABLE" if temp else "CREATE TABLE"
+        db.executesql(f"{prefix} bulk_ignoring (id INTEGER PRIMARY KEY, s TEXT UNIQUE on conflict ignore);")
+        db.define(BulkIgnoring, migrate=False)
+        db.statements = []
+        BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])
+        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+    finally:
+        db.close()
+
+
+def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any) -> None:
+    if not is_postgres(bdb):
+        pytest.skip("PostgreSQL catalog")
+
+    from src.typedal.bulk_insert import _plain_table
+
+    bdb.executesql("ALTER TABLE bulk_thing ENABLE ROW LEVEL SECURITY;")
+    try:
+        BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
+        assert len(inserts(bdb)) == 2
+    finally:
+        bdb.rollback()
+
+    original_rname = bdb.bulk_thing._rname
+    bdb.bulk_thing._rname = '"no_such_table_for_regclass"'
+    try:
+        assert not _plain_table(bdb.bulk_thing, [[(bdb.bulk_thing.s, "a")]])
+    finally:
+        bdb.bulk_thing._rname = original_rname
+
+
+@pytest.mark.parametrize("attr", ["_on_insert_error", "_primarykey"])
+def test_table_attrs_added_by_before_insert_hook_keep_the_row_by_row_loop(bdb: t.Any, attr: str) -> None:
+    def add_attr(_row: t.Any) -> None:
+        if not hasattr(bdb.bulk_thing, attr):
+            value: t.Any = (lambda *_: 0) if attr == "_on_insert_error" else ("id",)
+            setattr(bdb.bulk_thing, attr, value)
+
+    BulkThing.before_insert(add_attr)
+    try:
+        bulk_insert_ids(bdb.bulk_thing, [{"s": "a"}, {"s": "b"}])
+    finally:
+        bdb.bulk_thing._before_insert.pop()
+        if hasattr(bdb.bulk_thing, attr):
+            delattr(bdb.bulk_thing, attr)
+    assert len(inserts(bdb)) == 2

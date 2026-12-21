@@ -304,6 +304,8 @@ def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) ->
 
 # methods a select goes through on its way to the processor; an instance-level override of any of them is custom
 _SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all", "rowslice")
+# pydal's own BaseAdapter.parse, kept as it was at import so a later patch of it is noticed too
+_STOCK_BASE_PARSE = BaseAdapter.parse
 
 
 def plain_rows(selection: t.Any) -> bool:
@@ -316,8 +318,8 @@ def plain_rows(selection: t.Any) -> bool:
         and type(selection).select is PydalSet.select
         and "select" not in vars(selection)
         and type(adapter).__module__.startswith("pydal.adapters.")
-        and type(adapter).parse is BaseAdapter.parse
-        and getattr(adapter.parse, "__func__", None) in (BaseAdapter.parse, fast_parse)  # fast_parse: TypeDAL's own
+        and type(adapter).parse is _STOCK_BASE_PARSE
+        and getattr(adapter.parse, "__func__", None) in (_STOCK_BASE_PARSE, fast_parse)  # fast_parse: TypeDAL's own
         and all(
             getattr(getattr(adapter, name), "__func__", None) is getattr(BaseAdapter, name)
             for name in ("_parse", "parse_value", "_parse_expand_colnames")

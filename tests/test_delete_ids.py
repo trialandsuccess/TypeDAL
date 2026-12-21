@@ -192,3 +192,19 @@ def test_instance_column_parser_still_builds_the_ids(tmp_path: Path, monkeypatch
         assert DeleteItem.where(DeleteItem.name == "one").delete() == [10]
     finally:
         db.close()
+
+
+def test_plain_rows_detects_monkeypatched_base_adapter_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydal.adapters.base import BaseAdapter
+
+    db = make_db(f"sqlite://{tmp_path / 'patched.db'}", tmp_path, enable_typedal_caching=False)
+    try:
+        db.define(DeleteItem)
+        assert plain_rows(db(db.delete_item))
+        original = BaseAdapter.parse
+        monkeypatch.setattr(BaseAdapter, "parse", lambda self, *a, **kw: original(self, *a, **kw))
+        assert not plain_rows(db(db.delete_item))
+    finally:
+        db.close()
