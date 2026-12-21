@@ -322,10 +322,17 @@ class paused_gc:
     thread is still inside `paused_gc`.
     """
 
-    __slots__ = ("_entered",)
+    __slots__ = ("_entered", "_is_paused")
+
+    def __init__(self, is_paused: bool = True) -> None:
+        """Pause GC when `is_paused` is True; when False, this context manager is a no-op."""
+        self._is_paused = is_paused
+        self._entered = False
 
     def __enter__(self) -> None:
         """Switch the collector off on the outermost pause, remembering whether it was on."""
+        if not self._is_paused:
+            return
         global _GC_PAUSE_COUNT, _GC_WAS_ENABLED
         with _GC_LOCK:
             if _GC_PAUSE_COUNT == 0:

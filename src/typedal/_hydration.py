@@ -72,7 +72,7 @@ def hydrate_plain_rows(
     raw_records = rows.records
     records: dict[int, T_MetaInstance] = {}
 
-    def _run() -> None:
+    with paused_gc(is_paused=len(raw_records) >= 100):
         for row_idx, raw_row in enumerate(raw_records):
             unwrapped = unwrap_plain_row(raw_row)
             if unwrapped is not None:
@@ -85,11 +85,6 @@ def hydrate_plain_rows(
                 instance.__dict__["_rows"] = ()
                 records[row_id] = instance
 
-    if len(raw_records) >= 100:
-        with paused_gc():
-            _run()
-    else:
-        _run()
     return records
 
 
