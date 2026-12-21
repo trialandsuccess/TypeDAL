@@ -8,13 +8,14 @@ import csv
 import json
 import typing as t
 
+from ._hydration import hydrate_plain_rows
 from .asynchronous import run_async
 from .core import TypeDAL
 from .fields import TypedField
-from .helpers import mktable, paused_gc
+from .helpers import mktable
 from .query_builder import QueryBuilder
 from .serializers import as_json
-from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
+from .tables import TypedTable, _TypedTable, stock_hydration
 from .types import (
     AnyDict,
     Field,
@@ -451,8 +452,6 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         Internal method to convert a Rows object to a TypedRows.
         """
         target_model = into or model
-        records: dict[int, T_MetaInstance] = {}
-
         if (
             init is None
             and cls._get_id is _STOCK_GET_ID
@@ -460,52 +459,10 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
             and type(rows) is Rows
             and rows.compact
         ):
-            target_model._ensure_table_defined()
-            raw_records = rows.records
-            object_new = object.__new__
-            row_cls = Row
-            plain_storage = _plain_storage
-
-            def _hydrate_fast() -> None:
-                for row_idx, raw_row in enumerate(raw_records):
-                    if type(raw_row) is row_cls:
-                        rdict = raw_row.__dict__
-                        if type(rdict) is dict and len(rdict) == 1 and "_extra" not in rdict:
-                            inner = next(iter(rdict.values()))
-                        else:
-                            inner = raw_row
-                        if type(inner) is row_cls:
-                            storage = inner.__dict__
-                            if type(storage) is dict:
-                                idx = storage.get("id")
-                                if idx and plain_storage(storage):
-                                    inst = t.cast(TypedTable, object_new(target_model))
-                                    own = inst.__dict__
-                                    own["_row"] = inner
-                                    own.update(storage)
-                                    own["as_dict"] = inst._as_dict
-                                    own["__json__"] = own["as_json"] = inst._as_json
-                                    own["as_xml"] = inst._as_xml
-                                    own["update"] = inst._update
-                                    own["delete_record"] = inst._delete_record
-                                    own["update_record"] = inst._update_record
-                                    own["_rows"] = ()
-                                    records[idx] = t.cast(T_MetaInstance, inst)
-                                    continue
-
-                    row = rows[row_idx]
-                    idx = cls._get_id(row, model)
-                    instance = t.cast(T_MetaInstance, target_model(row))
-                    instance.__dict__["_rows"] = ()
-                    records[idx] = instance
-
-            if len(raw_records) >= 100:
-                with paused_gc():
-                    _hydrate_fast()
-            else:
-                _hydrate_fast()
+            records = hydrate_plain_rows(rows, target_model, model, cls._get_id)
             return cls(rows, model, records=records, metadata=metadata, _rows_assigned=True)
 
+        records = {}
         for row in rows:  # the order of the comprehension this replaces: id, instance, init
             idx = cls._get_id(row, model)
             instance = t.cast(T_MetaInstance, target_model(row))

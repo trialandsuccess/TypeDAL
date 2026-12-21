@@ -67,30 +67,21 @@ class SerializedJson(ConfigurableJsonEncoder):
         return _rules.get(_type, JSONRule(transform=self._default) if with_default else None)
 
 
+_DICT_METHODS = ("as_dict", "asdict", "_asdict", "_as_dict", "to_dict", "todict", "_todict", "_to_dict")
+
+
 def _default_encode(obj: t.Any) -> t.Any:
     if type(obj) is set:
         return list(obj)
-    if hasattr(obj, "as_dict"):
-        return obj.as_dict()
-    if hasattr(obj, "asdict"):
-        return obj.asdict()
-    if hasattr(obj, "_asdict"):
-        return obj._asdict()
-    if hasattr(obj, "_as_dict"):
-        return obj._as_dict()
-    if hasattr(obj, "to_dict"):
-        return obj.to_dict()
-    if hasattr(obj, "todict"):
-        return obj.todict()
-    if hasattr(obj, "_todict"):
-        return obj._todict()
-    if hasattr(obj, "_to_dict"):
-        return obj._to_dict()
+    for method_name in _DICT_METHODS:
+        if hasattr(obj, method_name):
+            return getattr(obj, method_name)()
     if hasattr(obj, "__json__"):
         return obj.__json__() if callable(obj.__json__) else obj.__json__
-    if hasattr(obj, "__dict__"):
+    elif hasattr(obj, "__dict__"):
         return obj.__dict__
-    return str(obj)
+    else:
+        return str(obj)
 
 
 def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str:

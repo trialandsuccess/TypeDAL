@@ -237,6 +237,92 @@ def _parse_naive_datetime(value: str, fallback: t.Callable[[t.Any], t.Any]) -> t
     return fallback(value)
 
 
+def _decode_value(
+    value: t.Any,
+    kind: int,
+    convert: t.Any,
+    extra: t.Any,
+    ft: t.Any,
+    fit: t.Any,
+    blob_decode: bool,
+    parse_value: t.Callable[..., t.Any],
+) -> t.Any:
+    """Convert a single raw column value according to its precomputed column plan."""
+    vtype = type(value)
+    if kind == _RAW:
+        if value is not None and vtype not in _PLAIN_TYPES:
+            return parse_value(value, fit, ft, blob_decode)
+        return value
+    elif kind == _FAST_INT:
+        if vtype is int or value is None:
+            return value
+        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
+    elif kind == _FAST_FLOAT:
+        if vtype is float or value is None:
+            return value
+        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
+    elif kind == _FAST_BOOL:
+        if vtype is bool or value is None:
+            return value
+        if value == extra[0]:
+            return True
+        if value == extra[1]:
+            return False
+        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
+    elif kind == _FAST_SQLITE_DATETIME:
+        if vtype is dt.datetime or value is None:
+            return value
+        if vtype is str:
+            return _parse_naive_datetime(value, convert)
+        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
+    elif kind == _FAST_DATETIME:
+        if value is None:
+            return value
+        if vtype is str:
+            return _parse_naive_datetime(value, convert)
+        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
+    elif kind == _FAST_REFERENCE:
+        if value is None:
+            return value
+        if vtype in _PLAIN_TYPES:
+            ref = Reference(value)
+            ref._table, ref._record = extra, None
+            return ref
+        return parse_value(value, fit, ft, blob_decode)
+    elif kind == _GENERIC or vtype not in _PLAIN_TYPES:
+        # also covers None for custom types, whose decoder pydal calls even then
+        if value is not None or kind == _GENERIC:
+            return parse_value(value, fit, ft, blob_decode)
+        return value
+    elif kind == _DIRECT:
+        return convert(value)
+    elif kind == _WRAPPED:
+        return convert(value, ft)
+    else:
+        return value
+
+
+def _attach_row_operators(
+    value: t.Any,
+    table: t.Any,
+    tablename: str,
+    colset: Row,
+    colset_dict: dict[str, t.Any],
+    lazy_tables: bool,
+    record_ops: tuple[tuple[str, t.Any], ...],
+    add_operators: t.Callable[..., t.Any],
+    references: bool,
+    add_reference_sets: t.Callable[..., t.Any],
+) -> None:
+    if lazy_tables:
+        add_operators(value, table, colset)
+    else:
+        for op_key, op_cls in record_ops:
+            colset_dict[op_key] = op_cls(colset, table, value)
+    if references:  # a 'nested_select' table has no _referenced_by
+        add_reference_sets(value, table, tablename, colset)
+
+
 def _parse_field_rows(
     adapter: SQLAdapter,
     rows: t.Sequence[t.Sequence[t.Any]],
@@ -250,10 +336,8 @@ def _parse_field_rows(
     parse_value = adapter.parse_value
     add_operators = adapter._add_operators_to_parsed_row
     add_reference_sets = adapter._add_reference_sets_to_parsed_row
-    plain_types = _PLAIN_TYPES
     object_new = _OBJECT_NEW
-    dt_type = dt.datetime
-    ref_cls = Reference
+    decode_value = _decode_value
 
     plan = [_column_plan(adapter, tmp, cacheable) for tmp in tmps]
     # virtual fields per table, in pydal's order; mostly there are none at all
@@ -264,195 +348,66 @@ def _parse_field_rows(
     record_ops = tuple(db.record_operators.items())
     lazy_tables = db._lazy_tables
 
-    # Check if all columns belong to a single table (the common case for plain selects)
     first_table = plan[0][0] if plan else None
     single_table = first_table is not None and all(entry[0] == first_table for entry in plan)
 
     new_rows: list[t.Any] = []
     append_row = new_rows.append
 
-    if single_table:
-        for row in rows:
+    for row in rows:
+        colsets: dict[str, t.Any] | None = None
+        if single_table:
             colset = object_new(Row)
             colset_dict = colset.__dict__
-            col_idx = 0  # a manual counter: enumerate would add a tuple unpack per value in this hot loop
-            for (
-                tablename,
-                fieldname,
-                table,
-                ft,
-                fit,
-                kind,
-                convert,
-                extra,
-                filter_out,
-                alias_id,
-                operators,
-                references,
-            ) in plan:
-                value = row[col_idx]
-                col_idx += 1  # noqa: SIM113
-                vtype = type(value)
-                if kind == _RAW:
-                    if value is not None and vtype not in plain_types:
-                        value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_INT:
-                    if vtype is not int and value is not None:
-                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_FLOAT:
-                    if vtype is not float and value is not None:
-                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_BOOL:
-                    if vtype is not bool and value is not None:
-                        if value == extra[0]:
-                            value = True
-                        elif value == extra[1]:
-                            value = False
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_SQLITE_DATETIME:
-                    if vtype is not dt_type and value is not None:
-                        if vtype is str:
-                            value = _parse_naive_datetime(value, convert)
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_DATETIME:
-                    if value is not None:
-                        if vtype is str:
-                            value = _parse_naive_datetime(value, convert)
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_REFERENCE:
-                    if value is not None:
-                        if vtype in plain_types:
-                            ref = ref_cls(value)
-                            ref._table, ref._record = extra, None
-                            value = ref
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _GENERIC or vtype not in plain_types:
-                    # also covers None for custom types, whose decoder pydal calls even then
-                    if value is not None or kind == _GENERIC:
-                        value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _DIRECT:
-                    value = convert(value)
-                elif kind == _WRAPPED:
-                    value = convert(value, ft)
-                if filter_out:
-                    value = filter_out(value)
-                colset_dict[fieldname] = value
-                if alias_id:
-                    colset_dict["id"] = value
-                if operators:
-                    if lazy_tables:
-                        add_operators(value, table, colset)
-                    else:
-                        for op_key, op_cls in record_ops:
-                            colset_dict[op_key] = op_cls(colset, table, value)
-                    if references:  # a 'nested_select' table has no _referenced_by
-                        add_reference_sets(value, table, tablename, colset)
+        else:
+            colsets = {}
 
-            new_row = object_new(Row)
-            new_row.__dict__ = {first_table: colset}
-            append_row(new_row)
-    else:
-        for row in rows:
-            colsets: dict[str, t.Any] = {}
-            col_idx = 0
-            for (
-                tablename,
-                fieldname,
-                table,
-                ft,
-                fit,
-                kind,
-                convert,
-                extra,
-                filter_out,
-                alias_id,
-                operators,
-                references,
-            ) in plan:
-                value = row[col_idx]
-                col_idx += 1  # noqa: SIM113
+        col_idx = 0  # manual counter: enumerate adds a tuple unpack per value in this hot loop
+        for (
+            tablename,
+            fieldname,
+            table,
+            ft,
+            fit,
+            kind,
+            convert,
+            extra,
+            filter_out,
+            alias_id,
+            operators,
+            references,
+        ) in plan:
+            value = decode_value(row[col_idx], kind, convert, extra, ft, fit, blob_decode, parse_value)
+            col_idx += 1  # noqa: SIM113
+            if filter_out:
+                value = filter_out(value)
+
+            if colsets is not None:
                 colset = colsets.get(tablename)
                 if colset is None:
                     colset = colsets[tablename] = object_new(Row)
                 colset_dict = colset.__dict__
-                vtype = type(value)
-                if kind == _RAW:
-                    if value is not None and vtype not in plain_types:
-                        value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_INT:
-                    if vtype is not int and value is not None:
-                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_FLOAT:
-                    if vtype is not float and value is not None:
-                        value = convert(value) if vtype in plain_types else parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_BOOL:
-                    if vtype is not bool and value is not None:
-                        if value == extra[0]:
-                            value = True
-                        elif value == extra[1]:
-                            value = False
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_SQLITE_DATETIME:
-                    if vtype is not dt_type and value is not None:
-                        if vtype is str:
-                            value = _parse_naive_datetime(value, convert)
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_DATETIME:
-                    if value is not None:
-                        if vtype is str:
-                            value = _parse_naive_datetime(value, convert)
-                        elif vtype in plain_types:
-                            value = convert(value)
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _FAST_REFERENCE:
-                    if value is not None:
-                        if vtype in plain_types:
-                            ref = ref_cls(value)
-                            ref._table, ref._record = extra, None
-                            value = ref
-                        else:
-                            value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _GENERIC or vtype not in plain_types:
-                    if value is not None or kind == _GENERIC:
-                        value = parse_value(value, fit, ft, blob_decode)
-                elif kind == _DIRECT:
-                    value = convert(value)
-                elif kind == _WRAPPED:
-                    value = convert(value, ft)
-                if filter_out:
-                    value = filter_out(value)
-                colset_dict[fieldname] = value
-                if alias_id:
-                    colset_dict["id"] = value
-                if operators:
-                    if lazy_tables:
-                        add_operators(value, table, colset)
-                    else:
-                        for op_key, op_cls in record_ops:
-                            colset_dict[op_key] = op_cls(colset, table, value)
-                    if references:
-                        add_reference_sets(value, table, tablename, colset)
 
-            new_row = object_new(Row)
-            new_row.__dict__ = colsets
-            append_row(new_row)
+            colset_dict[fieldname] = value
+            if alias_id:
+                colset_dict["id"] = value
+            if operators:
+                _attach_row_operators(
+                    value,
+                    table,
+                    tablename,
+                    colset,
+                    colset_dict,
+                    lazy_tables,
+                    record_ops,
+                    add_operators,
+                    references,
+                    add_reference_sets,
+                )
+
+        new_row = object_new(Row)
+        new_row.__dict__ = {first_table: colset} if (colsets is None and first_table is not None) else (colsets or {})
+        append_row(new_row)
 
     if has_virtuals:
         for new_row in new_rows:
