@@ -1994,14 +1994,15 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         self,
         into: t.Type[_TypedTable] | None = None,
         init: t.Callable[..., None] | None = None,
+        to: t.Any = None,
     ) -> bool:
         """
         Whether running this builder sends SELECTs only and runs no application code but that of building the query.
 
         That is what a read worker (see `run_read_async`) can serve, and what can be run a second time unnoticed if
         the database refuses a statement there. Anything that may write or that someone could observe twice goes the
-        ordinary way: caching, collect and execute hooks, `init` callbacks, models that build their own instances,
-        `for_update`, pydal's `cache` option and custom execution handlers.
+        ordinary way: caching, collect and execute hooks, `init` callbacks, custom `_to`/`processor`/`filter_out`,
+        models that build their own instances, `for_update`, pydal's `cache` option and custom execution handlers.
         """
         db = self._get_db()
         if db._async_readers is None:
@@ -2011,6 +2012,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         if (
             init is not None
+            or (to is not None and to is not TypedRows)
             or self.metadata.get("cache", {}).get("enabled")
             or db._before_collect
             or db._after_collect
@@ -2018,6 +2020,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             or db._after_execute
             or self.select_kwargs.get("for_update")
             or self.select_kwargs.get("cache")
+            or self.select_kwargs.get("processor") is not None
             or _custom_handlers(db._adapter)
         ):
             return False
@@ -2029,16 +2032,27 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             models.append(relation.get_table(db))
             pending.extend(relation.nested.values())
 
-        return all(stock_hydration(model) for model in models if isinstance(model, type))
+        for model in models:
+            if isinstance(model, type):
+                if not stock_hydration(model):
+                    return False
+                table = getattr(model, "_table", None)
+                if table is not None and any(getattr(field, "filter_out", None) is not None for field in table):
+                    return False
+            elif model is not None and any(getattr(field, "filter_out", None) is not None for field in model):
+                return False
+
+        return True
 
     def _run_async[**P, T](
         self,
         fn: t.Callable[P, T],
         into: t.Type[_TypedTable] | None = None,
         init: t.Callable[..., None] | None = None,
+        to: t.Any = None,
     ) -> t.Callable[P, t.Awaitable[T]]:
         """`run_async` bound to this builder's database, by way of a read worker where `_only_reads` allows it."""
-        run = run_read_async if self._only_reads(into, init) else run_async
+        run = run_read_async if self._only_reads(into, init, to) else run_async
         return functools.partial(run, self._get_db(), fn)
 
     async def delete_async(self) -> list[int]:
@@ -2070,7 +2084,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `collect()`.
         """
-        return await self._run_async(self.collect, _into, _init)(
+        return await self._run_async(self.collect, _into, _init, _to)(
             verbose=verbose,
             _to=_to,
             add_id=add_id,

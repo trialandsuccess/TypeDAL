@@ -1856,7 +1856,11 @@ def _plain_instance_methods(cls: type) -> bool:
             # a __setattr__ behind TypedTable's (a mixin) is called by it for every assignment
             ("__setattr__" in vars(klass) and klass is not TypedTable and klass is not object)
             # a data descriptor (e.g. a property) of that name on the model would receive the assignment instead
-            or any(hasattr(type(vars(klass)[name]), "__set__") for name in _INSTANCE_ATTRIBUTES if name in vars(klass))
+            or any(
+                hasattr(type(vars(klass)[name]), "__set__") or hasattr(type(vars(klass)[name]), "__delete__")
+                for name in _INSTANCE_ATTRIBUTES
+                if name in vars(klass)
+            )
             for klass in cls.__mro__
         )
         return plain

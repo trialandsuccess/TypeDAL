@@ -291,3 +291,52 @@ def test_nested_pauses_resume_once(gc_state: None) -> None:
             assert not gc.isenabled()
         assert not gc.isenabled()  # the inner block found it off and leaves it off
     assert gc.isenabled()
+
+
+def test_concurrent_pauses_keep_gc_disabled_until_last_exits(gc_state: None) -> None:
+    import threading
+
+    gc.enable()
+    a_entered = threading.Event()
+    b_entered = threading.Event()
+    a_exited = threading.Event()
+    b_saw_disabled: list[bool] = []
+
+    def thread_a() -> None:
+        with paused_gc():
+            a_entered.set()
+            b_entered.wait(timeout=5)
+        a_exited.set()
+
+    def thread_b() -> None:
+        a_entered.wait(timeout=5)
+        with paused_gc():
+            b_entered.set()
+            a_exited.wait(timeout=5)
+            b_saw_disabled.append(not gc.isenabled())
+
+    ta = threading.Thread(target=thread_a)
+    tb = threading.Thread(target=thread_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=5)
+    tb.join(timeout=5)
+    assert b_saw_disabled == [True]
+    assert gc.isenabled()
+
+
+def test_prepare_select_respects_custom_under_select(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    table = pdb.path_owner
+    selection = pdb(table.id > 0)
+    seen: list[str] = []
+    orig = type(selection)._select
+
+    def custom_under_select(*a: t.Any, **k: t.Any) -> str:
+        seen.append("called")
+        return orig(selection, *a, **k)
+
+    selection._select = custom_under_select
+    sql, run = prepare_select(selection, [table.ALL], {})
+    assert seen == ["called"]
+    assert len(run()) == 5
+    assert sql == orig(selection, table.ALL)

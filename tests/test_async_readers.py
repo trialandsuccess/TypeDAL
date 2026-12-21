@@ -329,3 +329,72 @@ def test_make_read_only_and_back(dal_psql_uri: str) -> None:
         connection.rollback()
     finally:
         connection.close()
+
+
+def test_make_read_only_preserves_initial_session_settings(dal_psql_uri: str) -> None:
+    connection = psycopg2.connect(dal_psql_uri.replace("postgres://", "postgresql://"))
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SET TimeZone TO 'UTC'")
+        cursor.execute("SET application_name TO 'typedal_reader_test'")
+        # Simulates pydal's after_connection_hook leaving an implicit transaction open
+        make_read_only(connection)
+        cursor.execute("SHOW application_name")
+        assert cursor.fetchone() == ("typedal_reader_test",)
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_only_reads_skips_custom_to_processor_and_filter_out(dal_psql_uri: str, tmp_path: Path) -> None:
+    db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
+    db.define(ReadOwner)
+    db.commit()
+    try:
+        from typedal.rows import TypedRows
+
+        class CustomRows(TypedRows[ReadOwner]):
+            pass
+
+        builder = ReadOwner.where(ReadOwner.id > 0)
+        assert builder._only_reads() is True
+        assert builder._only_reads(to=CustomRows) is False
+        assert builder.select(processor=lambda rows, *_: rows)._only_reads() is False
+
+        ReadOwner._table.name.filter_out = lambda v: v
+        try:
+            assert builder._only_reads() is False
+        finally:
+            ReadOwner._table.name.filter_out = None
+    finally:
+        await db.close_async()
+        drop_all(db)
+
+
+def test_pool_shutdown_closes_in_flight_workers_on_release(dal_psql_uri: str, tmp_path: Path) -> None:
+    db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
+    pool = db._async_workers
+    started = threading.Event()
+    proceed = threading.Event()
+    try:
+        def slow_job() -> str:
+            started.set()
+            proceed.wait(timeout=5)
+            return "ok"
+
+        fut = pool.submit(slow_job)
+        assert started.wait(timeout=5)
+        pool.shutdown()
+        assert pool._closed is True
+
+        # New submissions after shutdown fail immediately
+        after = pool.submit(lambda: "nope")
+        with pytest.raises(RuntimeError, match="shutting down"):
+            after.result(timeout=1)
+
+        proceed.set()
+        assert fut.result(timeout=5) == "ok"
+        assert pool._idle == []
+        assert pool._created == 0
+    finally:
+        db.close()

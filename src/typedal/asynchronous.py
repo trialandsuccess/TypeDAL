@@ -141,8 +141,13 @@ def _refuse_recycling(_adapter: t.Any) -> None:
 
 def make_read_only(connection: t.Any) -> None:
     """Put a psycopg2 connection in autocommit, in a session the server keeps read-only (one round trip)."""
-    if connection.status != psycopg2_extensions().STATUS_READY:  # pragma: no cover - readers leave nothing open
-        connection.rollback()
+    if connection.status != psycopg2_extensions().STATUS_READY:
+        # Commit (not rollback) any initial after_connection / SET transaction so session settings
+        # (CLIENT_ENCODING, standard_conforming_strings, search_path, TimeZone, ...) are preserved.
+        try:
+            connection.commit()
+        except Exception:  # pragma: no cover - aborted transaction
+            connection.rollback()
     connection.set_session(readonly=True, autocommit=True)
 
 
@@ -222,6 +227,7 @@ class ConnectionWorkerPool:
         self._idle: list[ConnectionWorker] = []
         self._waiters: deque[Waiter] = deque()
         self._created = 0
+        self._closed = False
 
     def submit[T](self, call: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
         """
@@ -233,6 +239,9 @@ class ConnectionWorkerPool:
         """
         job = FlatJob(call)
         with self._lock:
+            if self._closed:
+                job.future.set_exception(RuntimeError("The async worker pool is shutting down."))
+                return job.future
             if self._idle:
                 worker = self._idle.pop()
             elif self._created < self._max_workers:
@@ -243,18 +252,38 @@ class ConnectionWorkerPool:
                 return job.future
 
             job.future.set_running_or_notify_cancel()  # a fresh future: this only marks it as started
-            self._start(worker, job)
 
+        self._start(worker, job)
         return job.future
 
     def _start(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
         """Queue `job` on `worker`, whose future is already marked as running."""
-        worker.submit(functools.partial(self._run, worker, job))
+        try:
+            worker.submit(functools.partial(self._run, worker, job))
+        except BaseException as e:
+            with self._lock:
+                self._created -= 1
+            with contextlib.suppress(Exception):
+                worker.shutdown()
+            job.future.set_exception(e)
+
+    def _discard_elsewhere(self, worker: ConnectionWorker) -> None:
+        """Discard `worker` from a dedicated thread so a worker thread never shuts itself down."""
+
+        def _do_discard() -> None:
+            with contextlib.suppress(Exception):
+                self.discard(worker)
+
+        threading.Thread(target=_do_discard, name=f"{self._name}-discard", daemon=True).start()
 
     def _run(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
         """On the worker's thread: run the job, pass the worker on, then tell the caller."""
         try:
             result = job.call()
+        except _UnsettledConnectionError as e:
+            # rollback failed: this connection can't be trusted, so discard it off-thread
+            self._discard_elsewhere(worker)
+            job.future.set_exception(e.original)
         except BaseException as e:
             # the worker is given back before the caller hears about it, as when the caller released it itself:
             # its next call finds this worker instead of opening another connection.
@@ -268,6 +297,9 @@ class ConnectionWorkerPool:
         """Claim a worker, or queue for one if the pool is saturated."""
         future: concurrent.futures.Future[ConnectionWorker] = concurrent.futures.Future()
         with self._lock:
+            if self._closed:
+                future.set_exception(RuntimeError("The async worker pool is shutting down."))
+                return future
             if self._idle:
                 worker = self._idle.pop()
             elif self._created < self._max_workers:
@@ -302,7 +334,7 @@ class ConnectionWorkerPool:
         return None
 
     def _hand_over(self, worker: ConnectionWorker, waiter: Waiter) -> None:
-        """Give `worker` to a claimant, or start a flat job on it. Caller holds `self._lock`."""
+        """Give `worker` to a claimant, or start a flat job on it."""
         if isinstance(waiter, FlatJob):
             self._start(worker, waiter)
         else:
@@ -310,12 +342,27 @@ class ConnectionWorkerPool:
 
     def release(self, worker: ConnectionWorker) -> None:
         """Give a worker back, straight to the longest-waiting claimant if there is one."""
+        close_now = False
         with self._lock:
-            if waiter := self._next_waiter():
-                self._hand_over(worker, waiter)
-                return
+            if self._closed:
+                self._created -= 1
+                close_now = True
+            else:
+                waiter = self._next_waiter()
+                if waiter is None:
+                    self._idle.append(worker)
+                    return
 
-            self._idle.append(worker)
+        if close_now:
+            # release() may be called from the worker's own thread (in _run), so shut down off-thread
+            def _close_later() -> None:
+                with contextlib.suppress(Exception):
+                    worker.shutdown()
+
+            threading.Thread(target=_close_later, name=f"{self._name}-close", daemon=True).start()
+            return
+
+        self._hand_over(worker, waiter)
 
     def discard(self, worker: ConnectionWorker) -> None:
         """
@@ -324,11 +371,16 @@ class ConnectionWorkerPool:
         A replacement worker is built on the spot for the next claimant, which would otherwise
         never see the freed slot.
         """
+        replacement: ConnectionWorker | None = None
+        waiter: Waiter | None = None
         with self._lock:
             self._created -= 1
-            if waiter := self._next_waiter():
+            if not self._closed and (waiter := self._next_waiter()):
                 self._created += 1
-                self._hand_over(self._worker_class(self._db, f"{self._name}-{self._created}"), waiter)
+                replacement = self._worker_class(self._db, f"{self._name}-{self._created}")
+
+        if replacement is not None and waiter is not None:
+            self._hand_over(replacement, waiter)
 
         worker.shutdown()
 
@@ -336,10 +388,11 @@ class ConnectionWorkerPool:
         """
         Close every idle worker's connection and stop its thread. Blocking; safe from sync code.
 
-        Held workers are left to their owners; queued waiters are failed. All idle workers are
-        tried even if some fail, and the failures are raised together.
+        Held workers are left to their owners (and closed when released); queued waiters are failed.
+        All idle workers are tried even if some fail, and the failures are raised together.
         """
         with self._lock:
+            self._closed = True
             workers, self._idle = self._idle, []
             self._created -= len(workers)
             waiters, self._waiters = self._waiters, deque()
@@ -617,6 +670,13 @@ class BlockingAccessHandler(ExecutionHandler):
         )
 
 
+class _UnsettledConnectionError(Exception):
+    """Internal marker telling `ConnectionWorkerPool._run` that rollback failed and the worker must be discarded."""
+
+    def __init__(self, original: BaseException) -> None:
+        self.original = original
+
+
 def run_and_commit[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
     """
     Run `call` on the worker's thread and settle its transaction: commit, or rollback on error.
@@ -626,14 +686,20 @@ def run_and_commit[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
     """
     try:
         result = call()
-    except BaseException:
-        db.rollback()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_err:
+            raise _UnsettledConnectionError(rollback_err) from exc
         raise
 
     try:
         db.commit()
-    except BaseException:
-        db.rollback()
+    except BaseException as exc:
+        try:
+            db.rollback()
+        except Exception as rollback_err:
+            raise _UnsettledConnectionError(rollback_err) from exc
         raise
 
     return result

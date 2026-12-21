@@ -10,6 +10,7 @@ import gc
 import io
 import re
 import sys
+import threading
 import types
 import typing as t
 from collections import ChainMap
@@ -304,6 +305,11 @@ def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) ->
     return [row[0] for row in rows]
 
 
+_GC_LOCK = threading.Lock()
+_GC_PAUSE_COUNT = 0
+_GC_WAS_ENABLED = False
+
+
 class paused_gc:
     """
     Keep Python's cyclic garbage collector from running inside the block; reference counting goes on as usual.
@@ -311,19 +317,35 @@ class paused_gc:
     Building many rows allocates far more objects than it frees, which makes the collector walk the growing result
     over and over without finding anything: for 10k rows that is about half the time of a collect(). Cycles made in
     the block are found by the first collection after it. A collector that was already off is left off.
+
+    Reference-counted under a lock so overlapping calls on different threads do not re-enable GC while another
+    thread is still inside `paused_gc`.
     """
 
-    __slots__ = ("was_enabled",)
+    __slots__ = ("_entered",)
 
     def __enter__(self) -> None:
-        """Switch the collector off, remembering whether it was on."""
-        self.was_enabled = gc.isenabled()
-        gc.disable()
+        """Switch the collector off on the outermost pause, remembering whether it was on."""
+        global _GC_PAUSE_COUNT, _GC_WAS_ENABLED
+        with _GC_LOCK:
+            if _GC_PAUSE_COUNT == 0:
+                _GC_WAS_ENABLED = gc.isenabled()
+                if _GC_WAS_ENABLED:
+                    gc.disable()
+            _GC_PAUSE_COUNT += 1
+        self._entered = True
 
     def __exit__(self, *_: object) -> None:
-        """Switch the collector back on if this block switched it off."""
-        if self.was_enabled:
-            gc.enable()
+        """Switch the collector back on when the last active pause exits, if it was on before."""
+        global _GC_PAUSE_COUNT, _GC_WAS_ENABLED
+        if not getattr(self, "_entered", False):
+            return
+        with _GC_LOCK:
+            _GC_PAUSE_COUNT -= 1
+            if _GC_PAUSE_COUNT == 0 and _GC_WAS_ENABLED:
+                gc.enable()
+                _GC_WAS_ENABLED = False
+        self._entered = False
 
 
 # methods a select goes through on its way to the processor; an instance-level override of any of them is custom
@@ -332,7 +354,9 @@ _SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all
 _STOCK_BASE_PARSE = BaseAdapter.parse
 # pydal's own select, as it was at import: the two steps prepare_select takes apart
 _SET_SELECT = PydalSet.select
+_SET_UNDER_SELECT = PydalSet._select
 _ADAPTER_SELECT = SQLAdapter.select
+_ADAPTER_UNDER_SELECT = SQLAdapter._select
 # SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling the one above
 _SQLITE_SELECT = SQLite.select
 
@@ -351,14 +375,19 @@ def prepare_select(
     adapter = selection.db._adapter
     if (
         type(selection).select is not _SET_SELECT
+        or type(selection)._select is not _SET_UNDER_SELECT
         or PydalSet.select is not _SET_SELECT
+        or PydalSet._select is not _SET_UNDER_SELECT
         or SQLAdapter.select is not _ADAPTER_SELECT
+        or SQLAdapter._select is not _ADAPTER_UNDER_SELECT
+        or type(adapter)._select is not _ADAPTER_UNDER_SELECT
         or SQLite.select is not _SQLITE_SELECT
         or not (
             type(adapter).select is _ADAPTER_SELECT
             or (type(adapter).select is _SQLITE_SELECT and not attributes.get("for_update"))
         )
         or "select" in vars(selection)
+        or "_select" in vars(selection)
         or any(name in vars(adapter) for name in _SELECT_PATH)
         or attributes.get("cache")
     ):
