@@ -1718,9 +1718,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
                     norm_row.__dict__ = {nk: rdict[rk] for rk, nk in norm_key_pairs}
                 else:
                     norm_first_keys = rkeys
-                    norm_key_pairs = tuple((k, normalize_table_key_name(k)) for k in rkeys)
+                    norm_key_pairs = tuple((raw_key, normalize_table_key_name(raw_key)) for raw_key in rkeys)
                     norm_row = object_new(row_cls)
-                    norm_row.__dict__ = {nk: rdict[rk] for rk, nk in norm_key_pairs}
+                    norm_row.__dict__ = {norm_key: rdict[raw_key] for raw_key, norm_key in norm_key_pairs}
             else:
                 rdict = None
                 main = row[main_table]

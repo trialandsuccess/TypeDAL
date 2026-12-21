@@ -281,7 +281,7 @@ def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
         return values
     vtype = type(values)
     if vtype is dict:
-        return {k: dump_pydantic(v, _shallow_nested) for k, v in values.items()}  # type: ignore
+        return {key: dump_pydantic(val, _shallow_nested) for key, val in values.items()}  # type: ignore
     if vtype is list or vtype is tuple or vtype is set:
         return [dump_pydantic(value, _shallow_nested) for value in values]  # type: ignore
     if isinstance(values, PydanticMixin):

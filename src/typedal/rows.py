@@ -467,7 +467,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
             plain_storage = _plain_storage
 
             def _hydrate_fast() -> None:
-                for i, raw_row in enumerate(raw_records):
+                for row_idx, raw_row in enumerate(raw_records):
                     if type(raw_row) is row_cls:
                         rdict = raw_row.__dict__
                         if type(rdict) is dict and len(rdict) == 1 and "_extra" not in rdict:
@@ -493,7 +493,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
                                     records[idx] = t.cast(T_MetaInstance, inst)
                                     continue
 
-                    row = rows[i]
+                    row = rows[row_idx]
                     idx = cls._get_id(row, model)
                     instance = t.cast(T_MetaInstance, target_model(row))
                     instance.__dict__["_rows"] = ()

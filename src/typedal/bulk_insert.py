@@ -202,11 +202,13 @@ def _run_bulk_insert(
 
     want_rows = return_rows and not table._common_filter and not table._db._after_collect
     columns_list = list(table) if want_rows else []
-    id_col_idx = next((i for i, f in enumerate(columns_list) if f.name == table._id.name), 0) if want_rows else 0
+    id_col_idx = (
+        next((idx for idx, field in enumerate(columns_list) if field.name == table._id.name), 0) if want_rows else 0
+    )
 
     prefix = f"INSERT INTO {table._rname}"
     if want_rows:
-        suffix = f" RETURNING {','.join(f._rname for f in columns_list)};"
+        suffix = f" RETURNING {','.join(field._rname for field in columns_list)};"
     else:
         suffix = f" RETURNING {table._id._rname};"
     max_bytes = _max_sql_bytes(adapter.connection)

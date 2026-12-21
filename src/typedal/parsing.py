@@ -275,7 +275,7 @@ def _parse_field_rows(
         for row in rows:
             colset = object_new(Row)
             colset_dict = colset.__dict__
-            j = 0  # a manual counter: enumerate would add a tuple unpack per value in this hot loop
+            col_idx = 0  # a manual counter: enumerate would add a tuple unpack per value in this hot loop
             for (
                 tablename,
                 fieldname,
@@ -290,8 +290,8 @@ def _parse_field_rows(
                 operators,
                 references,
             ) in plan:
-                value = row[j]
-                j += 1  # noqa: SIM113
+                value = row[col_idx]
+                col_idx += 1  # noqa: SIM113
                 vtype = type(value)
                 if kind == _RAW:
                     if value is not None and vtype not in plain_types:
@@ -364,7 +364,7 @@ def _parse_field_rows(
     else:
         for row in rows:
             colsets: dict[str, t.Any] = {}
-            j = 0
+            col_idx = 0
             for (
                 tablename,
                 fieldname,
@@ -379,8 +379,8 @@ def _parse_field_rows(
                 operators,
                 references,
             ) in plan:
-                value = row[j]
-                j += 1  # noqa: SIM113
+                value = row[col_idx]
+                col_idx += 1  # noqa: SIM113
                 colset = colsets.get(tablename)
                 if colset is None:
                     colset = colsets[tablename] = object_new(Row)
