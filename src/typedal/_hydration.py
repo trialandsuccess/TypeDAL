@@ -8,21 +8,21 @@ from dataclasses import dataclass
 
 from .helpers import looks_like, normalize_table_key_name, normalize_table_keys, paused_gc
 from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
-from .types import Row, Rows, T_MetaInstance
+from .types import Row, Rows, Table, T_MetaInstance
 
 if t.TYPE_CHECKING:
+    from .core import TypeDAL
     from .relationships import Relationship
 
 _OBJECT_NEW = object.__new__
 
 
-def build_stock_instance(
-    model_cls: t.Any,
+def build_stock_instance[T_Table: _TypedTable](
+    model_cls: type[T_Table],
     inner_row: Row,
     storage: dict[str, t.Any],
-    *,
     set_empty_rows: bool = False,
-) -> t.Any:
+) -> T_Table:
     """Construct a stock TypedTable instance directly from a plain Row dict."""
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
@@ -36,10 +36,10 @@ def build_stock_instance(
     own["update_record"] = instance._update_record
     if set_empty_rows:
         own["_rows"] = ()
-    return instance
+    return t.cast(T_Table, instance)
 
 
-def unwrap_plain_row(raw_row: t.Any) -> tuple[Row, dict[str, t.Any], t.Any] | None:
+def unwrap_plain_row(raw_row: object) -> tuple[Row, dict[str, t.Any], int] | None:
     """Return `(inner_row, storage, id)` when `raw_row` is a plain single-table Row, else `None`."""
     if type(raw_row) is not Row:
         return None
@@ -48,7 +48,6 @@ def unwrap_plain_row(raw_row: t.Any) -> tuple[Row, dict[str, t.Any], t.Any] | No
         return None
 
     inner_row = next(iter(raw_dict.values())) if len(raw_dict) == 1 and "_extra" not in raw_dict else raw_row
-
     if type(inner_row) is not Row:
         return None
     storage = inner_row.__dict__
@@ -59,14 +58,14 @@ def unwrap_plain_row(raw_row: t.Any) -> tuple[Row, dict[str, t.Any], t.Any] | No
     if not row_id or not _plain_storage(storage):
         return None
 
-    return inner_row, storage, row_id
+    return inner_row, storage, t.cast(int, row_id)
 
 
 def hydrate_plain_rows(
     rows: Rows,
-    target_model: t.Type[_TypedTable],
-    model: t.Type[T_MetaInstance],
-    get_id: t.Callable[[Row, t.Type[t.Any]], int],
+    target_model: type[_TypedTable],
+    model: type[T_MetaInstance],
+    get_id: t.Callable[[Row, type[T_MetaInstance]], int],
 ) -> dict[int, T_MetaInstance]:
     """Hydrate a compact stock `Rows` object into `{id: instance}` with `_rows = ()` already set."""
     target_model._ensure_table_defined()
@@ -78,7 +77,7 @@ def hydrate_plain_rows(
             unwrapped = unwrap_plain_row(raw_row)
             if unwrapped is not None:
                 inner_row, storage, row_id = unwrapped
-                records[row_id] = build_stock_instance(target_model, inner_row, storage, set_empty_rows=True)
+                records[row_id] = t.cast(T_MetaInstance, build_stock_instance(target_model, inner_row, storage, True))
             else:
                 row = rows[row_idx]
                 row_id = get_id(row, model)
@@ -101,25 +100,25 @@ class _RelationPlan:
     column: str
     alias_key: str
     fallback_name: str
-    relation_table: t.Any
+    relation_table: type[_TypedTable] | Table
     is_typed: bool
     is_stock: bool
     multiple: bool
     nested: tuple[_RelationPlan, ...]
-    seen_by_parent: dict[int, dict[t.Any, t.Any]]
+    seen_by_parent: dict[int, dict[t.Any, _TypedTable | Row]]
 
 
 def _compile_relation_plan(
     relationships: dict[str, Relationship[t.Any]],
-    db: t.Any,
+    db: TypeDAL,
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
 ) -> tuple[_RelationPlan, ...]:
     nodes: list[_RelationPlan] = []
     for column, relation in relationships.items():
         relation_table = relation.get_table(db)
         is_typed = looks_like(relation_table, TypedTable)
-        is_stock = is_typed and stock_hydration(relation_table)
-        if is_stock:
+        is_stock = is_typed and isinstance(relation_table, type) and stock_hydration(relation_table)
+        if is_stock and isinstance(relation_table, type):
             relation_table._ensure_table_defined()
         nested_plan = _compile_relation_plan(relation.nested, db, join_alias) if relation.nested else ()
         nodes.append(
@@ -138,7 +137,11 @@ def _compile_relation_plan(
     return tuple(nodes)
 
 
-def _hydrate_maybe_stock(model_cls: t.Any, inner_row: t.Any, is_stock: bool) -> t.Any:
+def _hydrate_maybe_stock[T_Table: _TypedTable](
+    model_cls: type[T_Table],
+    inner_row: Row,
+    is_stock: bool,
+) -> T_Table:
     if is_stock and type(inner_row) is Row:
         storage = inner_row.__dict__
         if type(storage) is dict and "id" in storage and _plain_storage(storage):
@@ -148,8 +151,8 @@ def _hydrate_maybe_stock(model_cls: t.Any, inner_row: t.Any, is_stock: bool) -> 
 
 def _apply_relation_plan(
     row_dict: dict[str, t.Any] | None,
-    row: t.Any,
-    parent_record: t.Any,
+    row: Row,
+    parent_record: _TypedTable | Row,
     parent_stock: bool,
     nodes: tuple[_RelationPlan, ...],
 ) -> None:
@@ -186,8 +189,8 @@ def _apply_relation_plan(
         if seen_for_parent is None:
             seen_for_parent = node.seen_by_parent[parent_id] = {}
 
-        if node.is_typed:
-            instance = _hydrate_maybe_stock(node.relation_table, relation_data, node.is_stock)
+        if node.is_typed and isinstance(node.relation_table, type) and issubclass(node.relation_table, _TypedTable):
+            instance: _TypedTable | Row = _hydrate_maybe_stock(node.relation_table, relation_data, node.is_stock)
         else:
             instance = relation_data
         seen_for_parent[rel_id] = instance
@@ -210,18 +213,18 @@ def _apply_relation_plan(
             parent_record[node.column] = instance
 
 
-def collect_joined_records(
+def collect_joined_records[T_Table: _TypedTable](
     rows: Rows,
-    db: t.Any,
-    main_table: t.Any,
-    into: t.Any,
+    db: TypeDAL,
+    main_table: Table,
+    into: type[T_Table],
     relationships: dict[str, Relationship[t.Any]],
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
-) -> tuple[dict[t.Any, t.Any], dict[t.Any, list[t.Any]]]:
+) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
     """Hydrate joined rows into `(records, raw_per_id)` using a pre-compiled relationship plan."""
-    records: dict[t.Any, t.Any] = {}
-    raw_per_id: dict[t.Any, list[t.Any]] = defaultdict(list)
+    records: dict[int, T_Table] = {}
+    raw_per_id: dict[int, list[Row]] = defaultdict(list)
 
     main_table_name = str(main_table)
     into_stock = stock_hydration(into)
@@ -232,9 +235,9 @@ def collect_joined_records(
     rel_defaults = tuple((col, rel.multiple) for col, rel in relationships.items())
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    norm_first_keys: t.Any = None
+    norm_first_keys: t.KeysView[str] | None = None
     norm_key_pairs: tuple[tuple[str, str], ...] = ()
-    raw_rows_iter: t.Iterable[t.Any] = rows.records if type(rows) is Rows else rows
+    raw_rows_iter: t.Iterable[Row] = rows.records if type(rows) is Rows else rows
 
     for row in raw_rows_iter:
         row_dict = row.__dict__ if type(row) is Row and type(row.__dict__) is dict else None
@@ -265,13 +268,13 @@ def collect_joined_records(
             parent_record = _hydrate_maybe_stock(into, main, into_stock)
             records[main_id] = parent_record
             if init:
-                init(t.cast(_TypedTable, parent_record), row)
+                init(parent_record, row)
             if into_stock:
                 parent_own = parent_record.__dict__
                 parent_row_dict = parent_own["_row"].__dict__ if type(parent_own.get("_row")) is Row else None
                 parent_own["_with"] = list(rel_cols)
                 for col, multiple in rel_defaults:
-                    default_val: t.Any = [] if multiple else None
+                    default_val: list[_TypedTable | Row] | None = [] if multiple else None
                     parent_own[col] = default_val
                     if parent_row_dict is not None:
                         parent_row_dict[col] = default_val

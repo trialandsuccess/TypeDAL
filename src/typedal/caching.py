@@ -19,7 +19,7 @@ from .fields import TypedField
 from .helpers import first_column, plain_rows
 from .rows import TypedRows
 from .tables import TypedTable
-from .types import CacheStatus, Field, Query, Rows, Set
+from .types import CacheStatus, Field, Query, Rows, Set, Table
 
 if t.TYPE_CHECKING:
     from .core import TypeDAL
@@ -100,7 +100,7 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
         {"__module__": __name__, "entry": entry_tf},
     )
 
-    def _try_define_table(tablename: str, make_fields: t.Callable[[], tuple[Field, ...]]) -> t.Any:
+    def _try_define_table(tablename: str, make_fields: t.Callable[[], tuple[Field, ...]]) -> Table:
         try:
             return db.define_table(tablename, *make_fields(), migrate=db._migrate)
         except Exception:

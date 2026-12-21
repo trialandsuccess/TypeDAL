@@ -14,7 +14,7 @@ from pydal.parsers import Parser, ParserMethodWrapper
 from pydal.parsers.base import BasicParser, DateTimeParser
 from pydal.parsers.sqlite import SQLiteParser
 
-from .types import Reference, Rows
+from .types import Reference, Rows, Table
 
 # exact types for which parse_value's "try value.decode()" does nothing; other types take pydal's parse_value
 _PLAIN_TYPES: frozenset[type] = frozenset(
@@ -225,7 +225,7 @@ def _fast_parse(
     return t.cast(Rows, rowsobj)
 
 
-def _parse_naive_datetime(value: str, fallback: t.Callable[[t.Any], t.Any]) -> t.Any:
+def _parse_naive_datetime(value: str, fallback: t.Callable[[str], dt.datetime]) -> dt.datetime:
     """Fast ISO datetime parser for naive strings, falling back to pydal's parser on tz suffixes or odd formats."""
     if len(value) >= 19:
         tail = value[19:]
@@ -304,15 +304,15 @@ def _decode_value(
 
 def _attach_row_operators(
     value: t.Any,
-    table: t.Any,
+    table: Table,
     tablename: str,
     colset: Row,
     colset_dict: dict[str, t.Any],
     lazy_tables: bool,
     record_ops: tuple[tuple[str, t.Any], ...],
-    add_operators: t.Callable[..., t.Any],
+    add_operators: t.Callable[..., None],
     references: bool,
-    add_reference_sets: t.Callable[..., t.Any],
+    add_reference_sets: t.Callable[..., None],
 ) -> None:
     if lazy_tables:
         add_operators(value, table, colset)
@@ -351,11 +351,11 @@ def _parse_field_rows(
     first_table = plan[0][0] if plan else None
     single_table = first_table is not None and all(entry[0] == first_table for entry in plan)
 
-    new_rows: list[t.Any] = []
+    new_rows: list[Row] = []
     append_row = new_rows.append
 
     for row in rows:
-        colsets: dict[str, t.Any] | None = None
+        colsets: dict[str, Row] | None = None
         if single_table:
             colset = object_new(Row)
             colset_dict = colset.__dict__

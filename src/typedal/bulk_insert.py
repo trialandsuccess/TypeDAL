@@ -172,7 +172,7 @@ def _can_fast_format(adapter: SQLAdapter) -> bool:
 
 
 def _run_bulk_insert(
-    table: Table, items: t.Iterable[dict[str, t.Any]], *, return_rows: bool
+    table: Table, items: t.Iterable[dict[str, t.Any]], return_rows: bool = False
 ) -> Rows | list[t.Any] | int | None:
     """Shared implementation for `bulk_insert_ids` and `bulk_insert_rows`."""
     # pydal's order: defaults and computed fields for every row, all before-insert hooks, the inserts, the after hooks
@@ -213,7 +213,7 @@ def _run_bulk_insert(
         suffix = f" RETURNING {table._id._rname};"
     max_bytes = _max_sql_bytes(adapter.connection)
     ids: list[t.Any] = []
-    returned_rows: list[t.Any] = []
+    returned_rows: list[tuple[t.Any, ...]] = []
     fell_back_single = False
     batch: list[str] = []
     batch_columns = ""

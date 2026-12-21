@@ -270,7 +270,7 @@ except ImportError:
 
 _DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
 type _PydanticFieldsEntry = tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]
-_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[t.Any, ...], _PydanticFieldsEntry]]" = (
+_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[int, int, bool, bool], _PydanticFieldsEntry]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -365,10 +365,9 @@ class PydanticMixin(Mixin):
     @classmethod
     def _pydantic_fields_cached(
         cls,
-        *,
         include_relationships: bool = False,
         include_properties: bool = False,
-    ) -> tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]:
+    ) -> _PydanticFieldsEntry:
         db = getattr(cls, "_db", None)
         cache_key = (
             id(db),

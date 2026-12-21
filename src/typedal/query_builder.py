@@ -1563,7 +1563,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             join_alias=_join_alias,
             init=_init,
         )
-        return _to(rows, self.model, records, metadata=metadata, raw=raw_per_id)
+        return _to(rows, self.model, t.cast(dict[int, T_MetaInstance], records), metadata=metadata, raw=raw_per_id)
 
     def _process_relationship_data(
         self,
