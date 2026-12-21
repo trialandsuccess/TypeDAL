@@ -80,13 +80,57 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
     any of them would unbind it for all). A fresh subclass per database keeps the bindings apart,
     while the table names stay `typedal_cache` and `typedal_cache_dependency`.
     """
-    cache: type[_TypedalCache] = type("_TypedalCache", (_TypedalCache,), {"__module__": __name__})
+    existing_cache = db._class_map.get(CACHE_TABLE)
+    existing_dep = db._class_map.get(CACHE_DEPENDENCY_TABLE)
+    if existing_cache is not None and existing_dep is not None:
+        return t.cast(type[_TypedalCache], existing_cache), t.cast(type[_TypedalCacheDependency], existing_dep)
+
+    from .relationships import to_relationship
+
+    cached_at_tf = TypedField(dt.datetime, default=get_now)
+    cache: type[_TypedalCache] = type(
+        "_TypedalCache",
+        (_TypedalCache,),
+        {"__module__": __name__, "cached_at": cached_at_tf},
+    )
+    entry_tf = TypedField(cache)
     dependency: type[_TypedalCacheDependency] = type(
         "_TypedalCacheDependency",
         (_TypedalCacheDependency,),
-        {"__module__": __name__, "entry": TypedField(cache)},
+        {"__module__": __name__, "entry": entry_tf},
     )
-    return db.try_define(cache), db.try_define(dependency)
+
+    f_key = Field("key", "string", notnull=True)
+    f_data = Field("data", "blob", notnull=True)
+    f_expires_at = Field("expires_at", "datetime", notnull=False)
+    f_cached_at = Field("cached_at", "datetime", notnull=True, default=get_now)
+    cache_table = db.define_table(CACHE_TABLE, f_key, f_data, f_expires_at, f_cached_at)
+    cached_at_tf.bind(f_cached_at, cache_table)
+    cache.__set_internals__(db=db, table=cache_table, relationships={}, permissions=None)
+    class_map = db._class_map
+    class_map[str(cache_table)] = cache
+    class_map[cache.__name__] = cache
+    class_map[cache_table._rname] = cache
+    cache.__on_define__(db)
+
+    f_entry = Field("entry", f"reference {CACHE_TABLE}", notnull=True)
+    f_table = Field("table", "string", notnull=True)
+    f_idx = Field("idx", "integer", notnull=True)
+    dep_table = db.define_table(CACHE_DEPENDENCY_TABLE, f_entry, f_table, f_idx)
+    entry_tf.bind(f_entry, dep_table)
+    entry_rel = to_relationship(dependency, "entry", entry_tf)
+    dependency.__set_internals__(
+        db=db,
+        table=dep_table,
+        relationships={"entry": entry_rel} if entry_rel else {},
+        permissions=None,
+    )
+    class_map[str(dep_table)] = dependency
+    class_map[dependency.__name__] = dependency
+    class_map[dep_table._rname] = dependency
+    dependency.__on_define__(db)
+
+    return cache, dependency
 
 
 def cache_models(db: "TypeDAL") -> CacheModels:

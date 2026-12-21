@@ -111,7 +111,7 @@ def _update_with_ids(
             if not hasattr(table, "_on_update_error"):
                 raise
             return UpdateResult(t.cast(t.Callable[..., int], table._on_update_error)(table, query, fields, error), [])
-        ids = [key_value(keys, row) for row in returned]
+        ids = [row[0] for row in returned] if len(keys) == 1 else [tuple(row) for row in returned]
         return UpdateResult(len(ids), ids)
 
     # Without RETURNING: lock the matching rows where the backend can (MySQL), then restrict the

@@ -268,11 +268,15 @@ class TableMeta(type):
         """
         Insert multiple rows, returns a TypedRows set of new instances.
         """
-        from .bulk_insert import bulk_insert_ids
+        from .bulk_insert import bulk_insert_rows
+        from .rows import TypedRows
+        from .types import Rows
 
         table = self._ensure_table_defined()
         require_permission(self._permissions, "insert")
-        result = bulk_insert_ids(table, items)
+        result = bulk_insert_rows(table, items)
+        if isinstance(result, Rows):
+            return TypedRows.from_rows(result, self)
         if result is None:
             result = table.bulk_insert(items)
         # selected again, so values set by the database (defaults, triggers) are there

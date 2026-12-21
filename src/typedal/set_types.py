@@ -57,7 +57,11 @@ def match_fields(pairs: t.Iterable[tuple[Field, t.Any]]) -> Query:
 def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
     """Match exactly the rows identified by `ids` (as produced by `key_value`)."""
     fields = key_fields(table)
-    if len(fields) == 1 or not ids:
+    if len(fields) == 1:
+        if len(ids) == 1:
+            return t.cast("Query", fields[0] == ids[0])
+        return fields[0].belongs(ids)
+    if not ids:
         return fields[0].belongs(ids)
     # composite keys (more than one key field) are always tuples, see key_value
     matches = [match_fields(zip(fields, t.cast("tuple[UpsertKeyValue, ...]", key), strict=True)) for key in ids]

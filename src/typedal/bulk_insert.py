@@ -1,5 +1,6 @@
 """Multi-row INSERT statements for Model.bulk_insert, where they do what pydal's row-by-row loop does."""
 
+import math
 import re
 import sqlite3
 import typing as t
@@ -12,7 +13,8 @@ from pydal.objects import Table as PydalTable
 
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
-from .types import Reference, Table
+from .types import Reference, Rows, Table
+from .updates import parse_returned
 
 # rows per INSERT statement; keeps statements far below any driver or server limit
 BATCH_SIZE = 500
@@ -152,8 +154,27 @@ def _insert_like_pydal(table: Table, data: list[t.Any], values: list[t.Any]) -> 
     return t.cast(list[t.Any], result)
 
 
-def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t.Any] | int | None:
-    """`table.bulk_insert(items)` with one INSERT per batch of rows; None (nothing done) when it can't do the same."""
+_INT_TYPES = frozenset({"integer", "bigint", "id"})
+_FLOAT_TYPES = frozenset({"double", "float"})
+_STR_TYPES = frozenset({"string", "text"})
+
+
+def _can_fast_format(adapter: SQLAdapter) -> bool:
+    """Whether scalar literals can bypass adapter.expand without skipping a custom expand override."""
+    if type(adapter)._expand is not SQLAdapter._expand:
+        return False
+    own_expand = vars(adapter).get("expand")
+    return (
+        own_expand is None
+        or getattr(own_expand, "__name__", None) == "guarded"
+        or getattr(own_expand, "__func__", None) is SQLAdapter._expand
+    )
+
+
+def _run_bulk_insert(
+    table: Table, items: t.Iterable[dict[str, t.Any]], *, return_rows: bool
+) -> Rows | list[t.Any] | int | None:
+    """Shared implementation for `bulk_insert_ids` and `bulk_insert_rows`."""
     # pydal's order: defaults and computed fields for every row, all before-insert hooks, the inserts, the after hooks
     # a row that fails makes its whole batch fail (accepted: the error leaves the transaction to the caller)
     if not _can_batch(table):
@@ -179,30 +200,78 @@ def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t
         # a before-insert hook or a value needs pydal's loop, or it is as fast: finish exactly as pydal does
         return _insert_like_pydal(table, data, values)
 
+    want_rows = return_rows and not table._common_filter and not table._db._after_collect
+    columns_list = list(table) if want_rows else []
+    id_col_idx = next((i for i, f in enumerate(columns_list) if f.name == table._id.name), 0) if want_rows else 0
+
     prefix = f"INSERT INTO {table._rname}"
-    suffix = f" RETURNING {table._id._rname};"
+    if want_rows:
+        suffix = f" RETURNING {','.join(f._rname for f in columns_list)};"
+    else:
+        suffix = f" RETURNING {table._id._rname};"
     max_bytes = _max_sql_bytes(adapter.connection)
     ids: list[t.Any] = []
+    returned_rows: list[t.Any] = []
+    fell_back_single = False
     batch: list[str] = []
     batch_columns = ""
     batch_bytes = 0
+
+    fast_fmt = _can_fast_format(adapter)
+    fast_str = fast_fmt and adapter.expand("a'b\\c", "string") == "'a''b\\c'"
+    true_sql = adapter.expand(True, "boolean") if fast_fmt else ""
+    false_sql = adapter.expand(False, "boolean") if fast_fmt else ""
+    expand = adapter.expand
+    isfinite = math.isfinite
+    int_types = _INT_TYPES
+    float_types = _FLOAT_TYPES
+    str_types = _STR_TYPES
 
     def flush() -> None:
         if batch:
             # identifiers are pydal's quoted names and every value went through the adapter's own escaping (expand)
             adapter.execute(f"{prefix}({batch_columns}) VALUES {','.join(batch)}{suffix}")
-            ids.extend(row[0] for row in adapter.fetchall())
+            fetched = adapter.fetchall()
+            if want_rows and not fell_back_single:
+                returned_rows.extend(fetched)
+                ids.extend(row[id_col_idx] for row in fetched)
+            else:
+                ids.extend(row[id_col_idx if want_rows else 0] for row in fetched)
             batch.clear()
 
     for row_values in values:
         if not row_values:  # INSERT ... DEFAULT VALUES can't share a statement
             flush()
+            fell_back_single = True
             ids.append(adapter.insert(table, row_values))
             continue
         columns = ",".join(field._rname for field, _ in row_values)
         try:
-            rendered = "(" + ",".join(adapter.expand(value, field.type) for field, value in row_values) + ")"
-            size = len(rendered.encode()) + 1
+            if fast_fmt:
+                parts: list[str] = []
+                append_part = parts.append
+                for field, value in row_values:
+                    if value is None:
+                        append_part("NULL")
+                        continue
+                    vtype = type(value)
+                    ftype = field.type
+                    if vtype is int and (
+                        ftype in int_types or (type(ftype) is str and ftype.startswith("reference "))
+                    ):
+                        append_part(str(value))
+                    elif vtype is str and fast_str and ftype in str_types and "\x00" not in value:
+                        append_part("'" + (value.replace("'", "''") if "'" in value else value) + "'")
+                    elif vtype is float and ftype in float_types and isfinite(value):
+                        append_part(str(value))
+                    elif vtype is bool and ftype == "boolean":
+                        append_part(true_sql if value else false_sql)
+                    else:
+                        append_part(expand(value, ftype))
+                rendered = "(" + ",".join(parts) + ")"
+            else:
+                rendered = "(" + ",".join(expand(value, field.type) for field, value in row_values) + ")"
+            size = (len(rendered) if rendered.isascii() else len(rendered.encode())) + 1
         except Exception:
             flush()  # pydal's loop has inserted the rows before the one that can't be converted
             raise
@@ -211,6 +280,7 @@ def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t
             batch_columns = columns
             batch_bytes = len(f"{prefix}({columns}) VALUES {suffix}".encode())
             if batch_bytes + size > max_bytes:  # too long even on its own: pydal's own INSERT, without RETURNING
+                fell_back_single = True
                 ids.append(adapter.insert(table, row_values))
                 batch_columns = ""
                 continue
@@ -233,4 +303,17 @@ def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t
         else:
             # the cache hook ignores the row and a repeat finds nothing left: once per call, so one cache probe
             hook(data[0], ids[0])
+
+    if want_rows and not fell_back_single and returned_rows:
+        return parse_returned(adapter, table, returned_rows)
     return ids
+
+
+def bulk_insert_ids(table: Table, items: t.Iterable[dict[str, t.Any]]) -> list[t.Any] | int | None:
+    """`table.bulk_insert(items)` with one INSERT per batch of rows; None (nothing done) when it can't do the same."""
+    return t.cast(list[t.Any] | int | None, _run_bulk_insert(table, items, return_rows=False))
+
+
+def bulk_insert_rows(table: Table, items: t.Iterable[dict[str, t.Any]]) -> Rows | list[t.Any] | int | None:
+    """Like `bulk_insert_ids`, but returns parsed `Rows` via `RETURNING *` when possible."""
+    return _run_bulk_insert(table, items, return_rows=True)
