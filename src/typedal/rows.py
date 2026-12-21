@@ -11,10 +11,10 @@ import typing as t
 from .asynchronous import run_async
 from .core import TypeDAL
 from .fields import TypedField
-from .helpers import mktable
+from .helpers import mktable, paused_gc
 from .query_builder import QueryBuilder
 from .serializers import as_json
-from .tables import TypedTable, _TypedTable
+from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
 from .types import (
     AnyDict,
     Field,
@@ -53,6 +53,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         records: dict[int, T_MetaInstance] | None = None,
         metadata: Metadata | None = None,
         raw: dict[int, list[Row]] | None = None,
+        _rows_assigned: bool = False,
     ) -> None:
         """
         Should not be called manually!
@@ -63,10 +64,20 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         `model` is a Typed Table class
         """
         records = records or {self._get_id(row, model): model(row) for row in rows}
-        raw = raw or {}
-
-        for idx, entity in records.items():
-            entity._rows = tuple(raw.get(idx, []))
+        if not _rows_assigned:
+            if raw:
+                for idx, entity in records.items():
+                    val = tuple(raw.get(idx, ()))
+                    if stock_hydration(type(entity)):
+                        entity.__dict__["_rows"] = val
+                    else:
+                        entity._rows = val
+            else:
+                for entity in records.values():
+                    if stock_hydration(type(entity)):
+                        entity.__dict__["_rows"] = ()
+                    else:
+                        entity._rows = ()
 
         super().__init__(rows.db, records, rows.colnames, rows.compact, rows.response, rows.fields)
         self.model = model
@@ -98,7 +109,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Loop through the rows.
         """
-        yield from self.records.values()
+        return iter(self.records.values())
 
     def __contains__(self, ind: t.Any) -> bool:
         """
@@ -441,6 +452,60 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         target_model = into or model
         records: dict[int, T_MetaInstance] = {}
+
+        if (
+            init is None
+            and cls._get_id is _STOCK_GET_ID
+            and stock_hydration(target_model)
+            and type(rows) is Rows
+            and rows.compact
+        ):
+            target_model._ensure_table_defined()
+            raw_records = rows.records
+            object_new = object.__new__
+            row_cls = Row
+            plain_storage = _plain_storage
+
+            def _hydrate_fast() -> None:
+                for i, raw_row in enumerate(raw_records):
+                    if type(raw_row) is row_cls:
+                        rdict = raw_row.__dict__
+                        if type(rdict) is dict and len(rdict) == 1 and "_extra" not in rdict:
+                            inner = next(iter(rdict.values()))
+                        else:
+                            inner = raw_row
+                        if type(inner) is row_cls:
+                            storage = inner.__dict__
+                            if type(storage) is dict:
+                                idx = storage.get("id")
+                                if idx and plain_storage(storage):
+                                    inst = object_new(target_model)
+                                    own = inst.__dict__
+                                    own["_row"] = inner
+                                    own.update(storage)
+                                    own["as_dict"] = inst._as_dict
+                                    own["__json__"] = own["as_json"] = inst._as_json
+                                    own["as_xml"] = inst._as_xml
+                                    own["update"] = inst._update
+                                    own["delete_record"] = inst._delete_record
+                                    own["update_record"] = inst._update_record
+                                    own["_rows"] = ()
+                                    records[idx] = t.cast(T_MetaInstance, inst)
+                                    continue
+
+                    row = rows[i]
+                    idx = cls._get_id(row, model)
+                    instance = t.cast(T_MetaInstance, target_model(row))
+                    instance.__dict__["_rows"] = ()
+                    records[idx] = instance
+
+            if len(raw_records) >= 100:
+                with paused_gc():
+                    _hydrate_fast()
+            else:
+                _hydrate_fast()
+            return cls(rows, model, records=records, metadata=metadata, _rows_assigned=True)
+
         for row in rows:  # the order of the comprehension this replaces: id, instance, init
             idx = cls._get_id(row, model)
             instance = t.cast(T_MetaInstance, target_model(row))
@@ -603,5 +668,7 @@ class TypedSet(Set):  # pragma: no cover
         rows = super().select(*fields, **attributes)
         return t.cast(TypedRows[T_MetaInstance], rows)
 
+
+_STOCK_GET_ID = TypedRows._get_id
 
 # note: these imports exist at the bottom of this file to prevent circular import issues:

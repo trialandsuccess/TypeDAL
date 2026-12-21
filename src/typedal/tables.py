@@ -157,9 +157,10 @@ class TableMeta(type):
         precedence on the model class; use 'QueryBuilder(Model).window()' to
         call the query helper in that case.
         """
-        table = type.__getattribute__(self, "_table")
-        if table is not None and col in table._fields:
-            return table[col]
+        if col and col[0] != "_":
+            table = type.__getattribute__(self, "_table")
+            if table is not None and col in table._fields:
+                return table[col]
 
         return type.__getattribute__(self, col)
 
@@ -1262,8 +1263,6 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
                 table = ensure()  # a model's own version
         else:
             table = cls._ensure_table_defined()  # a metaclass with its own lookup
-        inst = super().__new__(cls)
-
         if isinstance(row_or_id, TypedTable):
             # existing typed table instance!
             return t.cast(t.Self, row_or_id)
@@ -1276,10 +1275,12 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             row = table(**filters)
         else:
             # dummy object
-            return inst
+            return super().__new__(cls)
 
         if not row:
             return None  # type: ignore
+
+        inst = super().__new__(cls)
 
         # a model with its own __setattr__ or _setup_instance_methods sees every assignment, as before
         direct = (
