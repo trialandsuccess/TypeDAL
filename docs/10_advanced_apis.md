@@ -252,8 +252,6 @@ Before deleting from `typedal_cache` on a write, TypeDAL runs a `LIMIT 1` check 
 - `collect()` builds its SQL once on stock adapters (instead of twice for `metadata["sql"]`), and pauses Python's cyclic GC (`gc.disable()`) with a thread-safe counter while building large results. Reference counting still runs, and a collector you disabled yourself stays disabled.
 - `first()`, `chunk()`, and their async twins only add `LIMIT`/`OFFSET` instead of going through `paginate()`, so they skip the `COUNT` query. Use `paginate()` if you need `metadata["pagination"]` (`chunk()` no longer includes it).
 
-Benchmarks comparing TypeDAL against plain PyDAL live in `benchmarks/` (`python -m benchmarks --help`).
-
 ---
 
 Want the ORM without blocking the event loop?
