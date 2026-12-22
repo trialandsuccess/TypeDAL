@@ -35,7 +35,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
     Slighly enhaned and typed functionality on top of pydal Rows (the result of a select).
     """
 
-    records: dict[int, T_MetaInstance]
+    records: dict[int, T_MetaInstance]  # ty: ignore[incompatible-attribute-override]
     # _rows: Rows
     model: t.Type[T_MetaInstance]
     metadata: Metadata
@@ -44,7 +44,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
     db: TypeDAL
     colnames: list[str]
     fields: list[Field]
-    colnames_fields: list[Field]
+    colnames_fields: list[Field]  # ty: ignore[incompatible-attribute-override]
     response: list[tuple[t.Any, ...]]
 
     def __init__(
@@ -98,7 +98,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         return len(self.records)
 
-    def __iter__(self) -> t.Iterator[T_MetaInstance]:  # ty: ignore[invalid-method-override]
+    def __iter__(self) -> t.Iterator[T_MetaInstance]:  # ty: ignore[incompatible-method-override]
         """
         Loop through the rows.
         """
@@ -113,7 +113,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
     # TypedRows deliberately re-types pydal's row container: its elements are
     # _TypedTable instances, which are row-like but not pydal Rows. The overrides
     # below therefore narrow Row to T_MetaInstance and are not Liskov-substitutable.
-    def first(self) -> T_MetaInstance | None:  # ty: ignore[invalid-method-override]
+    def first(self) -> T_MetaInstance | None:  # ty: ignore[incompatible-method-override]
         """
         Get the row with the lowest id.
         """
@@ -122,7 +122,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
 
         return next(iter(self))
 
-    def last(self) -> T_MetaInstance | None:  # ty: ignore[invalid-method-override]
+    def last(self) -> T_MetaInstance | None:  # ty: ignore[incompatible-method-override]
         """
         Get the row with the highest id.
         """
@@ -132,7 +132,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         max_id = max(self.records.keys())
         return self[max_id]
 
-    def find(  # ty: ignore[invalid-method-override]
+    def find(  # ty: ignore[incompatible-method-override]
         self,
         f: t.Callable[[T_MetaInstance], Query],
         limitby: tuple[int, int] | None = None,
@@ -159,7 +159,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
 
         return self.__class__(self, self.model, records)
 
-    def exclude(  # ty: ignore[invalid-method-override]
+    def exclude(  # ty: ignore[incompatible-method-override]
         self, f: t.Callable[[T_MetaInstance], Query]
     ) -> "TypedRows[T_MetaInstance]":
         """
@@ -185,7 +185,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
             removed,
         )
 
-    def sort(  # ty: ignore[invalid-method-override]
+    def sort(  # ty: ignore[incompatible-method-override]
         self, f: t.Callable[[T_MetaInstance], t.Any], reverse: bool = False
     ) -> list[T_MetaInstance]:
         """
@@ -326,7 +326,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
 
         return [_.as_dict() for _ in self.records.values()]
 
-    def __getitem__(self, item: int) -> T_MetaInstance:  # ty: ignore[invalid-method-override]
+    def __getitem__(self, item: int) -> T_MetaInstance:  # ty: ignore[incompatible-method-override]
         """
         You can get a specific row by ID from a typedrows by using rows[idx] notation.
 
@@ -382,7 +382,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         return await run_async(self.db, self.delete)
 
-    def join(  # ty: ignore[invalid-method-override]
+    def join(  # ty: ignore[incompatible-method-override]
         self,
         field: "Field | TypedField[t.Any]",
         name: str | None = None,
@@ -498,7 +498,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
     ) -> T_MetaInstance:
         """With an index, return one rendered row instance."""
 
-    def render(  # ty: ignore[invalid-method-override]
+    def render(  # ty: ignore[incompatible-method-override]
         self,
         i: int | None = None,
         fields: list[Field] | None = None,

@@ -15,11 +15,10 @@ import typing as t
 from collections import ChainMap
 
 from pydal import DAL
-from pydal.adapters.base import BaseAdapter, SQLAdapter
-from pydal.adapters.sqlite import SQLite
 from pydal.objects import Set as PydalSet
 
 from .parsing import fast_parse
+from .pydal_compat import BaseAdapter, SQLAdapter, SQLite, binds_values, is_pydal_adapter
 from .types import AnyDict, Expression, Field, Row, Rows, Table, Template
 
 try:
@@ -332,6 +331,7 @@ def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t
         and vars(selection).keys().isdisjoint(("select", "_select"))
         and vars(adapter).keys().isdisjoint(_SELECT_PATH)
         and not attributes.get("cache")
+        and not binds_values(adapter)  # the SQL to run then has no values in it, unlike the SQL to show
     )
 
 
@@ -373,7 +373,7 @@ def plain_rows(selection: t.Any) -> bool:
         and db.Rows is Rows
         and type(selection).select is PydalSet.select
         and "select" not in vars(selection)
-        and type(adapter).__module__.startswith("pydal.adapters.")
+        and is_pydal_adapter(type(adapter))
         and type(adapter).parse is _STOCK_BASE_PARSE
         and getattr(adapter.parse, "__func__", None) in (_STOCK_BASE_PARSE, fast_parse)  # fast_parse: TypeDAL's own
         and all(

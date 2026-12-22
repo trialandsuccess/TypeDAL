@@ -10,13 +10,12 @@ import json
 import typing as t
 
 import dill
-from pydal.adapters.base import SQLAdapter
-from pydal.adapters.sqlite import SQLite
 from pydal.helpers.methods import delete_uploaded_files
 from pydal.objects import Table as PydalTable
 
 from .fields import TypedField
 from .helpers import first_column, plain_rows
+from .pydal_compat import SQLAdapter, SQLite, is_pydal_adapter
 from .rows import TypedRows
 from .tables import TypedTable
 from .types import CacheStatus, Field, Query, Rows, Set
@@ -86,7 +85,7 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
         (_TypedalCacheDependency,),
         {"__module__": __name__, "entry": TypedField(cache)},
     )
-    return db.try_define(cache), db.try_define(dependency)
+    return type(db).try_define(db, cache), type(db).try_define(db, dependency)
 
 
 def cache_models(db: "TypeDAL") -> CacheModels:
@@ -254,7 +253,7 @@ def _stock_query_building(db: "TypeDAL") -> bool:
     return (
         type(db).where is STOCK_WHERE
         and "where" not in vars(db)
-        and type(adapter).__module__.startswith("pydal.adapters.")
+        and is_pydal_adapter(type(adapter))
         and not any(name in vars(adapter) for name in _SELECT_BUILDING)
     )
 

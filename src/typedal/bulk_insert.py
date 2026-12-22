@@ -6,7 +6,6 @@ import sqlite3
 import typing as t
 
 from pydal import SQLCustomType
-from pydal.adapters.base import DebugHandler, SQLAdapter
 from pydal.helpers.classes import TimingHandler
 from pydal.objects import Expression, Query
 from pydal.objects import Table as PydalTable
@@ -14,6 +13,7 @@ from pydal.objects import Table as PydalTable
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
 from .fields import NativePointField, NativeTimestampField, NativeUUIDField
+from .pydal_compat import DebugHandler, SQLAdapter, is_pydal_adapter
 from .types import Reference, Rows, Table
 from .updates import parse_returned
 
@@ -42,7 +42,7 @@ def _can_batch(table: Table) -> bool:
     cls = type(adapter)
     return (
         bool(getattr(adapter.dialect, "update_returning_supported", False))  # RETURNING (TypeDAL's update extension)
-        and cls.__module__.startswith("pydal.adapters.")
+        and is_pydal_adapter(cls)
         and cls.insert is SQLAdapter.insert
         and cls.bulk_insert is SQLAdapter.bulk_insert
         and not any(name in vars(adapter) and name != "expand" for name in _INSERT_PATH)

@@ -48,7 +48,7 @@ class IS_IN_ENUM(Validator):
         self.etype = etype
         self.error_message = error_message
 
-    def validate(self, value: t.Any, _record_id: int | None = None) -> t.Any:  # ty: ignore[invalid-method-override]
+    def validate(self, value: t.Any, _record_id: int | None = None) -> t.Any:  # ty: ignore[lost-keyword-for-regular-parameter]
         """Validate and normalize an enum-compatible value."""
         if value not in self.etype:
             raise ValidationError(self.translator(self.error_message))

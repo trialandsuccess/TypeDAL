@@ -448,10 +448,7 @@ def relationship(
 
     If you'd try to capture this in a single 'condition', pydal would create a cross join which is much less efficient.
     """
-    return t.cast(
-        Relationship[list[To_Type]] | Relationship[To_Type] | Relationship[To_Type | None],
-        Relationship(_type, condition, join, on, lazy=lazy, explicit=explicit, label=label),
-    )
+    return Relationship(_type, condition, join, on, lazy=lazy, explicit=explicit, label=label)
 
 
 def _generate_relationship_condition(_: t.Type["TypedTable"], key: str, field: T_Field) -> Condition:

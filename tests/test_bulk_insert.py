@@ -7,8 +7,6 @@ import typing as t
 from pathlib import Path
 
 import pytest
-from pydal.adapters import SQLite, adapters
-from pydal.adapters.base import DebugHandler
 from pydal import Field, SQLCustomType
 from pydal.helpers.classes import ExecutionHandler, TimingHandler
 from pydal.objects import Expression
@@ -18,8 +16,9 @@ from src.typedal import TypeDAL, TypedField, TypedTable
 from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, bulk_insert_rows
 from src.typedal.caching import cache_models
 from src.typedal.fields import TimestampField
+from src.typedal.pydal_compat import DebugHandler, SQLite
 
-from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm
+from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db, norm
 
 __all__ = ["compat_uri"]
 

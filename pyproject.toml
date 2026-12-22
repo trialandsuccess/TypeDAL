@@ -6,7 +6,7 @@ build-backend = "uv_build"
 name = "TypeDAL"
 description = 'Typing support for PyDAL'
 readme = "README.md"
-version = "6.1.1"
+version = "6.1.4"
 requires-python = ">=3.12"
 license-expression = "MIT"
 keywords = []
@@ -25,10 +25,13 @@ classifiers = [
 ]
 dependencies = [
     # core; 20260520.0 is the first release with Set._apply_update, which UpdateSet relies on.
+    # 20261107.0 is excluded: its query translator drops the type of SQLCustomType fields (UUIDField,
+    # TimestampField, ...) and inlines values compared against them unquoted and unescaped, which breaks those
+    # filters and allows SQL injection. typedal.pydal_compat already handles its new module layout, so lift this cap
+    # once a PyDAL release passes tests/test_custom_type_queries.py (CI runs it against the latest PyDAL).
     # Note: pydal's newer 3.YYYYMMDD versions sort *below* this under PEP 440 and are excluded on purpose for now.
-    # 20261107.0 moved adapters/dialects into pydal.backend_base/pydal.backends and is not supported yet.
     "pydal >= 20260520.0, < 20261107.0",
-    "pydal-stubs >= 0.2.0", # improved typing for pydal
+    "pydal-stubs >= 20260520.0, < 20261107.0", # improved typing for pydal; versioned with pydal
     "dill < 1", # caching
     "configuraptor >= 2.1.0, < 3", # config
     "Configurable-JSON < 2", # json dumping
@@ -48,13 +51,13 @@ cli = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.4", # pins pydal below 20261107.0, matching TypeDAL
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 migrations = [
     "tabulate",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.4", # pins pydal below 20261107.0, matching TypeDAL
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
     "edwh-migrate>=0.8.0",
     # cli:
     "typer >=0.18, <0.19",
@@ -62,7 +65,7 @@ migrations = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.4", # pins pydal below 20261107.0, matching TypeDAL
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 typescript = [
@@ -73,7 +76,7 @@ typescript = [
     "questionary",
     "tomlkit",
     "pydal2sql>=1.3.5",
-    "pydal2sql-core>=0.7.4", # pins pydal below 20261107.0, matching TypeDAL
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 all = [
@@ -88,7 +91,7 @@ all = [
     "questionary",
     "tomlkit",
     "pydal2sql[all]>=1.3.5",
-    "pydal2sql-core>=0.7.4", # pins pydal below 20261107.0, matching TypeDAL
+    "pydal2sql-core>=0.7.5", # first release that supports pydal >= 20261107.0
 ]
 
 dev = [
@@ -108,8 +111,6 @@ dev = [
     "testcontainers[mysql]>=4.15", # testcontainers.community.mysql
     "pydantic < 3",
     "psycopg2-binary",
-    # depends on ->
-    "requests<2.32",
     # mypy:
     "types-tabulate",
     "types-PyYAML",
@@ -231,6 +232,12 @@ include = ["src"]
 
 [tool.ty.environment]
 python-version = "3.14"
+
+[[tool.ty.overrides]]
+# its type-checking imports only resolve with older PyDAL installed, so the ignores there are unused on that version
+include = ["src/typedal/pydal_compat.py", "src/typedal/parsing.py"]
+[tool.ty.overrides.rules]
+unused-ignore-comment = "ignore"
 
 [tool.ruff.lint]
 

@@ -9,13 +9,18 @@ import types
 import typing as t
 from collections import defaultdict
 
-from pydal.adapters.base import BaseAdapter, SQLAdapter
 from pydal.objects import Row
-from pydal.parsers import Parser, ParserMethodWrapper
-from pydal.parsers.base import BasicParser, DateTimeParser
-from pydal.parsers.sqlite import SQLiteParser
 
 from ._gc import paused_gc
+from .pydal_compat import (
+    BaseAdapter,
+    BasicParser,
+    DateTimeParser,
+    Parser,
+    ParserMethodWrapper,
+    SQLAdapter,
+    SQLiteParser,
+)
 from .types import Reference, Rows, Table
 
 # exact types for which parse_value's "try value.decode()" does nothing; other types take pydal's parse_value

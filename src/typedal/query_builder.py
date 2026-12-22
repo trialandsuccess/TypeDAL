@@ -32,8 +32,10 @@ from .helpers import (
     prepare_select,
     throw,
 )
+from .pydal_compat import inline_sql
 from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
 from .types import (
+    AnyDict,
     CacheMetadata,
     Condition,
     Expression,
@@ -234,10 +236,26 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         object.__setattr__(self, key, value)
 
     @property
-    def _qfields(self) -> list[t.Any]:
+    def _qfields(self) -> list[t.Any]:  # ty: ignore[incompatible-property-override]
         """Expose selected fields for pyDAL's subquery validation."""
         _, select_args, _ = self._before_query({}, add_id=False)
         return select_args
+
+    # Newer pyDAL (20261107.0+) translates a `belongs(subquery)` into its AST from these Select internals instead of
+    # calling `_compile`, so they describe the same query as `_qfields` (and as `to_sql`):
+    @property
+    def _db(self) -> TypeDAL:  # ty: ignore[incompatible-property-override]
+        return self._get_db()
+
+    @property
+    def _query(self) -> Query:  # ty: ignore[incompatible-property-override]
+        query, _, _ = self._before_query({}, add_id=False)
+        return query
+
+    @property
+    def _attributes(self) -> AnyDict:  # ty: ignore[incompatible-property-override]
+        _, _, select_kwargs = self._before_query({}, add_id=False)
+        return dict(select_kwargs)
 
     def _compile(
         self,
@@ -358,15 +376,14 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         return self._extend(permissions=permissions)
 
-    def _normalize_select_option(
-        self, value: str | Field | Expression | bool | t.Iterable[str | Field]
-    ) -> str | bool | list[str]:
+    def _normalize_select_option(self, value: str | Field | Expression | bool | t.Iterable[str | Field]) -> str | bool:
         # currently only used for 'distinct' since orderby, ... are patched by pydal itself in select()
         if isinstance(value, bool):
             return value
 
         if isinstance(value, (list, tuple, set)):
-            return t.cast(list[str], [self._normalize_select_option(val) for val in value])
+            # one comma-separated string: pydal renders it as `DISTINCT ON (a, b)` (a list would end up as its repr)
+            return ", ".join(str(self._normalize_select_option(val)) for val in value)
 
         if rname := getattr(value, "_rname", None):
             return str(rname)
@@ -774,11 +791,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     def _delete(self) -> str:
         db = self._get_db()
-        return str(db(self._mutation_query())._delete())
+        with inline_sql(db._adapter):
+            return str(db(self._mutation_query())._delete())
 
     # QueryBuilder subclasses Select for its query-building surface but yields
     # model instances rather than fields, so these two are not substitutable.
-    def update(self, **fields: t.Any) -> list[int]:  # ty: ignore[invalid-method-override]
+    def update(self, **fields: t.Any) -> list[int]:  # ty: ignore[incompatible-method-override]
         """
         Based on the current query, update `fields` and return a list of updated IDs.
         """
@@ -792,7 +810,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     def _update(self, **fields: t.Any) -> str:
         db = self._get_db()
-        return str(db(self._mutation_query())._update(**fields))
+        with inline_sql(db._adapter):
+            return str(db(self._mutation_query())._update(**fields))
 
     def _joined_tables(self) -> list[JoinedTable]:
         """Every joined relationship (nested ones included) with the table it uses in the SQL."""
@@ -1502,7 +1521,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             on = [_ for _ in on if isinstance(_, Expression)]
             left_joins.extend(on)
         elif method == "left":
-            condition = t.cast(Query, relation.condition(parent_table, table))  # ty: ignore[call-non-callable, invalid-argument-type]
+            condition = t.cast(Query, relation.condition(parent_table, table))  # ty: ignore[not-callable, invalid-argument-type]
 
             if callable(relation.condition_and):
                 condition &= relation.condition_and(parent_table, table)  # ty: ignore[invalid-argument-type]
@@ -1601,7 +1620,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         return self.collect() or throw(exception or ValueError("Nothing found!"))
 
-    def __iter__(self) -> t.Generator[T_MetaInstance, None, None]:  # ty: ignore[invalid-method-override]
+    def __iter__(self) -> t.Generator[T_MetaInstance, None, None]:  # ty: ignore[incompatible-method-override]
         """
         You can start iterating a Query Builder object before calling collect, for ease of use.
         """
@@ -1742,7 +1761,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         db = self._get_db()
         query, distinct = self.__count(db, distinct=distinct)
 
-        return query if isinstance(query, str) else db(query)._count(distinct)
+        if isinstance(query, str):
+            return query
+        with inline_sql(db._adapter):
+            return str(db(query)._count(distinct))
 
     def exists(self) -> bool:
         """
@@ -2000,7 +2022,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Async twin of `collect_into()`.
         """
-        return await run_async(  # ty: ignore[invalid-return-type]
+        return await run_async(
             self._get_db(),
             self.collect_into,
             into,

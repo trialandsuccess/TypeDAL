@@ -8,19 +8,17 @@ from pathlib import Path
 
 import pytest
 from pydal import Field
-from pydal.adapters import SQLite, adapters
-from pydal.adapters.base import BaseAdapter, SQLAdapter
 from pydal.helpers.classes import SQLCustomType
 from pydal.objects import LazySet, Row, Rows
-from pydal.parsers import Parser, ParserMethodWrapper
 
 from src.typedal import TypeDAL, TypedTable, relationship
 from src.typedal import parsing
 from src.typedal.fields import TextField
 from src.typedal.helpers import plain_rows
 from src.typedal.parsing import fast_parse, install_parse
+from src.typedal.pydal_compat import BaseAdapter, Parser, ParserMethodWrapper, SQLAdapter, SQLite
 
-from .compat_support import compat_uri, drop_all, make_db, norm
+from .compat_support import adapters, compat_uri, drop_all, make_db, norm
 
 __all__ = ["compat_uri"]
 

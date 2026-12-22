@@ -4,38 +4,41 @@ on:
     branches-ignore:
       - master
 jobs:
-  check_min:
-    name: Lint, format and test on lowest Python
+  check:
+    name: Python ${{ matrix.python }}, pydal ${{ matrix.pydal.name }}
     runs-on: ubuntu-latest
+    # the 'latest' job installs a pydal outside the supported range; it may fail without failing the workflow
+    continue-on-error: ${{ matrix.pydal.unsupported }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # lowest and highest supported Python
+        python: ['3.12', '3.15']
+        # Supported: pydal >= 20260520.0, < 20261107.0 (see pyproject.toml). 20261107.0 inlines values compared against
+        # SQLCustomType fields unquoted; 'latest' overrides the cap to show when a pydal release fixes that, so the
+        # cap can be lifted (tests/test_custom_type_queries.py is the check that matters there).
+        pydal:
+          - name: 'oldest (20260520.0)'
+            spec: 'pydal==20260520.0'
+            unsupported: false
+          - name: 'latest (unsupported)'
+            spec: 'pydal>=20261107.0'
+            unsupported: true
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-python@v4
         with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v6
-        with:
-          activate-environment: true
-      - run: uv pip install .[dev,all]
-      # ruff + ty
-      - run: edwh lint --output ci
-      # what `edwh fmt` would change: import order and formatting
-      - run: ruff check --select I . && ruff format --check .
-      # pytest with coverage over src/; [tool.coverage.report] fail_under enforces 100%
-      - run: edwh test.run
-
-  check_max:
-    name: Lint, format and test on highest Python
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-python@v4
-        with:
-          python-version: '3.15'
+          python-version: ${{ matrix.python }}
           allow-prereleases: true
-      - uses: astral-sh/setup-uv@v6
+      - uses: yezz123/setup-uv@v4
         with:
-          activate-environment: true
-      - run: uv pip install .[dev,all]
+          uv-venv: ".venv"
+      # an override (rather than a plain requirement) lets the unsupported job install pydal past the cap
+      - run: |
+          echo "${{ matrix.pydal.spec }}" > pydal-override.txt
+          echo "${{ matrix.pydal.spec }}" | sed 's/^pydal/pydal-stubs/' >> pydal-override.txt
+          uv pip install ".[dev,all]" --override pydal-override.txt
+      - run: uv pip list | grep -iE '^(pydal|py4web|pydal2sql-core) '
       # ruff + ty
       - run: edwh lint --output ci
       # what `edwh fmt` would change: import order and formatting

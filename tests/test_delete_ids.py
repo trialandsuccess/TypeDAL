@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from pydal.adapters import SQLite, adapters
 from pydal.objects import Row, Rows
 
 from src.typedal import TypeDAL, TypedTable
 from src.typedal.set_types import UpdateSet
 from src.typedal.helpers import first_column, plain_rows
+from src.typedal.pydal_compat import SQLite
 
-from .compat_support import compat_uri, drop_all, make_db
+from .compat_support import adapters, compat_uri, drop_all, make_db
 
 __all__ = ["compat_uri"]
 
@@ -197,7 +197,7 @@ def test_instance_column_parser_still_builds_the_ids(tmp_path: Path, monkeypatch
 def test_plain_rows_detects_monkeypatched_base_adapter_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pydal.adapters.base import BaseAdapter
+    from src.typedal.pydal_compat import BaseAdapter
 
     db = make_db(f"sqlite://{tmp_path / 'patched.db'}", tmp_path, enable_typedal_caching=False)
     try:

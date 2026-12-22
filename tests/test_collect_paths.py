@@ -8,11 +8,11 @@ import typing as t
 from pathlib import Path
 
 import pytest
-from pydal.adapters.base import SQLAdapter
 
 from src.typedal import TypedTable, _gc, _hydration, relationship
 from src.typedal._gc import GC_PAUSE_MIN_ROWS, paused_gc
 from src.typedal.helpers import prepare_select
+from src.typedal.pydal_compat import SQLAdapter
 
 from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm  # noqa: F401 - fixture
 

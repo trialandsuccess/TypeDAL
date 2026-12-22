@@ -2,6 +2,26 @@
 
 <!--next-version-placeholder-->
 
+## v6.1.4 (2026-12-17)
+
+### Fixes
+* **fields:** safely encode native timestamps
+* **pydal:** pin below 20261107.0 again; it inlines SQLCustomType values unquoted
+
+## v6.1.3 (2026-12-17)
+
+### Fix
+* **pydal:** support newer PyDAL releases
+
+## v6.1.2 (2026-12-14)
+
+### Fix
+* allow table names that clash with TypeDAL attributes such as `session`
+
+### Documentation
+* **style:** switch to a branded Material theme
+* **style:** increase readability on readthedocs theme
+
 ## v6.1.1 (2026-11-13)
 
 ### Fix

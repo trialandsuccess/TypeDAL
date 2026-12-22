@@ -9,6 +9,14 @@ import pytest
 from pydal.objects import Row, Rows
 
 from src.typedal import TypeDAL
+from src.typedal.pydal_compat import PYDAL_BACKENDS_LAYOUT
+
+if PYDAL_BACKENDS_LAYOUT:
+    from pydal.backend_base import adapters
+else:
+    from pydal.adapters import adapters
+
+__all__ = ["adapters"]
 
 
 @pytest.fixture(params=["sqlite", "postgres"])

@@ -52,3 +52,19 @@ def dal_psql(dal_psql_uri: str):
             yield db
         finally:
             db.close()
+
+
+@pytest.fixture
+def dal_sqlite():
+    with tempfile.TemporaryDirectory() as d:
+        db = TypeDAL("sqlite:memory", enable_typedal_caching=False, folder=d)
+        try:
+            yield db
+        finally:
+            db.close()
+
+
+@pytest.fixture(params=["dal_sqlite", "dal_psql"])
+def dal_sql(request: pytest.FixtureRequest) -> TypeDAL:
+    """Runs a test once per SQL backend."""
+    return request.getfixturevalue(request.param)

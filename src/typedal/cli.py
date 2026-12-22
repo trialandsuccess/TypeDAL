@@ -516,7 +516,7 @@ def generate_typescript(
 
     def typescript_renderer(context: RenderContext) -> str:
         db: TypeDAL = context.db_new
-        return db.as_typescript(*context.tables)
+        return type(db).as_typescript(db, *context.tables)
 
     mut_functions: list[str] = []
     source_input = config.input
