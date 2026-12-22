@@ -234,6 +234,7 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
     adapter = table._db._adapter
     render = _row_renderer(adapter)
     max_bytes = _max_sql_bytes(adapter.connection)
+    pydal_binds = binds_values(adapter)
     suffix = f" RETURNING {','.join(field._rname for field in returning)};"
     prefix = columns = ""
     batch: list[str] = []
@@ -244,7 +245,7 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
             row_columns = ",".join(field._rname for field, _ in row_values)
             rendered = render(row_values)
             size = (len(rendered) if rendered.isascii() else len(rendered.encode())) + 1
-            if binds_values(adapter) and _needs_binding(row_values, rendered):
+            if pydal_binds and _needs_binding(row_values, rendered):
                 size = max_bytes + 1  # as if it doesn't fit: pydal inserts it alone, with parameters
         except Exception:
             if batch:
