@@ -432,6 +432,9 @@ assert isinstance(row, PublicUser)
 assert "password_hash" not in row
 ```
 
+In combination with `.cache()`, `init` only runs when the rows come from the database: the cache stores the rows as `init`
+left them.
+
 ## Update
 
 ```python
