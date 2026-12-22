@@ -13,7 +13,7 @@ from pydal.objects import Table as PydalTable
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
 from .fields import NativePointField, NativeTimestampField, NativeUUIDField
-from .pydal_compat import DebugHandler, SQLAdapter, is_pydal_adapter
+from .pydal_compat import DebugHandler, SQLAdapter, binds_values, is_pydal_adapter
 from .types import Reference, Rows, Table
 from .updates import parse_returned
 
@@ -206,6 +206,11 @@ def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
     return render_scalars
 
 
+def _needs_binding(row_values: t.Any, rendered: str) -> bool:
+    """Whether the database accepts this row as parameters, but not written out as SQL (a NUL character, NaN, inf)."""
+    return "\x00" in rendered or any(type(value) is float and not math.isfinite(value) for _, value in row_values)
+
+
 def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.Iterator[tuple[str, t.Any]]:
     """
     The INSERTs for these rows, in order: `(sql, None)` for a batch, `("", row)` for a row pydal has to insert alone.
@@ -226,6 +231,8 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
             row_columns = ",".join(field._rname for field, _ in row_values)
             rendered = render(row_values)
             size = (len(rendered) if rendered.isascii() else len(rendered.encode())) + 1
+            if binds_values(adapter) and _needs_binding(row_values, rendered):
+                size = max_bytes + 1  # as if it doesn't fit: pydal inserts it alone, with parameters
         except Exception:
             if batch:
                 yield prefix + ",".join(batch) + suffix, None

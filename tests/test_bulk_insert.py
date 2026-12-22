@@ -12,8 +12,8 @@ from pydal.helpers.classes import ExecutionHandler, TimingHandler
 from pydal.objects import Expression
 from pydal.objects import Table as PydalTable
 
-from src.typedal import TypeDAL, TypedField, TypedTable
-from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, bulk_insert_rows
+from src.typedal import TypeDAL, TypedField, TypedTable, bulk_insert
+from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, _needs_binding, _statements, bulk_insert_rows
 from src.typedal.caching import cache_models
 from src.typedal.fields import TimestampField
 from src.typedal.pydal_compat import DebugHandler, SQLite
@@ -218,6 +218,18 @@ def test_explicit_ids_come_back_in_select_order(bdb: t.Any) -> None:
     selected = BulkThing.where(BulkThing.id > 0).collect()
     assert list(rows.records) == list(selected.records)
     assert rows.first().id == selected.first().id
+
+
+def test_values_sql_cannot_hold_are_left_to_a_pydal_that_binds(bdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PyDAL 20261107.0 passes values as parameters, which can be anything the column can store."""
+    monkeypatch.setattr(bulk_insert, "binds_values", lambda adapter: True)
+    table = bdb.bulk_thing
+    rows = [[(table.s, "a")], [(table.s, "b\0")], [(table.s, "c")]]
+    monkeypatch.setattr(bulk_insert, "_row_renderer", lambda adapter: lambda row: f"('{row[0][1]}')")
+    statements = list(_statements(table, rows, [table._id]))
+    assert [row for _, row in statements] == [None, rows[1], None]  # in order, the odd one alone
+    assert _needs_binding([(table.f, float("inf"))], "(inf)")
+    assert not _needs_binding([(table.f, 1.5)], "(1.5)")
 
 
 def test_native_types_are_batched(bdb: t.Any) -> None:
