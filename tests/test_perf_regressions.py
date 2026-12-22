@@ -14,6 +14,7 @@ from pydal.objects import Row, Rows
 
 from src.typedal import TypedField, TypedTable, _hydration, parsing, relationship
 from src.typedal.bulk_insert import _row_renderer
+from src.typedal.caching import clear_cache
 from src.typedal.mixins import PydanticMixin, dump_pydantic
 from src.typedal.rows import TypedRows
 from src.typedal.serializers import as_json
@@ -47,6 +48,11 @@ class RegOwnRows(TypedTable):
     @_rows.setter
     def _rows(self, value: t.Any) -> None:
         self.__dict__["own_rows"] = ("set", value)
+
+
+class RegTenant(TypedTable):
+    name: str
+    request_tenant: int | None
 
 
 class RegSecret(TypedTable, PydanticMixin):
@@ -191,6 +197,99 @@ def test_cached_joins_keep_inner_and_left_apart(db: t.Any, methods: tuple[t.Any,
     expected = {"left": 3, "inner": 2}
     for method in (*methods, *methods):
         assert len(RegAuthor.join("posts", method=method).cache().collect()) == expected[method]
+
+
+def assert_cached_apart(first: t.Callable[[], t.Any], second: t.Callable[[], t.Any]) -> None:
+    """Each gives the same when cached (stored, then loaded) as without a cache, whichever came first."""
+    expected = [first(), second()]
+    assert expected[0] != expected[1]
+    db = RegPost._db
+    for order in ((0, 1), (1, 0)):
+        clear_cache(db)
+        for index in order * 2:
+            assert (first, second)[index](cached=True) == expected[index]
+
+
+def with_filter(table: t.Any, condition: t.Any, get: t.Callable[[bool], t.Any]) -> t.Callable[..., t.Any]:
+    def run(cached: bool = False) -> t.Any:
+        table._common_filter = condition
+        try:
+            return get(cached)
+        finally:
+            table._common_filter = None
+
+    return run
+
+
+def titles(builder: t.Any, cached: bool) -> list[str]:
+    return [post.title for post in (builder.cache() if cached else builder).collect()]
+
+
+def test_cached_queries_keep_common_filters_apart(db: t.Any) -> None:
+    table = db.reg_post
+
+    def all_titles(cached: bool) -> list[str]:
+        return titles(RegPost.where(RegPost.id > 0).orderby(RegPost.id), cached)
+
+    assert_cached_apart(
+        with_filter(table, lambda _: table.id <= 2, all_titles), with_filter(table, lambda _: table.id > 2, all_titles)
+    )
+
+
+def test_cached_queries_can_ignore_common_filters(db: t.Any) -> None:
+    table = db.reg_post
+
+    def get(ignore: bool) -> t.Callable[[bool], t.Any]:
+        def run(cached: bool) -> t.Any:
+            query = table.id > 0
+            query.ignore_common_filters = ignore
+            return titles(RegPost.where(query), cached)
+
+        return run
+
+    only_two = lambda _: table.id <= 2  # noqa: E731
+    # where() combines the query with the builder's own, which has filters; replace that to really ignore them
+    assert_cached_apart(with_filter(table, only_two, get(False)), with_filter(table, None, get(False)))
+
+    builder = RegPost.where(table.id > 0)
+    filtered = with_filter(table, only_two, lambda _: builder._cache_key_query())
+    before = filtered()
+    builder.query.ignore_common_filters = True
+    assert "<= 2" in before and "<= 2" not in filtered()
+
+
+def test_cached_cross_joins_have_their_own_entry(db: t.Any) -> None:
+    plain = RegPost.where(RegPost.id > 0)
+    assert plain.cross_join(RegAuthor)._cache_key_query() != plain._cache_key_query()
+
+
+def test_cached_queries_keep_tenants_apart(db: t.Any) -> None:
+    db.define(RegTenant)
+    for tenant in (1, 2):
+        db.reg_tenant.request_tenant.default = tenant
+        RegTenant.insert(name=f"of {tenant}", request_tenant=tenant)
+
+    def names_for(tenant: int) -> t.Callable[..., t.Any]:
+        def run(cached: bool = False) -> t.Any:
+            db.reg_tenant.request_tenant.default = tenant
+            builder = RegTenant.where(RegTenant.id > 0)
+            return [row.name for row in (builder.cache() if cached else builder).collect()]
+
+        return run
+
+    assert names_for(1)() == ["of 1"]
+    assert_cached_apart(names_for(1), names_for(2))
+
+
+def test_cached_queries_keep_the_order_of_orderby(db: t.Any) -> None:
+    def ordered(*fields: t.Any) -> t.Callable[..., t.Any]:
+        return lambda cached=False: titles(RegPost.where(RegPost.id > 0).orderby(*fields), cached)
+
+    def listed(*fields: t.Any) -> t.Callable[..., t.Any]:
+        return lambda cached=False: titles(RegPost.select(orderby=list(fields)), cached)
+
+    for by in (ordered, listed):
+        assert_cached_apart(by(~RegPost.author, RegPost.id), by(RegPost.id, ~RegPost.author))
 
 
 def test_cached_joins_through_a_random_alias(db: t.Any) -> None:

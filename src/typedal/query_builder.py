@@ -16,6 +16,7 @@ import warnings
 from collections import defaultdict
 
 from pydal.helpers.classes import SQLALL
+from pydal.helpers.methods import use_common_filters
 
 from .asynchronous import run_async, run_read_async
 from .constants import DEFAULT_JOIN_OPTION, JOIN_OPTIONS
@@ -1069,7 +1070,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             self._cache_key_query(),
             self._cache_key_joins(),
             self.select_args,
-            self.select_kwargs,
+            self._cache_key_options(),
             self.relationships.keys(),
         )
 
@@ -1079,13 +1080,28 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         return load_from_cache(key, self._get_db())
 
-    def _cache_key_query(self) -> Query | str:
-        """The resolved query, with alias names (which contain a per-process hash) replaced by relationship paths."""
-        resolved = self._resolve()
-        if resolved.query is self.query:
-            return resolved.query
+    def _cache_key_query(self) -> str:
+        """
+        The query as it runs, with alias names (which contain a per-process hash) replaced by relationship paths.
 
-        return _replace_names(resolved.query, _alias_paths(resolved.joined))
+        It includes the common and tenant filters pydal adds, since those can differ per request.
+        """
+        resolved = self._resolve()
+        query = resolved.query
+        for table in self.cross_joins:
+            query &= table.id > 0
+        if use_common_filters(query):
+            adapter = self._get_db()._adapter
+            query = adapter.common_filter(query, list(adapter.tables(query).values()))  # as pydal's select does
+
+        return _replace_names(query, _alias_paths(resolved.joined))
+
+    def _cache_key_options(self) -> AnyDict:
+        """The select options; the cache key ignores the order of a list, which matters for `orderby`."""
+        options: AnyDict = {**self.select_kwargs}
+        if isinstance(orderby := options.get("orderby"), (list, tuple)):
+            options["orderby"] = " then ".join(map(str, orderby))
+        return options
 
     def _cache_key_joins(self) -> list[str]:
         """The joins with their conditions: two builders can join the same relationship with another `condition_and`."""
