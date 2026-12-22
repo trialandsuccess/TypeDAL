@@ -29,6 +29,7 @@ if t.TYPE_CHECKING:
     from pydal.parsers import Parser, ParserMethodWrapper  # ty: ignore[import-not-found]
     from pydal.parsers.base import BasicParser, DateTimeParser  # ty: ignore[import-not-found]
     from pydal.parsers.sqlite import SQLiteParser  # ty: ignore[import-not-found]
+    from pydal.representers import Representer  # ty: ignore[import-not-found]
 # Only one of these branches runs in a given environment; CI covers both by testing against both PyDAL layouts.
 elif PYDAL_BACKENDS_LAYOUT:  # pragma: no cover
     from pydal.backend_base import (
@@ -38,6 +39,7 @@ elif PYDAL_BACKENDS_LAYOUT:  # pragma: no cover
         DebugHandler,
         Parser,
         ParserMethodWrapper,
+        Representer,
         SQLAdapter,
         SQLDialect,
     )
@@ -52,6 +54,7 @@ else:  # pragma: no cover
     from pydal.parsers import Parser, ParserMethodWrapper
     from pydal.parsers.base import BasicParser, DateTimeParser
     from pydal.parsers.sqlite import SQLiteParser
+    from pydal.representers import Representer
 
 
 def is_pydal_adapter(cls: type) -> bool:
@@ -105,6 +108,7 @@ __all__ = [
     "Parser",
     "ParserMethodWrapper",
     "PostgresDialect",
+    "Representer",
     "SQLAdapter",
     "SQLDialect",
     "SQLite",

@@ -1921,12 +1921,28 @@ def _plain_instance_methods(cls: type) -> bool:
 
 
 # what a model can define to run its own code while rows become instances
-_HYDRATION_HOOKS = ("__new__", "__init__", "__setattr__", "_setup_instance_methods", "from_row")
+_HYDRATION_HOOKS = ("__new__", "__init__", "__setattr__", "__setitem__", "_setup_instance_methods", "from_row")
+
+
+def _hydration_hook(cls: type, name: str) -> t.Any:
+    """What `cls` runs for this hook now; `from_row` comes from TableMeta and is bound to the class."""
+    found = _type_getattribute(cls, name)
+    return getattr(found, "__func__", found)
+
+
+# TypedTable's own versions, as they were at import
+_STOCK_HOOKS = tuple((name, _hydration_hook(TypedTable, name)) for name in _HYDRATION_HOOKS)
 _STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
 
 
 def stock_hydration(cls: type) -> bool:
-    """Whether instances of this model are built by TypeDAL's own code only (decided once per class)."""
+    """Whether instances of this model are built by TypeDAL's own code only."""
+    # decided once per class, apart from hooks that were replaced later (on the model or on TypedTable)
+    return _defined_with_stock_hydration(cls) and all(_hydration_hook(cls, name) is hook for name, hook in _STOCK_HOOKS)
+
+
+def _defined_with_stock_hydration(cls: type) -> bool:
+    """Whether neither the model nor any of its bases, mixins included, defines its own way to build instances."""
     try:
         return _STOCK_HYDRATION[cls]
     except KeyError:

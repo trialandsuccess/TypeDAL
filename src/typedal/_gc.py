@@ -23,13 +23,15 @@ def paused_gc(row_count: int) -> t.Generator[None, None, None]:
     ones: only one block at a time can pause it, and blocks that start meanwhile don't extend that pause. For the same
     reason, don't wait for anything (such as the database) inside the block. A collector that was off stays off.
     """
-    if row_count < GC_PAUSE_MIN_ROWS or not gc.isenabled() or not _GC_PAUSE.acquire(blocking=False):
+    if row_count < GC_PAUSE_MIN_ROWS or not _GC_PAUSE.acquire(blocking=False):
         yield
         return
 
+    was_enabled = gc.isenabled()  # nobody else pauses it now, so off means the application wants it off
     try:
         gc.disable()
         yield
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
         _GC_PAUSE.release()

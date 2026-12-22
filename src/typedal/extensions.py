@@ -35,7 +35,7 @@ def install_decimal_guard(adapter: BaseAdapter) -> None:
     their representers go through int() and float(). Patched on this adapter's representer only.
     """
     representer = getattr(adapter, "representer", None)
-    if representer is None or getattr(representer, "_typedal_decimal_guard", False):
+    if representer is None or getattr(representer, "_typedal_decimal_guard", None):
         return
     represent = representer.represent
 
@@ -45,7 +45,7 @@ def install_decimal_guard(adapter: BaseAdapter) -> None:
         return represent(value, field_type)
 
     representer.represent = guarded
-    representer._typedal_decimal_guard = True
+    representer._typedal_decimal_guard = guarded
     _install_bind_guard(adapter)
 
 

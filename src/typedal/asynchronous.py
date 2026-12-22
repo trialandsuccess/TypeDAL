@@ -324,8 +324,8 @@ class ConnectionWorkerPool:
         try:
             return await asyncio.wrap_future(future)
         except asyncio.CancelledError:
-            if not future.cancel() and not future.cancelled():  # pragma: no cover - timing race
-                # lost the race: the worker was handed over anyway, so hand it back.
+            if not future.cancel() and not future.cancelled() and not future.exception():  # pragma: no cover
+                # lost a timing race: the worker was handed over anyway, so hand it back.
                 self.release(future.result())
             raise
 

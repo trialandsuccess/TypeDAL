@@ -313,7 +313,7 @@ def test_cached_joins_through_a_random_alias(db: t.Any) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["2026-01-02 03:04:05", "2026-01-02T03:04:05.5", "2026-01-02 03:04:05,5", "2026-01-02 03:04:05.1234567",
+    ["2026-01-02 03:04:05", "2024-01-01 12:34:56.000511", "2026-01-02T03:04:05.5", "2026-01-02 03:04:05,5", "2026-01-02 03:04:05.1234567",
      "2026-W01-1 03:04:05", "20260102 03:04:05.12", "2026-13-02 03:04:05", "2026-01-02 03:04:05+02:00",
      "2026-01-02"],
 )  # fmt: skip
@@ -477,3 +477,78 @@ def test_a_first_row_that_cannot_be_rendered_inserts_nothing(db: t.Any) -> None:
         RegPost.bulk_insert([{"title": "x", "author": "not a number"}, {"title": "y", "author": 1}])
     db.rollback()
     assert RegPost.count() == before
+
+
+# --- found by the second reviewer ------------------------------------------------------------------------------------
+
+
+def test_bulk_insert_returns_rows_of_the_own_tenant_only(db: t.Any) -> None:
+    db.define(RegTenant)
+    db.reg_tenant.request_tenant.default = 1
+    rows = [{"name": "a", "request_tenant": 2}, {"name": "b", "request_tenant": 1}]
+    assert [row.name for row in RegTenant.bulk_insert(rows)] == ["b"]
+
+
+@pytest.mark.parametrize("target", ["adapter", "representer"])
+def test_bulk_insert_uses_a_custom_represent(db: t.Any, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    owner = db._adapter if target == "adapter" else db._adapter.representer
+    represent = owner.represent
+    monkeypatch.setattr(owner, "represent", lambda value, kind: represent(f"X_{value}" if value == "a" else value, kind))
+    assert [post.title for post in RegPost.bulk_insert([{"title": "a", "author": 1}] * 2)] == ["X_a", "X_a"]
+
+
+def test_a_field_made_readable_is_checked_for_pydantic(db: t.Any) -> None:
+    @db.define()
+    class RegUnfit(TypedTable, PydanticMixin):
+        name: str
+        author = TypedField(RegAuthor, readable=False)  # that model has no PydanticMixin
+
+    author = RegUnfit._table.author
+    assert list(RegUnfit._pydantic_fields()) == ["id", "name"]
+    author.readable = True
+    for _ in range(2):
+        with pytest.raises(ValueError, match="not Pydantic-compatible"):
+            RegUnfit._pydantic_fields()
+    author.readable = False
+    assert list(RegUnfit._pydantic_fields()) == ["id", "name"]
+
+
+def test_pydantic_fields_are_collected_again_after_a_define(db: t.Any) -> None:
+    before = RegSecret._pydantic_fields_cached()
+    assert RegSecret._pydantic_fields_cached() is before
+
+    @db.define()
+    class RegLater(TypedTable):
+        name: str
+
+    assert RegSecret._pydantic_fields_cached() is not before
+
+
+def test_a_model_with_its_own_setitem_sees_relationships(db: t.Any) -> None:
+    seen: list[str] = []
+
+    @db.define()
+    class RegSetItem(TypedTable):
+        author: RegAuthor
+
+        def __setitem__(self, key: str, value: t.Any) -> None:
+            seen.append(key)
+            super().__setitem__(key, value)
+
+    RegSetItem.insert(author=1)
+    assert RegSetItem.join("author").first().author.name == "a"
+    assert "author" in seen
+
+
+@pytest.mark.parametrize("model", [TypedTable, RegPost])
+def test_hooks_replaced_later_are_used(db: t.Any, monkeypatch: pytest.MonkeyPatch, model: t.Any) -> None:
+    assert len(RegPost.collect()) == 6  # decides how this model is hydrated
+    seen: list[str] = []
+    setup = TypedTable._setup_instance_methods
+    monkeypatch.setattr(model, "_setup_instance_methods", lambda self: seen.append("setup") or setup(self))
+    RegPost.where(RegPost.id <= 3).collect()
+    assert len(seen) == 3
+    monkeypatch.undo()
+
+    monkeypatch.setattr(model, "from_row", lambda row: "replaced", raising=False)
+    assert RegPost.first() == "replaced"

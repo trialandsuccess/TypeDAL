@@ -107,11 +107,11 @@ def _boolean_converter(adapter: SQLAdapter, fallback: Convert) -> Convert:
     return to_bool
 
 
-_PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,6})?", re.ASCII)
+_PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", re.ASCII)
 
 
 def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
-    """Read `YYYY-MM-DD?HH:MM:SS[.ffffff]` with `fromisoformat`; pydal's parser gets everything else."""
+    """Read `YYYY-MM-DD HH:MM:SS` with `fromisoformat`; pydal's parser gets the rest (it rounds fractions)."""
     fromisoformat = dt.datetime.fromisoformat
     plain_datetime = _PLAIN_DATETIME.fullmatch
 
