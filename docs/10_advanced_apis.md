@@ -238,7 +238,7 @@ On PostgreSQL and SQLite 3.35+, `Model.bulk_insert(items)` sends multi-row `INSE
 
 It falls back to PyDAL's row-by-row loop when batching could change behavior: backends without `RETURNING`, autocommit connections, custom adapters/handlers/table classes, your own `SQLCustomType` fields (TypeDAL's timestamp, point and UUID fields are fine), `_on_insert_error`, keyed tables (`primarykey=[...]`), callable or SQL expression values, or tables with triggers, self-referencing foreign keys, RLS, rules, `CHECK` constraints, `ON CONFLICT` clauses, or database defaults on omitted columns.
 
-`after_insert` hooks run for every row once all rows are inserted, as in PyDAL. The new rows are selected again when such a hook, a collect hook or a common filter is present, or when reading isn't permitted (which raises, as before). Otherwise they come straight from the `INSERT`, and the result's `metadata` is empty because no query ran.
+`after_insert` hooks run for every row once all rows are inserted, as in PyDAL. The new rows are selected again when such a hook, a collect hook, a common filter or a `request_tenant` field is present, or when reading isn't permitted (which raises, as before). Otherwise they come straight from the `INSERT`, and the result's `metadata` is empty because no query ran.
 
 When batching is active, a failing row fails its whole batch rather than leaving earlier rows in that batch inserted.
 

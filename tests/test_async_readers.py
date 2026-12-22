@@ -440,3 +440,22 @@ def test_a_read_worker_that_never_connected_shuts_down(dal_psql_uri: str, tmp_pa
     finally:
         db.close()
     assert db._async_readers._created == 0
+
+
+@pytest.mark.parametrize("kind", ["virtual", "method", "old style"])
+def test_only_reads_skips_tables_with_virtual_fields(dal_psql_uri: str, tmp_path: Path, kind: str) -> None:
+    """They run the application's code while selecting, which would happen twice after a refused statement."""
+    db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
+    try:
+        db.define(ReadOwner)
+        table = db.read_owner
+        assert ReadOwner.where(ReadOwner.id > 0)._only_reads() is True
+        if kind == "virtual":
+            table.shout = Field.Virtual("shout", lambda row: row.read_owner.name.upper())
+        elif kind == "method":
+            table.shout = Field.Method("shout", lambda row: row.read_owner.name.upper())
+        else:
+            table.virtualfields.append(object())
+        assert ReadOwner.where(ReadOwner.id > 0)._only_reads() is False
+    finally:
+        drop_all(db)

@@ -1948,13 +1948,15 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             pending.extend(relation.nested.values())
 
         for model in models:
-            if isinstance(model, type):
-                if not stock_hydration(model):
-                    return False
-                table = getattr(model, "_table", None)
-                if table is not None and any(getattr(field, "filter_out", None) is not None for field in table):
-                    return False
-            elif model is not None and any(getattr(field, "filter_out", None) is not None for field in model):
+            if isinstance(model, type) and not stock_hydration(model):
+                return False
+            table = getattr(model, "_table", None) if isinstance(model, type) else model
+            if table is not None and (
+                any(field.filter_out is not None for field in table)
+                or table._virtual_fields
+                or table._virtual_methods
+                or table.virtualfields
+            ):
                 return False
 
         return True

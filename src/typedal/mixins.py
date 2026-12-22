@@ -269,8 +269,28 @@ except ImportError:
 
 
 _DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
-type _PydanticFieldsEntry = tuple[dict[str, t.Any], dict[str, t.Any], frozenset[str]]
-_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, dict[tuple[int, int, bool, bool], _PydanticFieldsEntry]]" = (
+
+
+class _PydanticFields(t.NamedTuple):
+    """What a model dumps, apart from `readable`, which can change at any time."""
+
+    fields: dict[str, tuple[t.Any, t.Any]]  # name -> (type, attribute on the model)
+    relationship_names: frozenset[str]
+    checked: set[str]  # fields whose type is known to work with pydantic
+
+    def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
+        """Name and type of the fields that can be read right now."""
+        for field_name, (field_type, attribute) in self.fields.items():
+            if not getattr(attribute, "readable", True):
+                continue
+            if field_name not in self.checked:
+                model._ensure_pydantic_compatible_type(field_name, field_type)
+                self.checked.add(field_name)
+            yield field_name, field_type
+
+
+# model -> (the version of the database's models this is for, {options: fields})
+_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -367,39 +387,35 @@ class PydanticMixin(Mixin):
         cls,
         include_relationships: bool = False,
         include_properties: bool = False,
-    ) -> _PydanticFieldsEntry:
+    ) -> _PydanticFields:
         db = getattr(cls, "_db", None)
-        # what the types resolve to depends on the database and on which models are defined on it so far
-        cache_key = (
-            id(db),
-            len(db._class_map) if db is not None else 0,
-            include_relationships,
-            include_properties,
-        )
-        per_cls = _PYDANTIC_FIELDS_CACHE.get(cls)
-        if per_cls is not None and (cached := per_cls.get(cache_key)) is not None:
+        version = db._builder.models_version if db is not None else None
+        cached_version, by_options = _PYDANTIC_FIELDS_CACHE.get(cls, (None, None))
+        if by_options is None or cached_version is not version:
+            # what the types resolve to depends on the database and on the models defined on it
+            by_options = {}
+            _PYDANTIC_FIELDS_CACHE[cls] = version, by_options
+
+        options = (include_relationships, include_properties)
+        if (cached := by_options.get(options)) is not None:
             return cached
 
         full_dict = all_dict(cls)
-        relationship_fields = cls._typedal_collect_relationship_fields(full_dict)
         fields = cls._collect_model_fields(
             include_relationships=include_relationships,
             include_properties=include_properties,
-            relationship_fields=relationship_fields,
-            include_unreadable=True,  # `readable` can change at any time, so whoever uses these fields checks it
+            relationship_fields=cls._typedal_collect_relationship_fields(full_dict),
+            include_unreadable=True,
         )
-
-        for field_name, field_type in fields.items():
-            if not getattr(full_dict.get(field_name, getattr(cls, field_name, None)), "readable", True):
-                continue
-            cls._ensure_pydantic_compatible_type(field_name, field_type)
-
-        rel_names = frozenset(cls.get_relationships()) if hasattr(cls, "get_relationships") else frozenset()
-        entry = (fields, full_dict, rel_names)
-        if per_cls is None:
-            per_cls = _PYDANTIC_FIELDS_CACHE[cls] = {}
-        per_cls[cache_key] = entry
-        return entry
+        result = by_options[options] = _PydanticFields(
+            {
+                field_name: (field_type, full_dict.get(field_name, getattr(cls, field_name, None)))
+                for field_name, field_type in fields.items()
+            },
+            frozenset(cls.get_relationships()) if hasattr(cls, "get_relationships") else frozenset(),
+            set(),
+        )
+        return result
 
     @classmethod
     def _pydantic_fields(
@@ -408,18 +424,11 @@ class PydanticMixin(Mixin):
         include_relationships: bool = False,
         include_properties: bool = False,
     ) -> dict[str, t.Any]:
-        fields, full_dict, _ = cls._pydantic_fields_cached(
+        cached = cls._pydantic_fields_cached(
             include_relationships=include_relationships,
             include_properties=include_properties,
         )
-        # Re-check `readable` live so runtime mutations to field.readable are always respected
-        result: dict[str, t.Any] = {}
-        for field_name, field_type in fields.items():
-            model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if not getattr(model_attr, "readable", True):
-                continue
-            result[field_name] = field_type
-        return result
+        return dict(cached.readable(cls))
 
     @staticmethod
     def _make_instance_converter(model_cls: type, fields: dict[str, t.Any]) -> t.Callable[[t.Any], t.Any]:
@@ -597,20 +606,16 @@ class PydanticMixin(Mixin):
     def model_dump(self, mode: str = "python", *, _shallow: bool = False) -> dict[str, t.Any]:
         """Serialize this model to a dict, with optional shallow nested output."""
         cls = type(self)
-        fields, full_dict, relationship_names = cls._pydantic_fields_cached(
+        cached = cls._pydantic_fields_cached(
             include_relationships=not _shallow,
             include_properties=not _shallow,
         )
         own = self.__dict__
         data: dict[str, t.Any] = {}
-        for field_name in fields:
+        for field_name, _ in cached.readable(cls):
             # Only include relationship data that was already selected/joined.
             # This prevents model_dump from triggering lazy-loading queries.
-            if field_name in relationship_names and field_name not in own:
-                continue
-
-            model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if not getattr(model_attr, "readable", True):
+            if field_name in cached.relationship_names and field_name not in own:
                 continue
 
             data[field_name] = getattr(self, field_name, None)

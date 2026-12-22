@@ -66,6 +66,8 @@ class TableDefinitionBuilder:
         """
         self.db = db
         self.class_map: dict[str, t.Type["TypedTable"]] = {}
+        # replaced by a new object whenever a model is defined: what is derived from the models can be kept until then
+        self.models_version = object()
 
     def define[T: t.Any](self, cls: t.Type[T], **kwargs: t.Unpack[DefineKwargs]) -> t.Type[T]:
         """Build and register a table from a TypedTable class."""
@@ -121,6 +123,7 @@ class TableDefinitionBuilder:
             self.class_map[str(table)] = cls  # tablename - pydal name
             self.class_map[cls.__name__] = cls  # TableName - typedal name
             self.class_map[table._rname] = cls  # table_model - sql name
+            self.models_version = object()
             cls.__on_define__(self.db)
         else:
             warnings.warn(

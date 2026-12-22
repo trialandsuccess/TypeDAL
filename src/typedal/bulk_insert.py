@@ -10,6 +10,7 @@ from pydal.adapters.base import DebugHandler, SQLAdapter
 from pydal.helpers.classes import TimingHandler
 from pydal.objects import Expression, Query
 from pydal.objects import Table as PydalTable
+from pydal.representers import Representer
 
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
@@ -168,6 +169,19 @@ _FLOAT_TYPES = frozenset(("double", "float"))
 _STR_TYPES = frozenset(("string", "text"))
 
 
+def _custom_represent(adapter: SQLAdapter) -> bool:
+    """Whether an application changed how this adapter turns values into SQL."""
+    representer = adapter.representer
+    return (
+        type(adapter).represent is not SQLAdapter.represent
+        or "represent" in vars(adapter)
+        or type(representer).represent is not Representer.represent
+        or not type(representer).__module__.startswith("pydal.")
+        # TypeDAL wraps it as well, which only concerns decimals
+        or vars(representer).get("represent") is not vars(representer).get("_typedal_decimal_guard")
+    )
+
+
 def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
     """A function that renders a row as `(value,value,...)`, formatting common scalars itself."""
     expand = adapter.expand
@@ -175,8 +189,8 @@ def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
     def render(row_values: t.Any) -> str:
         return "(" + ",".join(expand(value, field.type) for field, value in row_values) + ")"
 
-    if getattr(expand, "__func__", None) is not SQLAdapter._expand:
-        return render  # a custom expand sees every value
+    if getattr(expand, "__func__", None) is not SQLAdapter._expand or _custom_represent(adapter):
+        return render  # custom code sees every value
 
     plain_strings = expand("a'b\\c", "string") == "'a''b\\c'"  # else the driver escapes in its own way
     true, false = expand(True, "boolean"), expand(False, "boolean")
@@ -279,12 +293,13 @@ def bulk_insert_rows(
     ):
         return _insert_like_pydal(table, data, values)
 
-    # rows from RETURNING would skip a common filter, collect hooks expect a collect(), and after-insert hooks may
-    # change the rows: only ids then
+    # rows from RETURNING would skip a common or tenant filter, collect hooks expect a collect(), and after-insert
+    # hooks may change the rows: only ids then
     db = table._db
     want_rows = (
         return_rows
         and not table._common_filter
+        and db._request_tenant not in table.fields
         and not db._before_collect
         and not db._after_collect
         and _only_cache_hooks(table)
