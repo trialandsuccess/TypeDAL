@@ -185,6 +185,14 @@ def test_row_as_dict_on_selected_rows(db: t.Any) -> None:
         assert row_as_dict(row) == row.as_dict()
 
 
+@pytest.mark.parametrize("methods", [("left", "inner"), ("inner", "left")])
+def test_cached_joins_keep_inner_and_left_apart(db: t.Any, methods: tuple[t.Any, t.Any]) -> None:
+    RegAuthor.insert(name="without posts")
+    expected = {"left": 3, "inner": 2}
+    for method in (*methods, *methods):
+        assert len(RegAuthor.join("posts", method=method).cache().collect()) == expected[method]
+
+
 def test_cached_joins_through_a_random_alias(db: t.Any) -> None:
     def key(minimum: int) -> list[str]:
         other = relationship(
