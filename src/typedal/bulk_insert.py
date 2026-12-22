@@ -208,7 +208,7 @@ def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
 
 def _needs_binding(row_values: t.Any, rendered: str) -> bool:
     """Whether the database accepts this row as parameters, but not written out as SQL (a NUL character, NaN, inf)."""
-    return "\x00" in rendered or any(type(value) is float and not math.isfinite(value) for _, value in row_values)
+    return "\x00" in rendered or any(isinstance(value, float) and not math.isfinite(value) for _, value in row_values)
 
 
 def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.Iterator[tuple[str, t.Any]]:
