@@ -58,7 +58,6 @@ from .warnings import NoopQueryWarning, UnusedWindowWarning
 
 _BOOL_OPS = frozenset(("_and", "_or", "_not"))
 
-# (id of the parent record, relationship path, related row id) -> the related instance attached to that parent
 # one argument of where(): a query, a lambda building one, or keyword filters
 type WherePart = Query | t.Callable[..., Query] | dict[str, t.Any]
 
@@ -1074,15 +1073,16 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if not self.relationships:
             return []
 
-        joins = self._build_inner_joins()
-        self._build_left_joins_and_fields([], joins)
+        left_joins: list[Expression] = []
+        self._build_left_joins_and_fields([], left_joins)
+        joins = [("inner", join) for join in self._build_inner_joins()] + [("left", join) for join in left_joins]
         names = _alias_paths(self._joined_tables())
-        for index, join in enumerate(joins):
+        for index, (_, join) in enumerate(joins):
             # an `on=` callback can make its own aliases, usually with a random name (`unique_alias`)
             table = join.first
             if isinstance(table, Table) and table._tablename != table._dalname:
                 names.setdefault(table._tablename, f"<join {index}>")
-        return [_replace_names(join, names) for join in joins]
+        return [f"{method} {_replace_names(join, names)}" for method, join in joins]
 
     def execute(self, add_id: bool = False) -> Rows:
         """
