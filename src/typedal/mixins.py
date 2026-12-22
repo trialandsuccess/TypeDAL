@@ -369,6 +369,7 @@ class PydanticMixin(Mixin):
         include_properties: bool = False,
     ) -> _PydanticFieldsEntry:
         db = getattr(cls, "_db", None)
+        # what the types resolve to depends on the database and on which models are defined on it so far
         cache_key = (
             id(db),
             len(db._class_map) if db is not None else 0,
@@ -385,9 +386,12 @@ class PydanticMixin(Mixin):
             include_relationships=include_relationships,
             include_properties=include_properties,
             relationship_fields=relationship_fields,
+            include_unreadable=True,  # `readable` can change at any time, so whoever uses these fields checks it
         )
 
         for field_name, field_type in fields.items():
+            if not getattr(full_dict.get(field_name, getattr(cls, field_name, None)), "readable", True):
+                continue
             cls._ensure_pydantic_compatible_type(field_name, field_type)
 
         rel_names = frozenset(cls.get_relationships()) if hasattr(cls, "get_relationships") else frozenset()

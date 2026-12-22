@@ -13,6 +13,7 @@ from pydal.objects import Table as PydalTable
 
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
+from .fields import NativePointField, NativeTimestampField, NativeUUIDField
 from .types import Reference, Rows, Table
 from .updates import parse_returned
 
@@ -23,6 +24,15 @@ MAX_SQL_BYTES = 1 << 20
 
 # adapter methods an insert goes through; an instance-level override of any of them is custom
 _INSERT_PATH = ("insert", "bulk_insert", "_insert", "execute", "expand", "fetchall")
+
+
+# encoders of TypeDAL's own types only look at the value; another one may do anything, once per inserted row
+_PURE_TYPES = (NativeTimestampField, NativePointField, NativeUUIDField)
+
+
+def _custom_type(field_type: t.Any) -> bool:
+    """Whether this column has an application's own SQLCustomType."""
+    return isinstance(field_type, SQLCustomType) and not any(field_type is own for own in _PURE_TYPES)
 
 
 def _can_batch(table: Table) -> bool:
@@ -40,10 +50,9 @@ def _can_batch(table: Table) -> bool:
         and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
         and not _autocommit(adapter.connection)
         and not _custom_handlers(adapter)
-        and not any(isinstance(field.type, SQLCustomType) for field in table)  # encoders run per row in pydal
+        and not any(_custom_type(field.type) for field in table)
         and not hasattr(table, "_on_insert_error")
         and not hasattr(table, "_primarykey")
-        and _only_cache_hooks(table)
     )
 
 
@@ -241,11 +250,14 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
         yield prefix + ",".join(batch) + suffix, None
 
 
-def bulk_insert_rows(table: Table, items: t.Iterable[dict[str, t.Any]]) -> Rows | list[t.Any] | int | None:
+def bulk_insert_rows(
+    table: Table, items: t.Iterable[dict[str, t.Any]], return_rows: bool = True
+) -> Rows | list[t.Any] | int | None:
     """
     `table.bulk_insert(items)` with one INSERT per batch of rows; None (nothing done) when it can't do the same.
 
-    Returns the inserted rows as parsed `Rows` when the statements returned them all, otherwise what pydal returns.
+    Returns the inserted rows as parsed `Rows` when the statements returned them all (and `return_rows` allows it),
+    otherwise what pydal returns.
     A row that fails makes its whole batch fail (accepted: the error leaves the transaction to the caller).
     """
     if not _can_batch(table):
@@ -267,8 +279,16 @@ def bulk_insert_rows(table: Table, items: t.Iterable[dict[str, t.Any]]) -> Rows 
     ):
         return _insert_like_pydal(table, data, values)
 
-    # rows from RETURNING would skip a common filter, and collect hooks expect a collect(): only ids then
-    want_rows = not table._common_filter and not table._db._after_collect
+    # rows from RETURNING would skip a common filter, collect hooks expect a collect(), and after-insert hooks may
+    # change the rows: only ids then
+    db = table._db
+    want_rows = (
+        return_rows
+        and not table._common_filter
+        and not db._before_collect
+        and not db._after_collect
+        and _only_cache_hooks(table)
+    )
     returning = list(table) if want_rows else [table._id]
     id_index = next(idx for idx, field in enumerate(returning) if field.name == table._id.name)
     returned: list[tuple[t.Any, ...]] = []
@@ -282,29 +302,24 @@ def bulk_insert_rows(table: Table, items: t.Iterable[dict[str, t.Any]]) -> Rows 
         else:
             ids.append(adapter.insert(table, single_row))
 
-    if not _run_after_insert_hooks(table, data, ids):
-        return ids
-    if want_rows and len(returned) == len(ids):
+    _run_after_insert_hooks(table, data, ids)
+    # (a hook can have been added while inserting, e.g. by an execution handler)
+    if want_rows and _only_cache_hooks(table) and len(returned) == len(ids):
+        if adapter.dbengine == "sqlite":
+            returned.sort(key=lambda row: row[id_index])  # the order SQLite selects them in
         return parse_returned(adapter, table, returned)
     return ids
 
 
-def _run_after_insert_hooks(table: Table, data: list[t.Any], ids: list[t.Any]) -> bool:
-    """Run the after-insert hooks; False when there were others than TypeDAL's own cache hooks."""
-    if not _only_cache_hooks(table):
-        # a hook was added while inserting (e.g. by an execution handler): every hook gets every row, as in pydal
-        refs = [_reference(table, row_id) for row_id in ids]
-        for hook in table._after_insert:
-            for row, ref in zip(data, refs, strict=True):
-                hook(row, ref)
-        return False
-
+def _run_after_insert_hooks(table: Table, data: list[t.Any], ids: list[t.Any]) -> None:
+    """Run each hook for every row, as pydal does once all rows are inserted."""
+    refs = [_reference(table, row_id) for row_id in ids]
     for hook in table._after_insert:
-        if _dependency_probe_sql(table._db, t.cast(AfterInsertCacheHook, hook).tablename) is None:
-            # customised cache tables (hooks, filters) may treat each invalidation differently: one per row
-            for row, row_id in zip(data, ids, strict=True):
-                hook(row, row_id)
-        else:
-            # the cache hook ignores the row and a repeat finds nothing left: once per call, so one cache probe
-            hook(data[0], ids[0])
-    return True
+        inserted = zip(data, refs, strict=True)
+        if type(hook) is AfterInsertCacheHook and _dependency_probe_sql(table._db, hook.tablename) is not None:
+            # the cache hook ignores the row and a repeat finds nothing left, so one cache probe is enough (unless the
+            # cache tables are customised with hooks or filters, which may treat each invalidation differently)
+            hook(*next(inserted))
+            continue
+        for row, ref in inserted:
+            hook(row, ref)

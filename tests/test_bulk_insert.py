@@ -17,6 +17,7 @@ from pydal.objects import Table as PydalTable
 from src.typedal import TypeDAL, TypedField, TypedTable
 from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, bulk_insert_rows
 from src.typedal.caching import cache_models
+from src.typedal.fields import TimestampField
 
 from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm
 
@@ -170,7 +171,7 @@ def test_empty_bulk_insert(bdb: t.Any) -> None:
     assert inserts(bdb) == []
 
 
-def test_a_user_after_insert_hook_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_a_user_after_insert_hook_runs_for_every_row_of_a_batch(bdb: t.Any) -> None:
     seen: list[t.Any] = []
     BulkThing.after_insert(lambda row, rid: seen.append((row["s"], int(rid))))
     try:
@@ -178,8 +179,61 @@ def test_a_user_after_insert_hook_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
     finally:
         bdb.bulk_thing._after_insert.pop()
 
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(bdb)) == 1
     assert sorted(seen) == sorted((r.s, r.id) for r in rows)
+
+
+def test_changes_made_by_an_after_insert_hook_are_returned(bdb: t.Any) -> None:
+    BulkThing.after_insert(lambda row, rid: bdb(bdb.bulk_thing.id == rid).update(s=row["s"].upper()))
+    try:
+        rows = BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
+    finally:
+        bdb.bulk_thing._after_insert.pop()
+
+    assert sorted(row.s for row in rows) == ["A", "B"]
+
+
+def test_bulk_insert_needs_read_permission_to_return_rows(bdb: t.Any) -> None:
+    permissions = BulkThing._permissions
+    BulkThing._permissions = {"read": False}
+    try:
+        with pytest.raises(PermissionError, match="read"):
+            BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
+    finally:
+        BulkThing._permissions = permissions
+    assert BulkThing.count() == 2  # inserted before the read is refused, as without batches
+
+
+def test_collect_hooks_run_for_a_batch(bdb: t.Any) -> None:
+    seen: list[str] = []
+    bdb._before_collect.append(lambda _: seen.append("before"))
+    try:
+        assert len(BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
+    finally:
+        bdb._before_collect.pop()
+    assert seen == ["before"]
+
+
+def test_explicit_ids_come_back_in_select_order(bdb: t.Any) -> None:
+    rows = BulkThing.bulk_insert([{"id": 5, "s": "a"}, {"id": 3, "s": "b"}, {"id": 4, "s": "c"}])
+    selected = BulkThing.where(BulkThing.id > 0).collect()
+    assert list(rows.records) == list(selected.records)
+    assert rows.first().id == selected.first().id
+
+
+def test_native_types_are_batched(bdb: t.Any) -> None:
+    @bdb.define()
+    class BulkNative(TypedTable):
+        at = TimestampField()
+
+    moments = [dt.datetime(2026, 1, 1, 12, 0, 0, 5), dt.datetime(2026, 1, 2)]
+    bdb.statements.clear()
+    try:
+        rows = BulkNative.bulk_insert([{"at": moment} for moment in moments])
+        assert [row.at for row in rows] == [row.at for row in BulkNative.where(BulkNative.id > 0).collect()]
+        assert len([sql for sql in bdb.statements if sql.startswith("INSERT")]) == 1
+    finally:
+        bdb.bulk_native.drop()
 
 
 def test_insert_error_handler_keeps_the_row_by_row_loop(bdb: t.Any) -> None:

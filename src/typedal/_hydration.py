@@ -6,8 +6,9 @@ import typing as t
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .helpers import looks_like, normalize_table_key_name, normalize_table_keys, paused_gc
-from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration, store_instance_methods
+from ._gc import paused_gc
+from .helpers import looks_like, normalize_table_key_name, normalize_table_keys
+from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
 from .types import Row, Rows, T_MetaInstance, Table
 
 if t.TYPE_CHECKING:
@@ -21,16 +22,19 @@ def build_stock_instance[T_Table: _TypedTable](
     model_cls: type[T_Table],
     inner_row: Row,
     storage: dict[str, t.Any],
-    set_empty_rows: bool = False,
 ) -> T_Table:
     """Construct a stock TypedTable instance directly from a plain Row dict."""
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
     own["_row"] = inner_row
     own.update(storage)
-    store_instance_methods(instance, own)
-    if set_empty_rows:
-        own["_rows"] = ()
+    # store_instance_methods, written out: this runs once per row, and the call alone is a tenth of the hydration time
+    own["as_dict"] = instance._as_dict
+    own["__json__"] = own["as_json"] = instance._as_json
+    own["as_xml"] = instance._as_xml
+    own["update"] = instance._update
+    own["delete_record"] = instance._delete_record
+    own["update_record"] = instance._update_record
     return t.cast(T_Table, instance)
 
 
@@ -62,23 +66,21 @@ def hydrate_plain_rows(
     model: type[T_MetaInstance],
     get_id: t.Callable[[Row, type[T_MetaInstance]], int],
 ) -> dict[int, T_MetaInstance]:
-    """Hydrate a compact stock `Rows` object into `{id: instance}` with `_rows = ()` already set."""
+    """Hydrate a compact stock `Rows` object into `{id: instance}`."""
     target_model._ensure_table_defined()
     raw_records = rows.records
     records: dict[int, T_MetaInstance] = {}
 
-    with paused_gc(is_paused=len(raw_records) >= 100):
+    with paused_gc(len(raw_records)):
         for row_idx, raw_row in enumerate(raw_records):
             unwrapped = unwrap_plain_row(raw_row)
             if unwrapped is not None:
                 inner_row, storage, row_id = unwrapped
-                records[row_id] = t.cast(T_MetaInstance, build_stock_instance(target_model, inner_row, storage, True))
+                records[row_id] = t.cast(T_MetaInstance, build_stock_instance(target_model, inner_row, storage))
             else:
                 row = rows[row_idx]
                 row_id = get_id(row, model)
-                instance = t.cast(T_MetaInstance, target_model(row))
-                instance.__dict__["_rows"] = ()
-                records[row_id] = instance
+                records[row_id] = t.cast(T_MetaInstance, target_model(row))
 
     return records
 
@@ -204,33 +206,35 @@ def collect_joined_records[T_Table: _TypedTable](
         into._ensure_table_defined()
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    for row in rows.records if type(rows) is Rows else rows:
-        # one joined row: {joined table: its columns}. pydal's own Row is read through its __dict__, which is
-        # much faster than Row's lookups and the same as long as there is no `_extra`.
-        source: dict[str, t.Any] | Row = row
-        if type(row) is Row and "_extra" not in row.__dict__:
-            source = row.__dict__
-            normalized = _OBJECT_NEW(Row)
-            normalized.__dict__ = {normalize_table_key_name(key): value for key, value in source.items()}
-        else:
-            normalized = normalize_table_keys(row)
-
-        main = source[main_table_name]
-        main_id = main.id
-        raw_per_id[main_id].append(normalized)
-
-        record = records.get(main_id)
-        if record is None:
-            record = records[main_id] = _hydrate_maybe_stock(into, main, into_stock)
-            if init:
-                init(record, row)
-            if into_stock:
-                record.__dict__["_with"] = list(relationships)
+    # `init` is the caller's own code, which could take any time: no pause around that
+    with paused_gc(0 if init else len(rows)):
+        for row in rows.records if type(rows) is Rows else rows:
+            # one joined row: {joined table: its columns}. pydal's own Row is read through its __dict__, which is
+            # much faster than Row's lookups and the same as long as there is no `_extra`.
+            source: dict[str, t.Any] | Row = row
+            if type(row) is Row and "_extra" not in row.__dict__:
+                source = row.__dict__
+                normalized = _OBJECT_NEW(Row)
+                normalized.__dict__ = {normalize_table_key_name(key): value for key, value in source.items()}
             else:
-                record._with = list(relationships)
-            for column, relationship in relationships.items():
-                _set_value(record, into_stock, column, [] if relationship.multiple else None)
+                normalized = normalize_table_keys(row)
 
-        _attach_relations(source, record, into_stock, plan)
+            main = source[main_table_name]
+            main_id = main.id
+            raw_per_id[main_id].append(normalized)
+
+            record = records.get(main_id)
+            if record is None:
+                record = records[main_id] = _hydrate_maybe_stock(into, main, into_stock)
+                if init:
+                    init(record, row)
+                if into_stock:
+                    record.__dict__["_with"] = list(relationships)
+                else:
+                    record._with = list(relationships)
+                for column, relationship in relationships.items():
+                    _set_value(record, into_stock, column, [] if relationship.multiple else None)
+
+            _attach_relations(source, record, into_stock, plan)
 
     return records, raw_per_id

@@ -59,10 +59,17 @@ class SerializedJson(ConfigurableJsonEncoder):
         return _rules.get(_type, JSONRule(transform=self._default) if with_default else None)
 
 
+# as they were at import, to notice an application's own version
+_STOCK_ENCODER = (SerializedJson._default, SerializedJson.rules)
+
+
 def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str:
     """
     Encode anything to JSON with some improved defaults.
     """
     if "cls" not in kw and kw.get("default") is None:
-        kw["default"] = _default_encode  # without a `cls`, json can use its C encoder
+        if (SerializedJson._default, SerializedJson.rules) == _STOCK_ENCODER:
+            kw["default"] = _default_encode  # does the same, and without a `cls` json can use its C encoder
+        else:
+            kw["cls"] = SerializedJson
     return json.dumps(something, indent=indent, **kw)

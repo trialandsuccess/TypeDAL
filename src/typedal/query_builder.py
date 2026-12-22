@@ -4,6 +4,7 @@ Contains base functionality related to the Query Builder.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import functools
@@ -27,7 +28,6 @@ from .helpers import (
     as_lambda,
     filter_out,
     first_column,
-    paused_gc,
     plain_rows,
     prepare_select,
     throw,
@@ -82,6 +82,19 @@ class ResolvedQuery(t.NamedTuple):
     def rewrite(self, node: t.Any) -> t.Any:
         """Point `node` (an orderby, a counted field, ...) at the aliases too."""
         return _rewrite_tables(node, self.rewrites) if self.rewrites else node
+
+
+def _alias_paths(joined: list[JoinedTable]) -> dict[str, str]:
+    """Alias name -> the relationship path it stands for."""
+    return {entry.table._tablename: f"<{entry.path}>" for entry in joined if entry.aliased}
+
+
+def _replace_names(node: t.Any, names: dict[str, str]) -> str:
+    """`node` as SQL, with other table names."""
+    sql = str(node)
+    for name, replacement in names.items():
+        sql = sql.replace(name, replacement)
+    return sql
 
 
 def _as_join_list(value: Expression | Table | t.Sequence[Expression | Table] | None) -> list[Expression | Table]:
@@ -1036,6 +1049,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             f"{into.__module__}.{into.__qualname__}",
             metadata,
             self._cache_key_query(),
+            self._cache_key_joins(),
             self.select_args,
             self.select_kwargs,
             self.relationships.keys(),
@@ -1053,11 +1067,22 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if resolved.query is self.query:
             return resolved.query
 
-        key = str(resolved.query)
-        for entry in resolved.joined:
-            if entry.aliased:
-                key = key.replace(entry.table._tablename, f"<{entry.path}>")
-        return key
+        return _replace_names(resolved.query, _alias_paths(resolved.joined))
+
+    def _cache_key_joins(self) -> list[str]:
+        """The joins with their conditions: two builders can join the same relationship with another `condition_and`."""
+        if not self.relationships:
+            return []
+
+        joins = self._build_inner_joins()
+        self._build_left_joins_and_fields([], joins)
+        names = _alias_paths(self._joined_tables())
+        for index, join in enumerate(joins):
+            # an `on=` callback can make its own aliases, usually with a random name (`unique_alias`)
+            table = join.first
+            if isinstance(table, Table) and table._tablename != table._dalname:
+                names.setdefault(table._tablename, f"<join {index}>")
+        return [_replace_names(join, names) for join in joins]
 
     def execute(self, add_id: bool = False) -> Rows:
         """
@@ -1072,8 +1097,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         for fn_before in db._before_execute:
             fn_before(self)
 
-        with paused_gc():
-            rows: Rows = db(query).select(*select_args, **select_kwargs)
+        rows: Rows = db(query).select(*select_args, **select_kwargs)
 
         for fn_after in db._after_execute:
             fn_after(self, rows)
@@ -1129,27 +1153,26 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if verbose:  # pragma: no cover
             print(metadata["sql"])
 
-        with paused_gc():  # from the first parsed row to the last model instance
-            start_time = time.perf_counter()
-            rows: Rows = run_select()
-            duration = time.perf_counter() - start_time
+        start_time = time.perf_counter()
+        rows: Rows = run_select()
+        duration = time.perf_counter() - start_time
 
-            metadata["final_query"] = str(query)
-            metadata["final_args"] = [str(_) for _ in select_args]
-            metadata["final_kwargs"] = select_kwargs
-            metadata["select_duration"] = duration
+        metadata["final_query"] = str(query)
+        metadata["final_args"] = [str(_) for _ in select_args]
+        metadata["final_kwargs"] = select_kwargs
+        metadata["select_duration"] = duration
 
-            if verbose:  # pragma: no cover
-                print(rows)
+        if verbose:  # pragma: no cover
+            print(rows)
 
-            if not self.relationships:
-                # easy
-                typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
-            else:
-                # harder: try to match rows to the belonging objects
-                # assume structure of {'table': <data>} per row.
-                # if that's not the case, return default behavior again
-                typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
+        if not self.relationships:
+            # easy
+            typed_rows = _to.from_rows(rows, self.model, metadata=metadata, into=into, init=_init)
+        else:
+            # harder: try to match rows to the belonging objects
+            # assume structure of {'table': <data>} per row.
+            # if that's not the case, return default behavior again
+            typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
 
         for fn_after in db._after_collect:
             fn_after(self, typed_rows, rows)
@@ -1216,7 +1239,14 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         Shortcut for `.select(field).execute().column(field)`.
         """
-        return self.select(field, **options).execute().column(field)
+        rows = self.select(field, **options).execute()
+        if type(rows) is Rows and rows.compact and isinstance(field, (Field, TypedField)):
+            tablename, name = str(field._table), field.name
+            with contextlib.suppress(KeyError, AttributeError):
+                # what Rows.column gives, without building a compact Row and looking the column up in it per value
+                return [row.__dict__[tablename].__dict__[name] for row in rows.records]
+
+        return rows.column(field)
 
     def _handle_relationships_pre_select(
         self,
@@ -1724,7 +1754,14 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             bool: A boolean indicating whether t.Any records exist.
         """
         require_permission(self._permissions, "read")
-        return bool(self.count())
+        db = self._get_db()
+        query, _ = self.__count(db)
+        if isinstance(query, str) or not isinstance(self.model, TableMeta):
+            # a count that needs its own SQL, or a plain pydal table (which may not have an id)
+            return bool(self.count())
+
+        # unlike a count, this stops at the first match
+        return bool(db(query).select(self.model.id, limitby=(0, 1), orderby_on_limitby=False, processor=first_column))
 
     def __pagination_count(self) -> int:
         if not self.relationships:

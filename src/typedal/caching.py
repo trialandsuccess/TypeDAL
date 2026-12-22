@@ -19,7 +19,7 @@ from .fields import TypedField
 from .helpers import first_column, plain_rows
 from .rows import TypedRows
 from .tables import TypedTable
-from .types import CacheStatus, Field, Query, Rows, Set, Table
+from .types import CacheStatus, Field, Query, Rows, Set
 
 if t.TYPE_CHECKING:
     from .core import TypeDAL
@@ -80,74 +80,13 @@ def define_cache_models(db: "TypeDAL") -> CacheModels:
     any of them would unbind it for all). A fresh subclass per database keeps the bindings apart,
     while the table names stay `typedal_cache` and `typedal_cache_dependency`.
     """
-    existing_cache = db._class_map.get(CACHE_TABLE)
-    existing_dep = db._class_map.get(CACHE_DEPENDENCY_TABLE)
-    if existing_cache is not None and existing_dep is not None:
-        return t.cast(type[_TypedalCache], existing_cache), t.cast(type[_TypedalCacheDependency], existing_dep)
-
-    from .relationships import to_relationship
-
-    cached_at_tf = TypedField(dt.datetime, default=get_now)
-    cache: type[_TypedalCache] = type(
-        "_TypedalCache",
-        (_TypedalCache,),
-        {"__module__": __name__, "cached_at": cached_at_tf},
-    )
-    entry_tf = TypedField(cache)
+    cache: type[_TypedalCache] = type("_TypedalCache", (_TypedalCache,), {"__module__": __name__})
     dependency: type[_TypedalCacheDependency] = type(
         "_TypedalCacheDependency",
         (_TypedalCacheDependency,),
-        {"__module__": __name__, "entry": entry_tf},
+        {"__module__": __name__, "entry": TypedField(cache)},
     )
-
-    def _try_define_table(tablename: str, make_fields: t.Callable[[], tuple[Field, ...]]) -> Table:
-        try:
-            return db.define_table(tablename, *make_fields(), migrate=db._migrate)
-        except Exception:
-            db.rollback()
-            if tablename in dir(db):
-                delattr(db, tablename)
-            return db.define_table(tablename, *make_fields(), fake_migrate=True)
-
-    cache_table = _try_define_table(
-        CACHE_TABLE,
-        lambda: (
-            Field("key", "string", notnull=True),
-            Field("data", "blob", notnull=True),
-            Field("expires_at", "datetime", notnull=False),
-            Field("cached_at", "datetime", notnull=True, default=get_now),
-        ),
-    )
-    cached_at_tf.bind(cache_table["cached_at"], cache_table)
-    cache.__set_internals__(db=db, table=cache_table, relationships={}, permissions=None)
-    class_map = db._class_map
-    class_map[str(cache_table)] = cache
-    class_map[cache.__name__] = cache
-    class_map[cache_table._rname] = cache
-    cache.__on_define__(db)
-
-    dep_table = _try_define_table(
-        CACHE_DEPENDENCY_TABLE,
-        lambda: (
-            Field("entry", f"reference {CACHE_TABLE}", notnull=True),
-            Field("table", "string", notnull=True),
-            Field("idx", "integer", notnull=True),
-        ),
-    )
-    entry_tf.bind(dep_table["entry"], dep_table)
-    entry_rel = to_relationship(dependency, "entry", entry_tf)
-    dependency.__set_internals__(
-        db=db,
-        table=dep_table,
-        relationships={"entry": entry_rel} if entry_rel else {},
-        permissions=None,
-    )
-    class_map[str(dep_table)] = dependency
-    class_map[dependency.__name__] = dependency
-    class_map[dep_table._rname] = dependency
-    dependency.__on_define__(db)
-
-    return cache, dependency
+    return db.try_define(cache), db.try_define(dependency)
 
 
 def cache_models(db: "TypeDAL") -> CacheModels:

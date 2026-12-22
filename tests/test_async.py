@@ -1732,6 +1732,8 @@ async def test_a_connection_that_settles_neither_way_is_discarded(db_async: Type
 
     await _wait_until(lambda: pool._created == 0)
     assert pool._idle == []  # dropped, not handed to the next borrower
+    # the slot is free before the connection is closed, and until then SQLite keeps the table locked:
+    await _wait_until(lambda: not any(thread.name.endswith("-discard") for thread in threading.enumerate()))
 
     # and the pool is no smaller for it: the next call simply opens a fresh worker.
     assert await AsyncThingUnsettleable.count_async() == 0
@@ -2086,3 +2088,73 @@ async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
             await asyncio.wait_for(queued, timeout=5)
     finally:
         pool.release(worker)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_claim_leaves_the_queue(db_async: TypeDAL):
+    """A caller that stops waiting for a worker doesn't get one later."""
+    pool = db_async._async_workers
+    pool._max_workers = 1
+    worker = await pool.acquire_async()
+
+    waiting = asyncio.create_task(pool.acquire_async())
+    await _wait_until(lambda: bool(pool._waiters))
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    pool.release(worker)
+    assert pool._idle == [worker]
+
+
+@pytest.mark.asyncio
+async def test_a_worker_whose_thread_is_gone_is_replaced(db_async: TypeDAL):
+    """The call that finds it fails, the next one gets a new worker."""
+    pool = db_async._async_workers
+    await run_async(db_async, lambda: None)
+    pool._idle[0]._executor.shutdown()
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await run_async(db_async, lambda: None)
+    await _wait_until(lambda: pool._created == 0)
+    assert await run_async(db_async, lambda: "ok") == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ["the call", "the commit"])
+async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, monkeypatch, fails: str):
+    """Its transaction may still be open, so nobody else gets that worker."""
+    db = db_async
+    pool = db._async_workers
+    await run_async(db, lambda: None)
+    before = pool._idle[0]
+
+    def broken() -> None:
+        raise RuntimeError("connection is broken")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "rollback", broken)
+        patch.setattr(db, "commit", broken)
+        with pytest.raises(RuntimeError, match="broken"):
+            await run_async(db, broken if fails == "the call" else lambda: None)
+        await _wait_until(lambda: pool._created == 0)
+
+    await run_async(db, lambda: None)
+    assert pool._idle != [before]
+
+
+@pytest.mark.asyncio
+async def test_calls_queued_behind_a_held_worker_survive_close_async(db_async: TypeDAL):
+    """`close_async` retires a worker that is in use; whoever queues after that gets a new one when it comes back."""
+    db = db_async
+    pool = db._async_workers
+    pool._max_workers = 1
+    worker = await pool.acquire_async()
+    await worker.run(lambda: None)
+    await db.close_async()
+
+    queued = asyncio.create_task(run_async(db, lambda: "ok"))
+    await _wait_until(lambda: bool(pool._waiters))
+    pool.release(worker)
+    assert await asyncio.wait_for(queued, timeout=5) == "ok"
+    assert worker not in pool._idle

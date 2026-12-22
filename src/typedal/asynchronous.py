@@ -63,6 +63,7 @@ class ConnectionWorker:
     def __init__(self, db: "TypeDAL", name: str) -> None:
         """Set up the worker's single-thread executor; the connection appears on its first job."""
         self._db = db
+        self.retired = False  # set by the pool: close this worker when it comes back instead of reusing it
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
 
     def submit[T](self, fn: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
@@ -177,10 +178,15 @@ def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
     The mode is checked on every job, since pydal replaces a connection that dropped.
     """
     connection = db._adapter.connection
-    if not (connection.autocommit and connection.readonly):
-        make_read_only(connection)
-
-    return call()
+    try:
+        if not (connection.autocommit and connection.readonly):
+            make_read_only(connection)
+        return call()
+    except Exception as e:
+        if connection.closed:
+            # the server went away: a new worker gets a new connection, this one would keep failing
+            raise _UnsettledConnectionError(e) from e
+        raise
 
 
 class FlatJob[T]:
@@ -226,8 +232,28 @@ class ConnectionWorkerPool:
         self._lock = threading.Lock()
         self._idle: list[ConnectionWorker] = []
         self._waiters: deque[Waiter] = deque()
-        self._created = 0
-        self._closed = False
+        self._workers: set[ConnectionWorker] = set()  # idle and held ones
+
+    @property
+    def _created(self) -> int:
+        """How many workers (and so connections) there are."""
+        return len(self._workers)
+
+    def _add_worker(self) -> ConnectionWorker:
+        """Create a worker. Caller holds `self._lock`."""
+        worker = self._worker_class(self._db, f"{self._name}-{len(self._workers) + 1}")
+        self._workers.add(worker)
+        return worker
+
+    def _claim(self, waiter: Waiter) -> ConnectionWorker | None:
+        """A free (or new) worker, or None when `waiter` has to queue for one. Caller holds `self._lock`."""
+        if self._idle:
+            return self._idle.pop()
+        if len(self._workers) < self._max_workers:
+            return self._add_worker()
+
+        self._waiters.append(waiter)
+        return None
 
     def submit[T](self, call: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
         """
@@ -239,16 +265,8 @@ class ConnectionWorkerPool:
         """
         job = FlatJob(call)
         with self._lock:
-            if self._closed:
-                job.future.set_exception(RuntimeError("The async worker pool is shutting down."))
-                return job.future
-            if self._idle:
-                worker = self._idle.pop()
-            elif self._created < self._max_workers:
-                self._created += 1
-                worker = self._worker_class(self._db, f"{self._name}-{self._created}")
-            else:
-                self._waiters.append(job)
+            worker = self._claim(job)
+            if worker is None:
                 return job.future
 
             job.future.set_running_or_notify_cancel()  # a fresh future: this only marks it as started
@@ -261,10 +279,7 @@ class ConnectionWorkerPool:
         try:
             worker.submit(functools.partial(self._run, worker, job))
         except BaseException as e:
-            with self._lock:
-                self._created -= 1
-            with contextlib.suppress(Exception):
-                worker.shutdown()
+            self._discard_elsewhere(worker)
             job.future.set_exception(e)
 
     def _discard_elsewhere(self, worker: ConnectionWorker) -> None:
@@ -281,7 +296,6 @@ class ConnectionWorkerPool:
         try:
             result = job.call()
         except _UnsettledConnectionError as e:
-            # rollback failed: this connection can't be trusted, so discard it off-thread
             self._discard_elsewhere(worker)
             job.future.set_exception(e.original)
         except BaseException as e:
@@ -297,16 +311,8 @@ class ConnectionWorkerPool:
         """Claim a worker, or queue for one if the pool is saturated."""
         future: concurrent.futures.Future[ConnectionWorker] = concurrent.futures.Future()
         with self._lock:
-            if self._closed:
-                future.set_exception(RuntimeError("The async worker pool is shutting down."))
-                return future
-            if self._idle:
-                worker = self._idle.pop()
-            elif self._created < self._max_workers:
-                self._created += 1
-                worker = self._worker_class(self._db, f"{self._name}-{self._created}")
-            else:
-                self._waiters.append(future)
+            worker = self._claim(future)
+            if worker is None:
                 return future
 
         future.set_result(worker)
@@ -342,27 +348,16 @@ class ConnectionWorkerPool:
 
     def release(self, worker: ConnectionWorker) -> None:
         """Give a worker back, straight to the longest-waiting claimant if there is one."""
-        close_now = False
         with self._lock:
-            if self._closed:
-                self._created -= 1
-                close_now = True
-            else:
-                waiter = self._next_waiter()
-                if waiter is None:
-                    self._idle.append(worker)
-                    return
+            waiter = None if worker.retired else self._next_waiter()
+            if waiter is None and not worker.retired:
+                self._idle.append(worker)
+                return
 
-        if close_now:
-            # release() may be called from the worker's own thread (in _run), so shut down off-thread
-            def _close_later() -> None:
-                with contextlib.suppress(Exception):
-                    worker.shutdown()
-
-            threading.Thread(target=_close_later, name=f"{self._name}-close", daemon=True).start()
-            return
-
-        self._hand_over(worker, waiter)
+        if waiter is None:
+            self._discard_elsewhere(worker)
+        else:
+            self._hand_over(worker, waiter)
 
     def discard(self, worker: ConnectionWorker) -> None:
         """
@@ -374,10 +369,9 @@ class ConnectionWorkerPool:
         replacement: ConnectionWorker | None = None
         waiter: Waiter | None = None
         with self._lock:
-            self._created -= 1
-            if not self._closed and (waiter := self._next_waiter()):
-                self._created += 1
-                replacement = self._worker_class(self._db, f"{self._name}-{self._created}")
+            self._workers.discard(worker)
+            if waiter := self._next_waiter():
+                replacement = self._add_worker()
 
         if replacement is not None and waiter is not None:
             self._hand_over(replacement, waiter)
@@ -389,12 +383,14 @@ class ConnectionWorkerPool:
         Close every idle worker's connection and stop its thread. Blocking; safe from sync code.
 
         Held workers are left to their owners (and closed when released); queued waiters are failed.
+        The pool itself stays usable: a later call simply gets a new worker.
         All idle workers are tried even if some fail, and the failures are raised together.
         """
         with self._lock:
-            self._closed = True
             workers, self._idle = self._idle, []
-            self._created -= len(workers)
+            self._workers.difference_update(workers)
+            for held in self._workers:
+                held.retired = True
             waiters, self._waiters = self._waiters, deque()
 
         while waiters:
@@ -513,9 +509,7 @@ class AsyncSession:
         await self._settle(self._db.rollback)
 
     async def _acquire(self) -> ConnectionWorker:
-        if self._worker is None:
-            self._worker = await self._db._async_workers.acquire_async()
-
+        self._worker = await self._db._async_workers.acquire_async()
         return self._worker
 
     async def _commit_or_rollback(self) -> None:
@@ -561,7 +555,7 @@ class AsyncSession:
                 self._db.rollback()
             except Exception:
                 # a connection that will not roll back is not fit for the next borrower either.
-                self._discard_elsewhere(worker)
+                pool._discard_elsewhere(worker)
             else:
                 pool.release(worker)
 
@@ -573,24 +567,7 @@ class AsyncSession:
         if worker is None:  # pragma: no cover - only reached from a failed settle, which held one
             return
 
-        self._discard_elsewhere(worker)
-
-    def _discard_elsewhere(self, worker: ConnectionWorker) -> None:
-        """
-        Discard `worker` from a dedicated thread, since `discard` blocks on the worker's own thread.
-
-        Runs without waiting; failures are swallowed, as callers are already carrying an error.
-        """
-        threading.Thread(
-            target=self._discard_quietly,
-            args=(worker,),
-            name="typedal-async-discard",
-            daemon=True,
-        ).start()
-
-    def _discard_quietly(self, worker: ConnectionWorker) -> None:
-        with contextlib.suppress(Exception):
-            self._db._async_workers.discard(worker)
+        self._db._async_workers._discard_elsewhere(worker)
 
 
 async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -676,7 +653,7 @@ class BlockingAccessHandler(ExecutionHandler):
 
 
 class _UnsettledConnectionError(Exception):
-    """Internal marker telling `ConnectionWorkerPool._run` that rollback failed and the worker must be discarded."""
+    """Tells `ConnectionWorkerPool._run` to discard the worker: its connection is lost, or won't roll back."""
 
     def __init__(self, original: BaseException) -> None:
         self.original = original

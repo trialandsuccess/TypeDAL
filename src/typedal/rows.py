@@ -54,7 +54,6 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         records: dict[int, T_MetaInstance] | None = None,
         metadata: Metadata | None = None,
         raw: dict[int, list[Row]] | None = None,
-        _rows_assigned: bool = False,
     ) -> None:
         """
         Should not be called manually!
@@ -65,20 +64,13 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         `model` is a Typed Table class
         """
         records = records or {self._get_id(row, model): model(row) for row in rows}
-        if not _rows_assigned:
-            if raw:
-                for idx, entity in records.items():
-                    val = tuple(raw.get(idx, ()))
-                    if stock_hydration(type(entity)):
-                        entity.__dict__["_rows"] = val
-                    else:
-                        entity._rows = val
+        stock = {model_cls: stock_hydration(model_cls) for model_cls in set(map(type, records.values()))}
+        for idx, entity in records.items():
+            raw_rows = tuple(raw.get(idx, ())) if raw else ()
+            if stock[type(entity)]:
+                entity.__dict__["_rows"] = raw_rows
             else:
-                for entity in records.values():
-                    if stock_hydration(type(entity)):
-                        entity.__dict__["_rows"] = ()
-                    else:
-                        entity._rows = ()
+                entity._rows = raw_rows
 
         super().__init__(rows.db, records, rows.colnames, rows.compact, rows.response, rows.fields)
         self.model = model
@@ -460,7 +452,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
             and rows.compact
         ):
             records = hydrate_plain_rows(rows, target_model, model, cls._get_id)
-            return cls(rows, model, records=records, metadata=metadata, _rows_assigned=True)
+            return cls(rows, model, records=records, metadata=metadata)
 
         records = {}
         for row in rows:  # the order of the comprehension this replaces: id, instance, init

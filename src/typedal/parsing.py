@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import re
 import types
 import typing as t
 from collections import defaultdict
@@ -14,6 +15,7 @@ from pydal.parsers import Parser, ParserMethodWrapper
 from pydal.parsers.base import BasicParser, DateTimeParser
 from pydal.parsers.sqlite import SQLiteParser
 
+from ._gc import paused_gc
 from .types import Reference, Rows, Table
 
 # exact types for which parse_value's "try value.decode()" does nothing; other types take pydal's parse_value
@@ -100,18 +102,20 @@ def _boolean_converter(adapter: SQLAdapter, fallback: Convert) -> Convert:
     return to_bool
 
 
+_PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,6})?", re.ASCII)
+
+
 def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
-    """Read naive ISO strings with `fromisoformat`; pydal's parser gets time zones, odd formats and other types."""
+    """Read `YYYY-MM-DD?HH:MM:SS[.ffffff]` with `fromisoformat`; pydal's parser gets everything else."""
     fromisoformat = dt.datetime.fromisoformat
+    plain_datetime = _PLAIN_DATETIME.fullmatch
 
     def to_datetime(value: t.Any) -> t.Any:
-        if type(value) is str and len(value) >= 19:
-            tail = value[19:]
-            if not tail or ("+" not in tail and "-" not in tail and "Z" not in tail and "z" not in tail):
-                try:
-                    return fromisoformat(value)
-                except ValueError:
-                    pass
+        if type(value) is str and plain_datetime(value):
+            try:
+                return fromisoformat(value)
+            except ValueError:  # e.g. month 13: pydal's own error
+                pass
         return fallback(value)
 
     return to_datetime
@@ -129,7 +133,8 @@ def _convert_with_type(
         referee = registered.extra(registered.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
         if "." in referee:
             return _PLAIN_OR_NONE, None
-        if not adapter.db._lazy_tables:
+        # a table that isn't defined (yet) only matters to pydal once a row refers to it
+        if not adapter.db._lazy_tables and referee in adapter.db.tables:
             table = adapter.db[referee]
 
             def to_reference(value: t.Any) -> Reference:  # as pydal's, without looking the table up for every value
@@ -267,7 +272,8 @@ def _fast_parse(
             for row in rows
         ]
     else:
-        new_rows = _parse_field_rows(adapter, rows, tmps, blob_decode, cacheable, fields_virtual, fields_lazy)
+        with paused_gc(row_count):
+            new_rows = _parse_field_rows(adapter, rows, tmps, blob_decode, cacheable, fields_virtual, fields_lazy)
 
     db = adapter.db
     rowsobj = db.Rows(db, new_rows, colnames, rawrows=rows, fields=fields)

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import csv
+import datetime as dt
+import decimal
 import enum
 import functools
 import json
@@ -16,7 +18,8 @@ import weakref
 
 import pydal
 from pydal._globals import DEFAULT
-from pydal.helpers.classes import SQLALL, SQLCallableList
+from pydal.helpers.classes import SQLALL, RecordDeleter, RecordUpdater, SQLCallableList
+from pydal.objects import LazySet
 
 from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
@@ -46,6 +49,7 @@ from .types import (
     UpsertHookPolicy,
     UpsertKey,
     merge_permissions,
+    permission_allowed,
     require_permission,
 )
 from .upsert import HookRegistration, check_before_hooks, execute_upsert, register_before_hook, validate_upsert
@@ -274,7 +278,9 @@ class TableMeta(type):
 
         table = self._ensure_table_defined()
         require_permission(self._permissions, "insert")
-        result = bulk_insert_rows(table, items)
+        # rows straight from the insert are only the same as a collect() if that may read and nothing hooks into it
+        can_read = permission_allowed(self._permissions, "read")
+        result = bulk_insert_rows(table, items, return_rows=can_read)
         if isinstance(result, Rows):
             return TypedRows.from_rows(result, self)
         if result is None:
@@ -1114,6 +1120,7 @@ class _TypedTable(metaclass=TableMeta):
         include_relationships: bool = False,
         include_properties: bool = False,
         relationship_fields: dict[str, t.Any] | None = None,
+        include_unreadable: bool = False,
     ) -> dict[str, t.Any]:
         annotations: dict[str, t.Any] = {
             field_name: field_type
@@ -1168,6 +1175,9 @@ class _TypedTable(metaclass=TableMeta):
         fields = {
             field_name: cls._unwrap_model_field_type(field_type) for field_name, field_type in annotations.items()
         }
+
+        if include_unreadable:
+            return fields
 
         for field_name in list(fields):
             model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
@@ -1568,7 +1578,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
     ) -> AnyDict:
         row = self._ensure_matching_row()
 
-        result = row.as_dict(datetime_to_str=datetime_to_str, custom_types=custom_types)
+        if datetime_to_str or custom_types:
+            result = row.as_dict(datetime_to_str=datetime_to_str, custom_types=custom_types)
+        else:
+            result = row_as_dict(row)
 
         def asdict_method(obj: t.Any) -> t.Any:  # pragma: no cover
             if hasattr(obj, "_as_dict"):  # typedal
@@ -1711,7 +1724,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         Similar to as_dict but without changing the data of the relationships (dill does that recursively)
         """
         row = self._ensure_matching_row()
-        result: AnyDict = row.as_dict()
+        result: AnyDict = row_as_dict(row)
 
         if _with := getattr(self, "_with", None):
             result["_with"] = _with
@@ -1731,7 +1744,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         # then create a new (more empty) row object:
         state["_row"] = Row(json.loads(state["_row"]))
         self.__dict__ |= state
-        self._setup_instance_methods()
+        if stock_hydration(type(self)):
+            store_instance_methods(self, self.__dict__)
+        else:
+            self._setup_instance_methods()
 
     @classmethod
     def _sql(cls) -> str:
@@ -1844,6 +1860,33 @@ def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
     )
 
 
+# what pydal's Row.as_dict does with a value, for the exact types in an ordinary row
+_AS_DICT_KEEPS = frozenset(
+    {types.NoneType, str, int, float, bool, list, dict, dt.date, dt.datetime, dt.time}  # as they are
+)
+_AS_DICT_CONVERTS: dict[type, t.Callable[[t.Any], t.Any]] = {Reference: int, decimal.Decimal: float}
+_AS_DICT_DROPS = frozenset({RecordUpdater, RecordDeleter, LazySet})
+_ROW_AS_DICT = Row.as_dict  # as it was at import
+
+
+def row_as_dict(row: Row) -> AnyDict:
+    """`row.as_dict()`, in one pass when the row holds nothing but the types above."""
+    storage = row.__dict__
+    if type(row) is not Row or Row.as_dict is not _ROW_AS_DICT or not _plain_storage(storage):
+        return row.as_dict()
+
+    result: AnyDict = {}
+    for key, value in storage.items():
+        value_type = type(value)
+        if value_type in _AS_DICT_KEEPS:
+            result[key] = value
+        elif value_type in _AS_DICT_CONVERTS:
+            result[key] = _AS_DICT_CONVERTS[value_type](value)
+        elif value_type not in _AS_DICT_DROPS:
+            return row.as_dict()
+    return result
+
+
 # plain class attribute lookup, without TableMeta.__getattribute__'s check for a column of that name
 _type_getattribute = type.__getattribute__
 _STR_ONLY = {str}
@@ -1852,7 +1895,7 @@ _SETATTR = TypedTable.__setattr__
 _SETUP_INSTANCE_METHODS = TypedTable._setup_instance_methods
 # the names _setup_instance_methods sets on every instance
 _INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
-_INSTANCE_ATTRIBUTES = ("_row", *_INSTANCE_METHODS)
+_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", *_INSTANCE_METHODS)
 _PLAIN_INSTANCE_METHODS: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
 
 

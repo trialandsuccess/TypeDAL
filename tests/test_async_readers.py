@@ -2,12 +2,14 @@
 
 import asyncio
 import threading
+import time
 import typing as t
 from pathlib import Path
 
 import psycopg2
 import pytest
 import pytest_asyncio
+from pydal import Field
 from pydal.connection import ConnectionPool
 from pydal.helpers.classes import ExecutionHandler
 
@@ -385,16 +387,56 @@ def test_pool_shutdown_closes_in_flight_workers_on_release(dal_psql_uri: str, tm
         fut = pool.submit(slow_job)
         assert started.wait(timeout=5)
         pool.shutdown()
-        assert pool._closed is True
-
-        # New submissions after shutdown fail immediately
-        after = pool.submit(lambda: "nope")
-        with pytest.raises(RuntimeError, match="shutting down"):
-            after.result(timeout=1)
+        assert pool._created == 1  # still running, left to finish
 
         proceed.set()
         assert fut.result(timeout=5) == "ok"
+        deadline = time.monotonic() + 5
+        while pool._created and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert pool._idle == []
         assert pool._created == 0
+
+        # the pool itself is still usable: this gets a new worker
+        assert pool.submit(lambda: "again").result(timeout=5) == "again"
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_read_workers_recover_from_a_dropped_connection(rdb: t.Any) -> None:
+    async def reader_pid() -> int:
+        return (await run_read_async(rdb, rdb.executesql, "SELECT pg_backend_pid()"))[0][0]
+
+    pid = await reader_pid()
+    rdb.executesql(f"SELECT pg_terminate_backend({pid})")
+    rdb.commit()
+
+    with pytest.raises(psycopg2.Error):
+        await ReadOwner.count_async()
+    # the worker that lost its connection is gone, so every later read works again
+    assert [await ReadOwner.count_async() for _ in range(4)] == [3] * 4
+    assert await reader_pid() != pid
+
+
+def test_only_reads_skips_a_joined_pydal_table_with_filter_out(dal_psql_uri: str, tmp_path: Path) -> None:
+    db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
+    try:
+        db.define(ReadOwner)
+        plain = db.define_table("read_plain", Field("owner", "integer"))
+        ReadOwner._relationships["plain"] = relationship("read_plain", lambda a, b: b.owner == a.id, join="left")
+        assert ReadOwner.join("plain")._only_reads() is True
+        plain.owner.filter_out = lambda value: value
+        assert ReadOwner.join("plain")._only_reads() is False
+    finally:
+        ReadOwner._relationships.pop("plain", None)
+        drop_all(db)
+
+
+def test_a_read_worker_that_never_connected_shuts_down(dal_psql_uri: str, tmp_path: Path) -> None:
+    db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
+    try:
+        assert db._async_readers.submit(lambda: "no database needed").result(timeout=5) == "no database needed"
+    finally:
+        db.close()
+    assert db._async_readers._created == 0

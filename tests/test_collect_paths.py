@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import threading
 import sqlite3
 import typing as t
 from pathlib import Path
@@ -9,8 +10,9 @@ from pathlib import Path
 import pytest
 from pydal.adapters.base import SQLAdapter
 
-from src.typedal import TypedTable, relationship
-from src.typedal.helpers import paused_gc, prepare_select
+from src.typedal import TypedTable, _gc, _hydration, relationship
+from src.typedal._gc import GC_PAUSE_MIN_ROWS, paused_gc
+from src.typedal.helpers import prepare_select
 
 from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm  # noqa: F401 - fixture
 
@@ -234,35 +236,53 @@ def gc_state() -> t.Iterator[None]:
     gc.enable() if was_enabled else gc.disable()
 
 
-def test_collect_hydrates_with_the_collector_paused(pdb: t.Any, gc_state: None) -> None:
+@pytest.mark.parametrize("builder", [lambda: PathOwner.where(PathOwner.id > 0), lambda: PathOwner.join("pets")])
+def test_collect_hydrates_with_the_collector_paused(
+    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch, builder: t.Callable[[], t.Any]
+) -> None:
     gc.enable()
+    monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 5)
     during: list[bool] = []
-    rows = PathOwner.where(PathOwner.id > 0).collect(_init=lambda instance, row: during.append(gc.isenabled()))
-    assert len(rows) == 5 and during == [False] * 5
-    assert gc.isenabled()
-
-    during.clear()
-    joined = PathOwner.join("pets").collect(_init=lambda instance, row: during.append(gc.isenabled()))
-    assert len(joined) == 5 and during == [False] * 5
-    assert gc.isenabled()
-
-
-def test_execute_selects_with_the_collector_paused(pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    gc.enable()
-    during: list[bool] = []
-    aux = type(pdb._adapter)._select_aux
+    build = _hydration.build_stock_instance
     monkeypatch.setattr(
-        type(pdb._adapter), "_select_aux", lambda self, *a, **k: during.append(gc.isenabled()) or aux(self, *a, **k)
+        _hydration, "build_stock_instance", lambda *a, **k: during.append(gc.isenabled()) or build(*a, **k)
     )
-    assert len(PathOwner.where(PathOwner.id > 0).execute()) == 5
-    assert during == [False] and gc.isenabled()
+    assert len(builder().collect()) == 5
+    assert during and not any(during)
+    assert gc.isenabled()
+
+
+def test_init_callbacks_run_with_the_collector_on(
+    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They are the application's code and can take any time."""
+    gc.enable()
+    monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 1)
+    during: list[bool] = []
+    for builder in (PathOwner.where(PathOwner.id > 0), PathOwner.join("pets")):
+        assert len(builder.collect(_init=lambda instance, row: during.append(gc.isenabled()))) == 5
+    assert during == [True] * 10
+
+
+def test_the_collector_runs_while_waiting_for_the_database(
+    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gc.enable()
+    during: list[bool] = []
+    execute = type(pdb._adapter).execute
+    monkeypatch.setattr(
+        type(pdb._adapter), "execute", lambda self, *a, **k: during.append(gc.isenabled()) or execute(self, *a, **k)
+    )
+    PathOwner.where(PathOwner.id > 0).execute()
+    PathOwner.where(PathOwner.id > 0).collect()
+    assert during == [True, True]
 
 
 def test_a_collector_that_was_off_stays_off(pdb: t.Any, gc_state: None) -> None:
     gc.disable()
     assert len(PathOwner.where(PathOwner.id > 0).collect()) == 5
     assert not gc.isenabled()
-    with paused_gc():
+    with paused_gc(GC_PAUSE_MIN_ROWS):
         assert not gc.isenabled()
     assert not gc.isenabled()
 
@@ -286,43 +306,45 @@ def test_the_collector_is_back_on_after_an_error(pdb: t.Any, gc_state: None) -> 
 
 def test_nested_pauses_resume_once(gc_state: None) -> None:
     gc.enable()
-    with paused_gc():
-        with paused_gc():
+    with paused_gc(GC_PAUSE_MIN_ROWS):
+        with paused_gc(GC_PAUSE_MIN_ROWS):
             assert not gc.isenabled()
         assert not gc.isenabled()  # the inner block found it off and leaves it off
     assert gc.isenabled()
 
 
-def test_concurrent_pauses_keep_gc_disabled_until_last_exits(gc_state: None) -> None:
-    import threading
-
+def test_few_rows_do_not_pause_the_collector(gc_state: None) -> None:
     gc.enable()
-    a_entered = threading.Event()
-    b_entered = threading.Event()
-    a_exited = threading.Event()
-    b_saw_disabled: list[bool] = []
+    with paused_gc(GC_PAUSE_MIN_ROWS - 1):
+        assert gc.isenabled()
 
-    def thread_a() -> None:
-        with paused_gc():
-            a_entered.set()
-            b_entered.wait(timeout=5)
-        a_exited.set()
 
-    def thread_b() -> None:
-        a_entered.wait(timeout=5)
-        with paused_gc():
-            b_entered.set()
-            a_exited.wait(timeout=5)
-            b_saw_disabled.append(not gc.isenabled())
+def test_a_pause_is_not_extended_by_other_threads(gc_state: None) -> None:
+    """Under constant load there is always another thread building rows: the collector has to run in between."""
+    gc.enable()
+    first_entered, second_entered, first_exited = threading.Event(), threading.Event(), threading.Event()
+    seen_by_second: list[bool] = []
 
-    ta = threading.Thread(target=thread_a)
-    tb = threading.Thread(target=thread_b)
-    ta.start()
-    tb.start()
-    ta.join(timeout=5)
-    tb.join(timeout=5)
-    assert b_saw_disabled == [True]
-    assert gc.isenabled()
+    def first() -> None:
+        with paused_gc(GC_PAUSE_MIN_ROWS):
+            first_entered.set()
+            second_entered.wait(timeout=5)
+        first_exited.set()
+
+    def second() -> None:
+        first_entered.wait(timeout=5)
+        with paused_gc(GC_PAUSE_MIN_ROWS):
+            seen_by_second.append(gc.isenabled())
+            second_entered.set()
+            first_exited.wait(timeout=5)
+            seen_by_second.append(gc.isenabled())
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert seen_by_second == [False, True]
 
 
 def test_prepare_select_respects_custom_under_select(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:

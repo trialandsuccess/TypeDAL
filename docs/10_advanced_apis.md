@@ -236,7 +236,9 @@ TypeDAL speeds up several common PyDAL paths automatically and falls back to PyD
 
 On PostgreSQL and SQLite 3.35+, `Model.bulk_insert(items)` sends multi-row `INSERT ... RETURNING *` statements in batches of up to 500 rows (or 1 MiB / `SQLITE_LIMIT_SQL_LENGTH`), skipping the follow-up `SELECT` and probing cache invalidation once per call instead of once per row.
 
-It falls back to PyDAL's row-by-row loop when batching could change behavior: backends without `RETURNING`, autocommit connections, custom adapters/handlers/table classes, `SQLCustomType` fields, `_on_insert_error`, keyed tables (`primarykey=[...]`), user `after_insert` hooks, callable or SQL expression values, or tables with triggers, self-referencing foreign keys, RLS, rules, `CHECK` constraints, `ON CONFLICT` clauses, or database defaults on omitted columns.
+It falls back to PyDAL's row-by-row loop when batching could change behavior: backends without `RETURNING`, autocommit connections, custom adapters/handlers/table classes, your own `SQLCustomType` fields (TypeDAL's timestamp, point and UUID fields are fine), `_on_insert_error`, keyed tables (`primarykey=[...]`), callable or SQL expression values, or tables with triggers, self-referencing foreign keys, RLS, rules, `CHECK` constraints, `ON CONFLICT` clauses, or database defaults on omitted columns.
+
+`after_insert` hooks run for every row once all rows are inserted, as in PyDAL. The new rows are selected again when such a hook, a collect hook or a common filter is present, or when reading isn't permitted (which raises, as before). Otherwise they come straight from the `INSERT`, and the result's `metadata` is empty because no query ran.
 
 When batching is active, a failing row fails its whole batch rather than leaving earlier rows in that batch inserted.
 
@@ -249,8 +251,9 @@ Before deleting from `typedal_cache` on a write, TypeDAL runs a `LIMIT 1` check 
 - `fast_parse` plans column conversions once per query on stock `SQLAdapter`s (for 3+ plain-field rows), falling back to PyDAL's `parse` for tiny results, expressions, or custom adapters/parsers/`Row` classes. Mutating `filter_out` or a parser entry mid-select is not supported.
 - `QueryBuilder.delete()` and delete cache hooks fetch matching IDs directly instead of building intermediate `Row` objects.
 - Plain `TypedRows.from_rows()` and joined relationship hydration construct stock `TypedTable` instances directly from `Row` storage without going through metaclass lookups or `__setattr__`.
-- `collect()` builds its SQL once on stock adapters (instead of twice for `metadata["sql"]`), and pauses Python's cyclic GC (`gc.disable()`) with a thread-safe counter while building large results. Reference counting still runs, and a collector you disabled yourself stays disabled.
-- `first()`, `chunk()`, and their async twins only add `LIMIT`/`OFFSET` instead of going through `paginate()`, so they skip the `COUNT` query. Use `paginate()` if you need `metadata["pagination"]` (`chunk()` no longer includes it).
+- `collect()` builds its SQL once on stock adapters (instead of twice for `metadata["sql"]`), and Python's cyclic GC is paused (`gc.disable()`) while 500 or more rows are being built. It keeps running while waiting for the database, and one thread's pause is never extended by another. A collector you disabled yourself stays disabled.
+- `first()`, `chunk()`, and their async twins only add `LIMIT`/`OFFSET` instead of going through `paginate()`, so they skip the `COUNT` query. Use `paginate()` if you need `metadata["pagination"]`: `chunk()` no longer includes it, and `after_collect` hooks triggered by `first()` get plain `TypedRows` without it.
+- `exists()` stops at the first match instead of counting all of them, unless the query filters on a left-joined table.
 
 ---
 
