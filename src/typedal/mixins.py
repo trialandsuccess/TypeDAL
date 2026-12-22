@@ -9,8 +9,8 @@ import datetime as dt
 import os
 import types
 import typing as t
-import weakref
 import warnings
+import weakref
 
 from pydal import DAL
 from pydal.validators import IS_NOT_IN_DB, ValidationError
@@ -412,7 +412,7 @@ class PydanticMixin(Mixin):
         result: dict[str, t.Any] = {}
         for field_name, field_type in fields.items():
             model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if hasattr(model_attr, "readable") and not getattr(model_attr, "readable"):
+            if not getattr(model_attr, "readable", True):
                 continue
             result[field_name] = field_type
         return result
@@ -606,7 +606,7 @@ class PydanticMixin(Mixin):
                 continue
 
             model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if hasattr(model_attr, "readable") and not getattr(model_attr, "readable"):
+            if not getattr(model_attr, "readable", True):
                 continue
 
             data[field_name] = getattr(self, field_name, None)

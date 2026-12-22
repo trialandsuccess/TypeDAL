@@ -24,17 +24,7 @@ _PLAIN_TYPES: frozenset[type] = frozenset(
 # planning the columns costs about two rows of pydal's loop, so smaller results are left to that loop
 _PLAN_MIN_ROWS = 3
 
-# how a column's value is converted:
-_RAW = 0  # the registered parser is the default one, which returns the value as-is
-_DIRECT = 1  # a registered parser method without extras: f(parser, value)
-_WRAPPED = 2  # any other registered parser: wrapper(value, field_type)
-_GENERIC = 3  # blob, custom, unregistered or non-string field types: adapter.parse_value(...)
-_FAST_INT = 4  # stock id/integer/bigint: exact int passes through, else convert(value)
-_FAST_FLOAT = 5  # stock float/double: exact float passes through, else convert(value)
-_FAST_BOOL = 6  # stock boolean: exact bool or dialect true/false fast path, else convert(value)
-_FAST_DATETIME = 7  # stock datetime: naive ISO str via fromisoformat, else convert(value)
-_FAST_SQLITE_DATETIME = 8  # stock SQLite datetime: exact datetime passes through, naive ISO str via fromisoformat
-_FAST_REFERENCE = 9  # stock reference without dot: construct Reference with hoisted table
+type Convert = t.Callable[[t.Any], t.Any]
 
 # pydal's own parser methods, kept as they were at import so a later patch of these is noticed too
 _PARSER_PARSE = Parser.parse
@@ -50,7 +40,6 @@ _BASIC_BOOL = BasicParser._boolean.f
 _BASIC_REFERENCE = BasicParser._reference.f
 _DT_DATETIME = DateTimeParser._datetime.f
 _SQLITE_DATETIME = SQLiteParser._datetime.f
-_FROMISOFORMAT = dt.datetime.fromisoformat
 _OBJECT_NEW = object.__new__
 
 # the methods fast_parse stands in for or relies on; any override of them keeps pydal's own parse
@@ -88,88 +77,156 @@ def _class_attribute(adapter: SQLAdapter, name: str) -> t.Any:
     return get(found, adapter, type(adapter)) if get else found
 
 
-def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -> tuple[t.Any, ...]:
-    """Everything `_parse` works out per value that is in fact fixed for the column."""
-    tablename, fieldname, table, field, field_type, field_itype = tmp
+def _stock_method(registered: t.Any) -> t.Callable[..., t.Any] | None:
+    """The parser function behind a pydal `ParserMethodWrapper` that takes no extras, None for anything else."""
+    if type(registered) is ParserMethodWrapper and getattr(registered.call, "__func__", None) is _WRAPPER_CALL:
+        return t.cast(t.Callable[..., t.Any], registered.f)
+    return None
 
-    kind, convert = _GENERIC, None
-    extra: t.Any = None
-    if type(field_type) is str and field_type != "blob":  # exact: an SQLCustomType may also be a str
-        registered = adapter.parser.registered
-        convert = registered.get(field_itype)  # get: a missing type stays pydal's (defaultdict) lookup
-        if convert is None:
-            kind = _GENERIC
-        elif getattr(convert, "__func__", None) is _PARSER_DEFAULT:
-            kind, convert = _RAW, None
-        elif type(convert) is ParserMethodWrapper and getattr(convert.call, "__func__", None) is _WRAPPER_CALL:
-            func = convert.f
-            bound = types.MethodType(func, convert.parser)  # what __call__ -> _call does
-            if func is _BASIC_ID or func is _BASIC_INT:
-                kind, convert = _FAST_INT, bound
-            elif func is _BASIC_BIGINT:
-                int_reg = registered.get("integer")
-                if (
-                    type(int_reg) is ParserMethodWrapper
-                    and getattr(int_reg.call, "__func__", None) is _WRAPPER_CALL
-                    and int_reg.f is _BASIC_INT
-                ):
-                    kind, convert = _FAST_INT, types.MethodType(_BASIC_INT, int_reg.parser)
-                else:
-                    kind, convert = _DIRECT, bound
-            elif func is _BASIC_FLOAT:
-                kind, convert = _FAST_FLOAT, bound
-            elif func is _BASIC_DOUBLE:
-                flt_reg = registered.get("float")
-                if (
-                    type(flt_reg) is ParserMethodWrapper
-                    and getattr(flt_reg.call, "__func__", None) is _WRAPPER_CALL
-                    and flt_reg.f is _BASIC_FLOAT
-                ):
-                    kind, convert = _FAST_FLOAT, types.MethodType(_BASIC_FLOAT, flt_reg.parser)
-                else:
-                    kind, convert = _DIRECT, bound
-            elif func is _BASIC_BOOL:
-                true_val = adapter.dialect.true
-                false_val = adapter.dialect.false
-                if str(false_val)[:1].lower() != "t":
-                    kind, convert, extra = _FAST_BOOL, bound, (true_val, false_val)
-                else:
-                    kind, convert = _DIRECT, bound
-            elif func is _SQLITE_DATETIME:
-                kind, convert = _FAST_SQLITE_DATETIME, bound
-            elif func is _DT_DATETIME:
-                kind, convert = _FAST_DATETIME, bound
-            else:
-                kind, convert = _DIRECT, bound
-        elif (
-            type(convert) is ParserMethodWrapper
-            and getattr(convert.call, "__func__", None) is _WRAPPER_CALL_WITH_EXTRAS
-            and convert.f is _BASIC_REFERENCE
-        ):
-            referee = convert.extra(convert.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
-            if "." in referee:
-                kind, convert = _RAW, None
-            elif not adapter.db._lazy_tables:
-                kind, convert, extra = _FAST_REFERENCE, convert, adapter.db[referee]
-            else:
-                kind = _WRAPPED
+
+def _boolean_converter(adapter: SQLAdapter, fallback: Convert) -> Convert:
+    """Compare with the dialect's own true and false before pydal's parser looks at the first letter."""
+    true, false = adapter.dialect.true, adapter.dialect.false
+    if str(false)[:1].lower() == "t":
+        return fallback  # pydal would read this dialect's false as True
+
+    def to_bool(value: t.Any) -> t.Any:
+        if value == true:
+            return True
+        if value == false:
+            return False
+        return fallback(value)
+
+    return to_bool
+
+
+def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
+    """Read naive ISO strings with `fromisoformat`; pydal's parser gets time zones, odd formats and other types."""
+    fromisoformat = dt.datetime.fromisoformat
+
+    def to_datetime(value: t.Any) -> t.Any:
+        if type(value) is str and len(value) >= 19:
+            tail = value[19:]
+            if not tail or ("+" not in tail and "-" not in tail and "Z" not in tail and "z" not in tail):
+                try:
+                    return fromisoformat(value)
+                except ValueError:
+                    pass
+        return fallback(value)
+
+    return to_datetime
+
+
+def _convert_with_type(
+    adapter: SQLAdapter, registered: t.Any, field_type: str
+) -> tuple[frozenset[type], Convert | None]:
+    """`_conversion` for a parser that is also given the field type."""
+    if (
+        type(registered) is ParserMethodWrapper
+        and getattr(registered.call, "__func__", None) is _WRAPPER_CALL_WITH_EXTRAS
+        and registered.f is _BASIC_REFERENCE
+    ):
+        referee = registered.extra(registered.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
+        if "." in referee:
+            return _PLAIN_OR_NONE, None
+        if not adapter.db._lazy_tables:
+            table = adapter.db[referee]
+
+            def to_reference(value: t.Any) -> Reference:  # as pydal's, without looking the table up for every value
+                ref = Reference(value)
+                ref._table, ref._record = table, None
+                return ref
+
+            return _ONLY_NONE, to_reference
+
+    return _ONLY_NONE, lambda value: registered(value, field_type)
+
+
+_NOTHING: frozenset[type] = frozenset()
+_ONLY_NONE: frozenset[type] = frozenset({types.NoneType})
+_PLAIN_OR_NONE = _PLAIN_TYPES | _ONLY_NONE
+
+# pydal's parsers with a shortcut: the types whose values they return as they are, and what makes a faster converter
+_SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert], Convert] | None]] = {
+    _BASIC_ID: (_ONLY_NONE | {int}, None),
+    _BASIC_INT: (_ONLY_NONE | {int}, None),
+    _BASIC_FLOAT: (_ONLY_NONE | {float}, None),
+    _BASIC_BOOL: (_ONLY_NONE | {bool}, _boolean_converter),
+    _DT_DATETIME: (_ONLY_NONE, _datetime_converter),
+    _SQLITE_DATETIME: (_ONLY_NONE | {dt.datetime}, _datetime_converter),
+}
+# these hand the value to the parser registered for another type, which may be custom
+_DELEGATES: dict[t.Any, tuple[str, t.Any]] = {
+    _BASIC_BIGINT: ("integer", _BASIC_INT),
+    _BASIC_DOUBLE: ("float", _BASIC_FLOAT),
+}
+
+
+def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tuple[frozenset[type], Convert | None]:
+    """
+    How `adapter.parse_value` treats the values of a column, as `(unchanged, convert)`.
+
+    Values of the types in `unchanged` stay as they are, `convert` is for the other plain types (see _PLAIN_TYPES).
+    What neither covers has to go through `parse_value` itself.
+    """
+    if type(field_type) is not str or field_type == "blob":  # exact: an SQLCustomType may also be a str
+        return _NOTHING, None
+    registry = adapter.parser.registered
+    registered = registry.get(field_itype)
+    if registered is None:  # that lookup stays pydal's (a defaultdict)
+        return _NOTHING, None
+    if getattr(registered, "__func__", None) is _PARSER_DEFAULT:
+        return _PLAIN_OR_NONE, None
+
+    method = _stock_method(registered)
+    if method is None:
+        return _convert_with_type(adapter, registered, field_type)
+
+    convert = types.MethodType(method, registered.parser)  # what __call__ -> _call does
+    if method in _DELEGATES:
+        other_type, other_method = _DELEGATES[method]
+        if _stock_method(registry.get(other_type)) is other_method:
+            method = other_method
+    unchanged, faster = _SHORTCUTS.get(method, (_ONLY_NONE, None))
+    return unchanged, faster(adapter, convert) if faster else convert
+
+
+def _operator_setter(adapter: SQLAdapter, table: Table, tablename: str) -> t.Callable[[t.Any, Row], None]:
+    """What pydal's `_parse` does with the parsed id of a row that isn't cacheable."""
+    db = adapter.db
+    record_operators = tuple(db.record_operators.items())
+    lazy_tables = db._lazy_tables
+    has_references = bool(getattr(table, "_referenced_by", None))  # a 'nested_select' table has no _referenced_by
+    add_operators = adapter._add_operators_to_parsed_row
+    add_reference_sets = adapter._add_reference_sets_to_parsed_row
+
+    def set_operators(row_id: t.Any, colset: Row) -> None:
+        if lazy_tables:
+            add_operators(row_id, table, colset)
         else:
-            kind = _WRAPPED
+            storage = colset.__dict__
+            for key, operator in record_operators:
+                storage[key] = operator(colset, table, row_id)
+        if has_references:
+            add_reference_sets(row_id, table, tablename, colset)
 
+    return set_operators
+
+
+def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -> tuple[t.Any, ...]:
+    """Everything `_parse` works out per value that is in fact fixed for the column (see _parse_field_rows)."""
+    tablename, fieldname, table, field, field_type, field_itype = tmp
+    unchanged, convert = _conversion(adapter, field_type, field_itype)
     is_id = field_type == "id"
     return (
-        tablename,
         fieldname,
-        table,
         field_type,
         field_itype,
-        kind,
+        unchanged,
         convert,
-        extra,
         field.filter_out,
         is_id and fieldname != "id" and "id" not in table.fields,  # backward compatible `id` alias
-        is_id and not cacheable,  # record operators (update_record, ...)
-        is_id and not cacheable and bool(getattr(table, "_referenced_by", None)),  # lazy sets of referencing tables
+        _operator_setter(adapter, table, tablename) if is_id and not cacheable else None,  # update_record, ...
     )
 
 
@@ -225,104 +282,6 @@ def _fast_parse(
     return t.cast(Rows, rowsobj)
 
 
-def _parse_naive_datetime(value: str, fallback: t.Callable[[str], dt.datetime]) -> dt.datetime:
-    """Fast ISO datetime parser for naive strings, falling back to pydal's parser on tz suffixes or odd formats."""
-    if len(value) >= 19:
-        tail = value[19:]
-        if not tail or ("+" not in tail and "-" not in tail and "Z" not in tail and "z" not in tail):
-            try:
-                return _FROMISOFORMAT(value)
-            except ValueError:
-                pass
-    return fallback(value)
-
-
-def _decode_value(
-    value: t.Any,
-    kind: int,
-    convert: t.Any,
-    extra: t.Any,
-    ft: t.Any,
-    fit: t.Any,
-    blob_decode: bool,
-    parse_value: t.Callable[..., t.Any],
-) -> t.Any:
-    """Convert a single raw column value according to its precomputed column plan."""
-    vtype = type(value)
-    if kind == _RAW:
-        if value is not None and vtype not in _PLAIN_TYPES:
-            return parse_value(value, fit, ft, blob_decode)
-        return value
-    elif kind == _FAST_INT:
-        if vtype is int or value is None:
-            return value
-        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
-    elif kind == _FAST_FLOAT:
-        if vtype is float or value is None:
-            return value
-        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
-    elif kind == _FAST_BOOL:
-        if vtype is bool or value is None:
-            return value
-        if value == extra[0]:
-            return True
-        if value == extra[1]:
-            return False
-        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
-    elif kind == _FAST_SQLITE_DATETIME:
-        if vtype is dt.datetime or value is None:
-            return value
-        if vtype is str:
-            return _parse_naive_datetime(value, convert)
-        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
-    elif kind == _FAST_DATETIME:
-        if value is None:
-            return value
-        if vtype is str:
-            return _parse_naive_datetime(value, convert)
-        return convert(value) if vtype in _PLAIN_TYPES else parse_value(value, fit, ft, blob_decode)
-    elif kind == _FAST_REFERENCE:
-        if value is None:
-            return value
-        if vtype in _PLAIN_TYPES:
-            ref = Reference(value)
-            ref._table, ref._record = extra, None
-            return ref
-        return parse_value(value, fit, ft, blob_decode)
-    elif kind == _GENERIC or vtype not in _PLAIN_TYPES:
-        # also covers None for custom types, whose decoder pydal calls even then
-        if value is not None or kind == _GENERIC:
-            return parse_value(value, fit, ft, blob_decode)
-        return value
-    elif kind == _DIRECT:
-        return convert(value)
-    elif kind == _WRAPPED:
-        return convert(value, ft)
-    else:
-        return value
-
-
-def _attach_row_operators(
-    value: t.Any,
-    table: Table,
-    tablename: str,
-    colset: Row,
-    colset_dict: dict[str, t.Any],
-    lazy_tables: bool,
-    record_ops: tuple[tuple[str, t.Any], ...],
-    add_operators: t.Callable[..., None],
-    references: bool,
-    add_reference_sets: t.Callable[..., None],
-) -> None:
-    if lazy_tables:
-        add_operators(value, table, colset)
-    else:
-        for op_key, op_cls in record_ops:
-            colset_dict[op_key] = op_cls(colset, table, value)
-    if references:  # a 'nested_select' table has no _referenced_by
-        add_reference_sets(value, table, tablename, colset)
-
-
 def _parse_field_rows(
     adapter: SQLAdapter,
     rows: t.Sequence[t.Sequence[t.Any]],
@@ -333,81 +292,52 @@ def _parse_field_rows(
     fields_lazy: dict[str, t.Any],
 ) -> list[t.Any]:
     """The loop of `_parse` for rows that consist of table fields only."""
-    parse_value = adapter.parse_value
-    add_operators = adapter._add_operators_to_parsed_row
-    add_reference_sets = adapter._add_reference_sets_to_parsed_row
     object_new = _OBJECT_NEW
-    decode_value = _decode_value
-
-    plan = [_column_plan(adapter, tmp, cacheable) for tmp in tmps]
+    parse_value = adapter.parse_value
+    plain_types = _PLAIN_TYPES
+    columns_by_table: dict[str, list[tuple[t.Any, ...]]] = {}
+    for index, tmp in enumerate(tmps):
+        columns_by_table.setdefault(tmp[0], []).append((index, *_column_plan(adapter, tmp, cacheable)))
+    plan = list(columns_by_table.items())
     # virtual fields per table, in pydal's order; mostly there are none at all
     virtuals = [(tablename, fields_virtual[tablename][1], fields_lazy[tablename][1]) for tablename in fields_virtual]
     has_virtuals = any(virtual or lazy for _, virtual, lazy in virtuals)
 
-    db = adapter.db
-    record_ops = tuple(db.record_operators.items())
-    lazy_tables = db._lazy_tables
-
-    first_table = plan[0][0] if plan else None
-    single_table = first_table is not None and all(entry[0] == first_table for entry in plan)
-
     new_rows: list[Row] = []
-    append_row = new_rows.append
 
+    # hot loop: Rows are made and filled through their __dict__, past Row.__init__ and Row.__setitem__
     for row in rows:
-        colsets: dict[str, Row] | None = None
-        if single_table:
-            colset = object_new(Row)
-            colset_dict = colset.__dict__
-        else:
-            colsets = {}
-
-        col_idx = 0  # manual counter: enumerate adds a tuple unpack per value in this hot loop
-        for (
-            tablename,
-            fieldname,
-            table,
-            ft,
-            fit,
-            kind,
-            convert,
-            extra,
-            filter_out,
-            alias_id,
-            operators,
-            references,
-        ) in plan:
-            value = decode_value(row[col_idx], kind, convert, extra, ft, fit, blob_decode, parse_value)
-            col_idx += 1  # noqa: SIM113
-            if filter_out:
-                value = filter_out(value)
-
-            if colsets is not None:
-                colset = colsets.get(tablename)
-                if colset is None:
-                    colset = colsets[tablename] = object_new(Row)
-                colset_dict = colset.__dict__
-
-            colset_dict[fieldname] = value
-            if alias_id:
-                colset_dict["id"] = value
-            if operators:
-                _attach_row_operators(
-                    value,
-                    table,
-                    tablename,
-                    colset,
-                    colset_dict,
-                    lazy_tables,
-                    record_ops,
-                    add_operators,
-                    references,
-                    add_reference_sets,
-                )
-
         new_row = object_new(Row)
-        new_row.__dict__ = {first_table: colset} if (colsets is None and first_table is not None) else (colsets or {})
-        append_row(new_row)
+        tables = new_row.__dict__
+        for tablename, columns in plan:
+            colset = tables[tablename] = object_new(Row)
+            storage = colset.__dict__
+            for (
+                index,
+                fieldname,
+                field_type,
+                field_itype,
+                unchanged,
+                convert,
+                filter_out,
+                alias_id,
+                add_operators,
+            ) in columns:
+                value = row[index]
+                value_type = type(value)
+                if value_type not in unchanged:
+                    if convert is not None and value_type in plain_types:
+                        value = convert(value)
+                    else:
+                        value = parse_value(value, field_itype, field_type, blob_decode)
+                if filter_out:
+                    value = filter_out(value)
+                storage[fieldname] = value
+                if alias_id:
+                    storage["id"] = value
+                if add_operators:
+                    add_operators(value, colset)
+        new_rows.append(new_row)
 
     if has_virtuals:
         for new_row in new_rows:

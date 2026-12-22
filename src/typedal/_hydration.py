@@ -7,8 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .helpers import looks_like, normalize_table_key_name, normalize_table_keys, paused_gc
-from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
-from .types import Row, Rows, Table, T_MetaInstance
+from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration, store_instance_methods
+from .types import Row, Rows, T_MetaInstance, Table
 
 if t.TYPE_CHECKING:
     from .core import TypeDAL
@@ -28,12 +28,7 @@ def build_stock_instance[T_Table: _TypedTable](
     own = instance.__dict__
     own["_row"] = inner_row
     own.update(storage)
-    own["as_dict"] = instance._as_dict
-    own["__json__"] = own["as_json"] = instance._as_json
-    own["as_xml"] = instance._as_xml
-    own["update"] = instance._update
-    own["delete_record"] = instance._delete_record
-    own["update_record"] = instance._update_record
+    store_instance_methods(instance, own)
     if set_empty_rows:
         own["_rows"] = ()
     return t.cast(T_Table, instance)
@@ -90,16 +85,17 @@ def hydrate_plain_rows(
 
 @dataclass(slots=True)
 class _RelationPlan:
-    """Pre-compiled per-query metadata for one relationship node in a joined collect()."""
+    """What is fixed for one (possibly nested) relationship during a joined collect(), and what it has seen so far."""
 
     column: str
     alias_key: str
     fallback_name: str
-    relation_table: type[_TypedTable] | Table
-    is_typed: bool
+    model: type[_TypedTable] | None  # None: a plain pydal table, whose Rows are used as they are
     is_stock: bool
     multiple: bool
     nested: tuple[_RelationPlan, ...]
+    # id(parent record): {relation id: instance}. By object, not by row id: the same row (e.g. an author) reached
+    # through different parents is a separate instance for each of them.
     seen_by_parent: dict[int, dict[t.Any, _TypedTable | Row]]
 
 
@@ -111,22 +107,20 @@ def _compile_relation_plan(
     nodes: list[_RelationPlan] = []
     for column, relation in relationships.items():
         relation_table = relation.get_table(db)
-        is_typed = looks_like(relation_table, TypedTable)
-        is_stock = is_typed and isinstance(relation_table, type) and stock_hydration(relation_table)
-        if is_stock and isinstance(relation_table, type):
-            relation_table._ensure_table_defined()
-        nested_plan = _compile_relation_plan(relation.nested, db, join_alias) if relation.nested else ()
+        model = t.cast(type[_TypedTable], relation_table) if looks_like(relation_table, TypedTable) else None
+        is_stock = model is not None and stock_hydration(model)
+        if model is not None and is_stock:
+            model._ensure_table_defined()  # build_stock_instance doesn't check
         nodes.append(
             _RelationPlan(
                 column=column,
                 alias_key=join_alias(column, relation),
                 fallback_name=relation.get_table_name(),
-                relation_table=relation_table,
-                is_typed=is_typed,
+                model=model,
                 is_stock=is_stock,
                 multiple=relation.multiple,
-                nested=nested_plan,
-                seen_by_parent={},
+                nested=_compile_relation_plan(relation.nested, db, join_alias),
+                seen_by_parent=defaultdict(dict),
             )
         )
     return tuple(nodes)
@@ -144,68 +138,51 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
     return model_cls(inner_row)
 
 
-def _apply_relation_plan(
-    row_dict: dict[str, t.Any] | None,
-    row: Row,
-    parent_record: _TypedTable | Row,
-    parent_stock: bool,
+def _set_value(record: _TypedTable | Row, is_stock: bool, name: str, value: t.Any) -> None:
+    """`record[name] = value`; for a stock instance this does what TypedTable.__setattr__ does, only faster."""
+    if not is_stock:
+        record[name] = value
+        return
+    own = record.__dict__
+    own[name] = value
+    if name in own["_row"].__dict__:  # a reference: the related record replaces its id in the row too
+        own["_row"][name] = value
+
+
+def _attach_relations(
+    source: dict[str, t.Any] | Row,
+    parent: _TypedTable | Row,
+    parent_is_stock: bool,
     nodes: tuple[_RelationPlan, ...],
 ) -> None:
-    parent_id = id(parent_record)
-    parent_own = parent_record.__dict__ if parent_stock else None
-    parent_row_dict = (
-        parent_own["_row"].__dict__ if parent_own is not None and type(parent_own.get("_row")) is Row else None
-    )
-
+    """Attach the related records found in one joined row (`{joined table: its columns}`) to `parent`."""
     for node in nodes:
-        if row_dict is not None:
-            relation_data = row_dict.get(node.alias_key)
-            if relation_data is None and node.alias_key not in row_dict:
-                relation_data = row_dict.get(node.fallback_name)
-        else:
-            relation_data = row[node.alias_key] if node.alias_key in row else row.get(node.fallback_name)
+        alias = node.alias_key
+        relation_data = source[alias] if alias in source else source.get(node.fallback_name)
+        if not relation_data or (relation_id := relation_data.id) is None:
+            continue  # the left join found nothing
 
-        if not relation_data:
-            continue
-
-        if type(relation_data) is Row and type(relation_data.__dict__) is dict:
-            rel_id = relation_data.__dict__.get("id")
-        else:
-            rel_id = relation_data.id
-        if rel_id is None:
-            continue
-
-        seen_for_parent = node.seen_by_parent.get(parent_id)
-        if seen_for_parent is not None and (existing := seen_for_parent.get(rel_id)) is not None:
-            if node.nested:
-                _apply_relation_plan(row_dict, row, existing, node.is_stock, node.nested)
-            continue
-
-        if seen_for_parent is None:
-            seen_for_parent = node.seen_by_parent[parent_id] = {}
-
-        if node.is_typed and isinstance(node.relation_table, type) and issubclass(node.relation_table, _TypedTable):
-            instance: _TypedTable | Row = _hydrate_maybe_stock(node.relation_table, relation_data, node.is_stock)
-        else:
-            instance = relation_data
-        seen_for_parent[rel_id] = instance
+        seen = node.seen_by_parent[id(parent)]
+        instance = seen.get(relation_id)
+        if is_new := instance is None:
+            if node.model is None:
+                instance = relation_data
+            else:
+                instance = _hydrate_maybe_stock(node.model, relation_data, node.is_stock)
+            seen[relation_id] = instance
 
         if node.nested:
-            inst_own = instance.__dict__
-            for child in node.nested:
-                if child.column not in inst_own:
-                    inst_own[child.column] = [] if child.multiple else None
-            _apply_relation_plan(row_dict, row, instance, node.is_stock, node.nested)
+            # also for a known instance: this row can hold new data for its relationships (e.g. a second article)
+            if is_new:
+                own = instance.__dict__  # not setattr or getattr, which would trigger the relationship descriptors
+                for child in node.nested:
+                    own.setdefault(child.column, [] if child.multiple else None)
+            _attach_relations(source, instance, node.is_stock, node.nested)
 
-        if node.multiple:
-            target_list = parent_own[node.column] if parent_own is not None else parent_record[node.column]
-            target_list.append(instance)
-        elif parent_own is not None:
-            parent_own[node.column] = instance
-            if parent_row_dict is not None:
-                parent_row_dict[node.column] = instance
-        else:
-            parent_record[node.column] = instance
+        if is_new and node.multiple:
+            (parent.__dict__ if parent_is_stock else parent)[node.column].append(instance)
+        elif is_new:
+            _set_value(parent, parent_is_stock, node.column, instance)
 
 
 def collect_joined_records[T_Table: _TypedTable](
@@ -217,7 +194,7 @@ def collect_joined_records[T_Table: _TypedTable](
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
 ) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
-    """Hydrate joined rows into `(records, raw_per_id)` using a pre-compiled relationship plan."""
+    """Hydrate joined rows into `(records, raw_per_id)`, both by the id of the main table's row."""
     records: dict[int, T_Table] = {}
     raw_per_id: dict[int, list[Row]] = defaultdict(list)
 
@@ -225,59 +202,35 @@ def collect_joined_records[T_Table: _TypedTable](
     into_stock = stock_hydration(into)
     if into_stock:
         into._ensure_table_defined()
-
-    rel_cols = tuple(relationships.keys())
-    rel_defaults = tuple((col, rel.multiple) for col, rel in relationships.items())
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    norm_first_keys: t.KeysView[str] | None = None
-    norm_key_pairs: tuple[tuple[str, str], ...] = ()
-    raw_rows_iter: t.Iterable[Row] = rows.records if type(rows) is Rows else rows
-
-    for row in raw_rows_iter:
-        row_dict = row.__dict__ if type(row) is Row and type(row.__dict__) is dict else None
-        if row_dict is not None and "_extra" not in row_dict:
-            main = row_dict.get(main_table_name)
-            if main is None:
-                main = row[main_table]
-            row_keys = row_dict.keys()
-            if row_keys != norm_first_keys:
-                norm_first_keys = row_keys
-                norm_key_pairs = tuple((raw_key, normalize_table_key_name(raw_key)) for raw_key in row_keys)
-            norm_row = _OBJECT_NEW(Row)
-            norm_row.__dict__ = {norm_key: row_dict[raw_key] for raw_key, norm_key in norm_key_pairs}
+    for row in rows.records if type(rows) is Rows else rows:
+        # one joined row: {joined table: its columns}. pydal's own Row is read through its __dict__, which is
+        # much faster than Row's lookups and the same as long as there is no `_extra`.
+        source: dict[str, t.Any] | Row = row
+        if type(row) is Row and "_extra" not in row.__dict__:
+            source = row.__dict__
+            normalized = _OBJECT_NEW(Row)
+            normalized.__dict__ = {normalize_table_key_name(key): value for key, value in source.items()}
         else:
-            row_dict = None
-            main = row[main_table]
-            norm_row = normalize_table_keys(row)
+            normalized = normalize_table_keys(row)
 
-        if type(main) is Row and type(main.__dict__) is dict and "id" in main.__dict__:
-            main_id = main.__dict__["id"]
-        else:
-            main_id = main.id
+        main = source[main_table_name]
+        main_id = main.id
+        raw_per_id[main_id].append(normalized)
 
-        raw_per_id[main_id].append(norm_row)
-
-        parent_record = records.get(main_id)
-        if parent_record is None:
-            parent_record = _hydrate_maybe_stock(into, main, into_stock)
-            records[main_id] = parent_record
+        record = records.get(main_id)
+        if record is None:
+            record = records[main_id] = _hydrate_maybe_stock(into, main, into_stock)
             if init:
-                init(parent_record, row)
+                init(record, row)
             if into_stock:
-                parent_own = parent_record.__dict__
-                parent_row_dict = parent_own["_row"].__dict__ if type(parent_own.get("_row")) is Row else None
-                parent_own["_with"] = list(rel_cols)
-                for col, multiple in rel_defaults:
-                    default_val: list[_TypedTable | Row] | None = [] if multiple else None
-                    parent_own[col] = default_val
-                    if parent_row_dict is not None:
-                        parent_row_dict[col] = default_val
+                record.__dict__["_with"] = list(relationships)
             else:
-                parent_record._with = list(rel_cols)
-                for col, multiple in rel_defaults:
-                    parent_record[col] = [] if multiple else None
+                record._with = list(relationships)
+            for column, relationship in relationships.items():
+                _set_value(record, into_stock, column, [] if relationship.multiple else None)
 
-        _apply_relation_plan(row_dict, row, parent_record, into_stock, plan)
+        _attach_relations(source, record, into_stock, plan)
 
     return records, raw_per_id

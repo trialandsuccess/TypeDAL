@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fnmatch
+import functools
 import gc
 import io
 import re
@@ -368,6 +369,24 @@ _ADAPTER_UNDER_SELECT = SQLAdapter._select
 _SQLITE_SELECT = SQLite.select
 
 
+def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t.Any]) -> bool:
+    """Whether `selection.select` runs exactly the steps `prepare_select` takes itself."""
+    set_class, adapter_class = type(selection), type(adapter)
+    adapter_select = adapter_class.select
+    return (
+        set_class.select is _SET_SELECT
+        and set_class._select is _SET_UNDER_SELECT
+        and adapter_class._select is _ADAPTER_UNDER_SELECT
+        and SQLAdapter.select is _ADAPTER_SELECT  # SQLite's select calls it
+        and (
+            adapter_select is _ADAPTER_SELECT or (adapter_select is _SQLITE_SELECT and not attributes.get("for_update"))
+        )
+        and vars(selection).keys().isdisjoint(("select", "_select"))
+        and vars(adapter).keys().isdisjoint(_SELECT_PATH)
+        and not attributes.get("cache")
+    )
+
+
 def prepare_select(
     selection: t.Any, fields: t.Sequence[t.Any], attributes: t.Mapping[str, t.Any]
 ) -> tuple[str, t.Callable[[], t.Any]]:
@@ -380,24 +399,7 @@ def prepare_select(
     before.
     """
     adapter = selection.db._adapter
-    if (
-        type(selection).select is not _SET_SELECT
-        or type(selection)._select is not _SET_UNDER_SELECT
-        or PydalSet.select is not _SET_SELECT
-        or PydalSet._select is not _SET_UNDER_SELECT
-        or SQLAdapter.select is not _ADAPTER_SELECT
-        or SQLAdapter._select is not _ADAPTER_UNDER_SELECT
-        or type(adapter)._select is not _ADAPTER_UNDER_SELECT
-        or SQLite.select is not _SQLITE_SELECT
-        or not (
-            type(adapter).select is _ADAPTER_SELECT
-            or (type(adapter).select is _SQLITE_SELECT and not attributes.get("for_update"))
-        )
-        or "select" in vars(selection)
-        or "_select" in vars(selection)
-        or any(name in vars(adapter) for name in _SELECT_PATH)
-        or attributes.get("cache")
-    ):
+    if not _stock_select(selection, adapter, attributes):
         return selection._select(*fields, **attributes), lambda: selection.select(*fields, **attributes)
 
     # Set.select:
@@ -710,6 +712,7 @@ def sql_expression(
 _NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
 
 
+@functools.lru_cache(maxsize=1024)
 def normalize_table_key_name(key: str, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> str:
     """Strip a 5+ digit numeric hash suffix from a single table key name."""
     if match := pattern.match(key):

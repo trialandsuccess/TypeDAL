@@ -27,7 +27,6 @@ from .helpers import (
     as_lambda,
     filter_out,
     first_column,
-    looks_like,
     paused_gc,
     plain_rows,
     prepare_select,
@@ -60,7 +59,6 @@ from .warnings import NoopQueryWarning, UnusedWindowWarning
 _BOOL_OPS = frozenset(("_and", "_or", "_not"))
 
 # (id of the parent record, relationship path, related row id) -> the related instance attached to that parent
-type SeenRelations = dict[tuple[int, str, t.Any], t.Any]
 # one argument of where(): a query, a lambda building one, or keyword filters
 type WherePart = Query | t.Callable[..., Query] | dict[str, t.Any]
 
@@ -1564,120 +1562,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             init=_init,
         )
         return _to(rows, self.model, t.cast(dict[int, T_MetaInstance], records), metadata=metadata, raw=raw_per_id)
-
-    def _process_relationship_data(
-        self,
-        row: t.Any,
-        column: str,
-        relation: Relationship[t.Any],
-        parent_record: t.Any,
-        seen_relations: SeenRelations,
-        db: t.Any,
-        path: str = "",
-    ) -> t.Any | None:
-        """
-        Process relationship data from a row and attach it to the parent record.
-
-        Returns the created instance (for nested processing).
-
-        Args:
-            row: The database row containing relationship data
-            column: The relationship column name
-            relation: The Relationship object
-            parent_record: The parent model instance to attach data to
-            seen_relations: Dict tracking which relationships we've already processed
-            db: Database instance
-            path: Current relationship path (e.g., "users.bestie")
-
-        Returns:
-            The created relationship instance, or None if skipped (no data, or already attached)
-        """
-        # Build the full path for tracking (e.g., "users", "users.bestie", "users.bestie.articles")
-        current_path = f"{path}.{column}" if path else column
-
-        # the alias this relationship was joined under (see _join_table)
-        relationship_column = _join_alias(column, relation)
-
-        # Get relation data from row
-        relation_data = row[relationship_column] if relationship_column in row else row.get(relation.get_table_name())
-
-        # Skip if no data or NULL id
-        if not relation_data or relation_data.id is None:
-            return None
-
-        # Check if we've already attached this relationship instance to this parent. Keyed by the parent object:
-        # the same row (e.g. an author) reached through different parents is a separate instance for each of them.
-        seen_key = (id(parent_record), current_path, relation_data.id)
-        if (seen := seen_relations.get(seen_key)) is not None:
-            # a later row can still hold new data for its nested relationships (e.g. the author's second article)
-            if relation.nested:
-                self._process_nested_relationships(row, relation, seen, seen_relations, db, current_path)
-            return None
-
-        # Create the relationship instance
-        relation_table = relation.get_table(db)
-        instance = relation_table(relation_data) if looks_like(relation_table, TypedTable) else relation_data
-        seen_relations[seen_key] = instance
-
-        # Process nested relationships on this instance
-        if relation.nested:
-            self._process_nested_relationships(
-                row=row,
-                relation=relation,
-                instance=instance,
-                seen_relations=seen_relations,
-                db=db,
-                path=current_path,
-            )
-
-        # Attach to parent
-        if relation.multiple:
-            # current_value = parent_record.get(column)
-            # if not isinstance(current_value, list):
-            #     setattr(parent_record, column, [])
-            parent_record[column].append(instance)
-        else:
-            parent_record[column] = instance
-
-        return instance
-
-    def _process_nested_relationships(
-        self,
-        row: t.Any,
-        relation: Relationship[t.Any],
-        instance: t.Any,
-        seen_relations: SeenRelations,
-        db: t.Any,
-        path: str,
-    ) -> None:
-        """
-        Process all nested relationships for a given instance.
-
-        Args:
-            row: The database row containing relationship data
-            relation: The parent Relationship object containing nested relationships
-            instance: The instance to attach nested data to
-            seen_relations: Dict tracking which relationships we've already processed
-            db: Database instance
-            path: Current relationship path
-        """
-        # Initialize nested relationship defaults on the instance
-        # Use __dict__ to avoid triggering __get__ descriptors
-        for nested_col, nested_relation in relation.nested.items():
-            if nested_col not in instance.__dict__:
-                instance.__dict__[nested_col] = [] if nested_relation.multiple else None
-
-        # Process each nested relationship
-        for nested_col, nested_relation in relation.nested.items():
-            self._process_relationship_data(
-                row=row,
-                column=nested_col,
-                relation=nested_relation,
-                parent_record=instance,
-                seen_relations=seen_relations,
-                db=db,
-                path=path,
-            )
 
     def collect_or_fail(self, exception: t.Optional[Exception] = None) -> TypedRows[T_MetaInstance]:
         """

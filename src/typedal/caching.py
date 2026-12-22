@@ -269,11 +269,7 @@ _STOCK_DELETES = (SQLAdapter.delete, SQLite.delete)
 def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     """SQL returning a row when any cache entry depends on `table`, or None when only the regular path is exact."""
     adapter = db._adapter
-    if (
-        not isinstance(adapter, SQLAdapter)
-        or type(adapter).delete not in _STOCK_DELETES
-        or "delete" in vars(adapter)
-    ):
+    if not isinstance(adapter, SQLAdapter) or type(adapter).delete not in _STOCK_DELETES or "delete" in vars(adapter):
         # non-SQL adapters can't run raw SQL, and custom `delete` overrides may have their own side effects
         return None
 

@@ -15,7 +15,7 @@ from pydal.objects import Expression
 from pydal.objects import Table as PydalTable
 
 from src.typedal import TypeDAL, TypedField, TypedTable
-from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, bulk_insert_ids
+from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, bulk_insert_rows
 from src.typedal.caching import cache_models
 
 from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm
@@ -305,7 +305,7 @@ def test_custom_field_types_keep_the_row_by_row_loop(bdb: t.Any) -> None:
     custom = SQLCustomType(type="string", native="text", encoder=lambda x: f"'{x}'", decoder=lambda x: x)
     bdb.define_table("bulk_custom", Field("c", custom))
     try:
-        assert bulk_insert_ids(bdb.bulk_custom, [{"c": "a"}, {"c": "b"}]) is None
+        assert bulk_insert_rows(bdb.bulk_custom, [{"c": "a"}, {"c": "b"}]) is None
     finally:
         bdb.bulk_custom.drop()
 
@@ -714,7 +714,7 @@ def test_table_attrs_added_by_before_insert_hook_keep_the_row_by_row_loop(bdb: t
 
     BulkThing.before_insert(add_attr)
     try:
-        bulk_insert_ids(bdb.bulk_thing, [{"s": "a"}, {"s": "b"}])
+        bulk_insert_rows(bdb.bulk_thing, [{"s": "a"}, {"s": "b"}])
     finally:
         bdb.bulk_thing._before_insert.pop()
         if hasattr(bdb.bulk_thing, attr):

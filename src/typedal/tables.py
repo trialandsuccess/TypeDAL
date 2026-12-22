@@ -1310,13 +1310,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             own.update(row[str(cls)])
 
         if direct:
-            # _setup_instance_methods without __setattr__: it only looks at the row for values that aren't callable
-            own["as_dict"] = inst._as_dict
-            own["__json__"] = own["as_json"] = inst._as_json
-            own["as_xml"] = inst._as_xml
-            own["update"] = inst._update
-            own["delete_record"] = inst._delete_record
-            own["update_record"] = inst._update_record
+            store_instance_methods(inst, own)
         else:
             inst._setup_instance_methods()
         return inst
@@ -1828,6 +1822,16 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
 
 # backwards compat:
 TypedRow = TypedTable
+
+
+def store_instance_methods(instance: TypedTable, storage: dict[str, t.Any]) -> None:
+    """`_setup_instance_methods` straight into the instance's __dict__; __setattr__ does no more for callables."""
+    storage["as_dict"] = instance._as_dict
+    storage["__json__"] = storage["as_json"] = instance._as_json
+    storage["as_xml"] = instance._as_xml
+    storage["update"] = instance._update
+    storage["delete_record"] = instance._delete_record
+    storage["update_record"] = instance._update_record
 
 
 def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
