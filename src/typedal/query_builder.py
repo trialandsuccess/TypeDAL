@@ -15,6 +15,7 @@ import warnings
 from collections import defaultdict
 
 from pydal.helpers.classes import SQLALL
+from pydal.helpers.methods import use_common_filters
 
 from .asynchronous import run_async
 from .constants import DEFAULT_JOIN_OPTION, JOIN_OPTIONS
@@ -83,6 +84,19 @@ class ResolvedQuery(t.NamedTuple):
     def rewrite(self, node: t.Any) -> t.Any:
         """Point `node` (an orderby, a counted field, ...) at the aliases too."""
         return _rewrite_tables(node, self.rewrites) if self.rewrites else node
+
+
+def _alias_paths(joined: list[JoinedTable]) -> dict[str, str]:
+    """Alias name -> the relationship path it stands for."""
+    return {entry.table._tablename: f"<{entry.path}>" for entry in joined if entry.aliased}
+
+
+def _replace_names(node: t.Any, names: dict[str, str]) -> str:
+    """`node` as SQL, with other table names."""
+    sql = str(node)
+    for name, replacement in names.items():
+        sql = sql.replace(name, replacement)
+    return sql
 
 
 def _as_join_list(value: Expression | Table | t.Sequence[Expression | Table] | None) -> list[Expression | Table]:
@@ -1051,8 +1065,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             f"{into.__module__}.{into.__qualname__}",
             metadata,
             self._cache_key_query(),
+            self._cache_key_joins(),
             self.select_args,
-            self.select_kwargs,
+            self._cache_key_options(),
             self.relationships.keys(),
         )
 
@@ -1062,17 +1077,44 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         return load_from_cache(key, self._get_db())
 
-    def _cache_key_query(self) -> Query | str:
-        """The resolved query, with alias names (which contain a per-process hash) replaced by relationship paths."""
-        resolved = self._resolve()
-        if resolved.query is self.query:
-            return resolved.query
+    def _cache_key_query(self) -> str:
+        """
+        The query as it runs, with alias names (which contain a per-process hash) replaced by relationship paths.
 
-        key = str(resolved.query)
-        for entry in resolved.joined:
-            if entry.aliased:
-                key = key.replace(entry.table._tablename, f"<{entry.path}>")
-        return key
+        It includes the common and tenant filters pydal adds, since those can differ per request.
+        """
+        resolved = self._resolve()
+        query = resolved.query
+        for table in self.cross_joins:
+            query &= table.id > 0
+        if use_common_filters(query):
+            adapter = self._get_db()._adapter
+            query = adapter.common_filter(query, list(adapter.tables(query).values()))  # as pydal's select does
+
+        return _replace_names(query, _alias_paths(resolved.joined))
+
+    def _cache_key_options(self) -> AnyDict:
+        """The select options; the cache key ignores the order of a list, which matters for `orderby`."""
+        options: AnyDict = {**self.select_kwargs}
+        if isinstance(orderby := options.get("orderby"), (list, tuple)):
+            options["orderby"] = " then ".join(map(str, orderby))
+        return options
+
+    def _cache_key_joins(self) -> list[str]:
+        """The joins with their conditions: two builders can join the same relationship with another `condition_and`."""
+        if not self.relationships:
+            return []
+
+        left_joins: list[Expression] = []
+        self._build_left_joins_and_fields([], left_joins)
+        joins = [("inner", join) for join in self._build_inner_joins()] + [("left", join) for join in left_joins]
+        names = _alias_paths(self._joined_tables())
+        for index, (_, join) in enumerate(joins):
+            # an `on=` callback can make its own aliases, usually with a random name (`unique_alias`)
+            table = join.first
+            if isinstance(table, Table) and table._tablename != table._dalname:
+                names.setdefault(table._tablename, f"<join {index}>")
+        return [f"{method} {_replace_names(join, names)}" for method, join in joins]
 
     def execute(self, add_id: bool = False) -> Rows:
         """
@@ -1122,8 +1164,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         metadata: Metadata = self.metadata.copy()
 
-        if metadata.get("cache", {}).get("enabled") and (result := self._collect_cached(metadata, into)):
-            return result
+        if metadata.get("cache", {}).get("enabled"):
+            if _init:
+                # what `init` does to an instance can't be part of the key and isn't fully stored, so don't cache:
+                metadata["cache"] = metadata["cache"] | {"enabled": False}
+            elif result := self._collect_cached(metadata, into):
+                return result
 
         query, select_args, select_kwargs = self._before_query(metadata, add_id=add_id)
 

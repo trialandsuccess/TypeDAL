@@ -4,11 +4,14 @@ Values are escaped, cached results belong to one context, and permissions, tenan
 
 import typing as t
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
+from pydal import Field
 from testcontainers.community.mysql import MySqlContainer
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
+from src.typedal.caching import _memoize_key
 from src.typedal.fields import JSONField
 
 # --- values in orderby() ---
@@ -67,6 +70,195 @@ def test_orderby_values_stay_in_the_order_by(blog: t.Any) -> None:
 
         assert sql.count("SOME VALUE") == sql.count("'SOME VALUE'") > 0
         assert len(builder.paginate(limit=1)) == 1
+
+
+# --- cache keys ---
+# module level, because the cache stores rows with `dill`:
+
+
+CURRENT = {"tenant": 1}  # e.g. set per request
+
+
+class CachedDoc(TypedTable):
+    title: str
+    tenant: int
+    notes = relationship(list["CachedNote"], lambda doc, note: note.doc == doc.id, join="left")
+
+
+class CachedNote(TypedTable):
+    doc: CachedDoc
+    text: str
+    request_tenant = TypedField(int, default=lambda: CURRENT["tenant"])
+
+
+@pytest.fixture
+def cached_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TypeDAL]:
+    monkeypatch.setitem(CURRENT, "tenant", 1)
+    db = TypeDAL("sqlite:memory", folder=str(tmp_path))
+    db.define(CachedDoc)
+    db.define(CachedNote)
+    for tenant in (1, 2):
+        CachedDoc.insert(title=f"doc {tenant}", tenant=tenant)
+    for tenant in (1, 2):
+        for doc in (1, 2):
+            CachedNote.insert(doc=doc, text=f"note {tenant} on {doc}", request_tenant=tenant)
+    yield db
+    db.close()
+
+
+def assert_cached_apart(*variants: t.Callable[[bool], t.Any]) -> None:
+    """Every variant gives the same with a cache (stored, then loaded) as without one."""
+    expected = [variant(False) for variant in variants]
+    assert all(result != expected[0] for result in expected[1:])
+    for _ in range(2):
+        assert [variant(True) for variant in variants] == expected
+
+
+def doc_titles(builder: t.Any, cached: bool) -> list[str]:
+    return [doc.title for doc in (builder.cache() if cached else builder).collect()]
+
+
+def note_texts(builder: t.Any, cached: bool) -> list[str]:
+    docs = (builder.cache() if cached else builder).collect()
+    return sorted(note.text for doc in docs for note in doc.notes)
+
+
+def test_cache_respects_common_filters(cached_db: TypeDAL) -> None:
+    def titles_for(tenant: int) -> t.Callable[[bool], list[str]]:
+        def run(cached: bool) -> list[str]:
+            cached_db.cached_doc._common_filter = lambda _: CachedDoc.tenant == tenant
+            return doc_titles(CachedDoc.where(CachedDoc.id > 0), cached)
+
+        return run
+
+    assert titles_for(1)(False) == ["doc 1"]
+    assert_cached_apart(titles_for(1), titles_for(2))
+    assert CachedDoc.where(CachedDoc.id > 0).cache().collect().metadata["cache"]["status"] == "cached"
+
+
+def test_cache_respects_ignore_common_filters(cached_db: TypeDAL) -> None:
+    cached_db.cached_doc._common_filter = lambda _: CachedDoc.tenant == 1
+
+    def run(ignore: bool, cached: bool) -> list[str]:
+        builder = CachedDoc.where(CachedDoc.id > 0)
+        builder.query.ignore_common_filters = ignore
+        return doc_titles(builder, cached)
+
+    assert_cached_apart(lambda cached: run(False, cached), lambda cached: run(True, cached))
+
+
+@pytest.mark.parametrize("method", ["inner", "left"])
+def test_cache_respects_the_tenant_of_a_joined_table(cached_db: TypeDAL, method: t.Any) -> None:
+    def notes_for(tenant: int) -> t.Callable[[bool], list[str]]:
+        def run(cached: bool) -> list[str]:
+            CURRENT["tenant"] = tenant
+            return note_texts(CachedDoc.join("notes", method=method), cached)
+
+        return run
+
+    assert notes_for(1)(False) == ["note 1 on 1", "note 1 on 2"]
+    assert_cached_apart(notes_for(1), notes_for(2))
+
+
+def test_cache_respects_join_conditions(cached_db: TypeDAL) -> None:
+    def join(text: str, method: t.Any = "left") -> t.Callable[[bool], t.Any]:
+        def run(cached: bool) -> t.Any:
+            builder = CachedDoc.join("notes", condition_and=lambda _, note: note.text == text, method=method)
+            return doc_titles(builder, cached), note_texts(builder, cached)
+
+        return run
+
+    assert_cached_apart(join("note 1 on 1"), join("note 2 on 2"), join("note 1 on 1", method="inner"))
+
+
+def test_cache_respects_the_order_of_orderby(cached_db: TypeDAL) -> None:
+    CachedDoc.insert(title="doc 0", tenant=2)
+    tenant, title = CachedDoc.tenant, CachedDoc.title
+    assert_cached_apart(
+        lambda cached: doc_titles(CachedDoc.orderby(tenant, title), cached),
+        lambda cached: doc_titles(CachedDoc.orderby(title, tenant), cached),
+    )
+
+
+def test_cache_respects_cross_joins(cached_db: TypeDAL) -> None:
+    cached_db(CachedNote.id > 0).delete()  # so the cross join has no rows
+    assert_cached_apart(
+        lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0), cached),
+        lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0).cross_join(CachedNote), cached),
+    )
+
+
+def test_cache_key_is_stable_for_a_random_alias(cached_db: TypeDAL) -> None:
+    def on(doc: t.Any, _: t.Any) -> list[t.Any]:
+        note = CachedNote.unique_alias()
+        return [note.on(note.doc == doc.id)]
+
+    def key() -> list[str]:
+        return CachedDoc.join(CachedNote, on=on)._cache_key_joins()
+
+    assert key() == key()
+
+
+def test_cache_is_not_used_with_init(cached_db: TypeDAL) -> None:
+    builder = CachedDoc.where(id=1).cache()
+
+    def collect(title: str) -> t.Any:
+        return builder.collect_into(CachedDoc, init=lambda doc, _: setattr(doc, "title", title)).first().title
+
+    assert builder.collect_into(CachedDoc).first().title == "doc 1"
+    assert [collect("a"), collect("b")] == ["a", "b"]
+    rows = builder.collect_into(CachedDoc)
+    assert (rows.first().title, rows.metadata["cache"]["status"]) == ("doc 1", "cached")
+
+
+def _titles(rows: t.Any) -> list[str]:
+    return [row.title for row in rows]
+
+
+def test_memoize_ignores_methods_of_rows(cached_db: TypeDAL) -> None:
+    cached_db.cached_doc.shout = Field.Method(lambda row: row.cached_doc.title.upper())
+    expected = ["doc 1", "doc 2"]
+    assert cached_db.memoize(_titles, CachedDoc.all()) == (expected, "fresh")
+    assert cached_db.memoize(_titles, CachedDoc.all()) == (expected, "cached")
+
+
+def _texts(*args: t.Any, **kwargs: t.Any) -> str:
+    return repr([_memoize_key(arg) for arg in args]) + _memoize_key(kwargs)
+
+
+def test_memoize_keeps_arguments_apart(cached_db: TypeDAL) -> None:
+    doc1, doc2 = CachedDoc(1), CachedDoc(2)
+    joined = CachedDoc.where(id=1).join("notes")
+    notes1 = joined.collect()
+    CURRENT["tenant"] = 2
+    notes2 = joined.collect()
+
+    calls: list[tuple[tuple[t.Any, ...], dict[str, t.Any]]] = [
+        ((), {}),
+        ((1,), {}),
+        (("1",), {}),
+        (("a", "b"), {}),
+        (("b", "a"), {}),
+        (("a|b",), {}),
+        (({"a": 1},), {}),
+        (({1, 2},), {}),
+        ((doc1,), {}),
+        ((doc2,), {}),
+        ((CachedNote(1),), {}),
+        ((CachedDoc.where(id=1).collect(),), {}),
+        ((CachedDoc.where(id=2).collect(),), {}),
+        ((CachedDoc.where(id=1).select(CachedDoc.id).collect(),), {}),
+        ((CachedDoc.where(id=1).paginate(limit=1),), {}),
+        ((CachedDoc.where(CachedDoc.id > 0).paginate(limit=1),), {}),
+        # the same document, with the notes of another tenant:
+        ((notes1,), {}),
+        ((notes2,), {}),
+        ((), {"rows": notes1}),
+        ((), {"rows": notes2}),
+    ]
+    for expected in ("fresh", "cached"):
+        for args, kwargs in calls:
+            assert cached_db.memoize(_texts, *args, **kwargs) == (_texts(*args, **kwargs), expected)
 
 
 # --- tenants and common filters ---
