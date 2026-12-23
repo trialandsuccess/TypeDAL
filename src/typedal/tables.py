@@ -21,7 +21,7 @@ from pydal.objects import LazySet
 from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
 from .core import TypeDAL
-from .helpers import all_dict, classproperty, filter_out, throw
+from .helpers import all_dict, classproperty, filter_out, throw, to_snake
 from .pydal_compat import inline_sql
 from .serializers import as_json
 from .types import (
@@ -1282,12 +1282,22 @@ class _TypedTable(metaclass=TableMeta):
             field_name: cls._unwrap_model_field_type(field_type) for field_name, field_type in annotations.items()
         }
 
-        for field_name in list(fields):
-            model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if hasattr(model_attr, "readable") and not getattr(model_attr, "readable"):
-                fields.pop(field_name, None)
+        return {field_name: field_type for field_name, field_type in fields.items() if cls._is_readable(field_name)}
 
-        return fields
+    @classmethod
+    def _is_readable(cls, field_name: str) -> bool:
+        """
+        Whether a field can be shown in dumps and schemas.
+
+        The setting of the database field counts, which can be changed at any time.
+        """
+        defined = next((vars(klass)[field_name] for klass in cls.__mro__ if field_name in vars(klass)), None)
+        if isinstance(defined, TypedField) and defined._field is None and not defined.kwargs.get("readable", True):
+            # not bound itself, for example on the target of a collect_into()
+            return False
+
+        field = getattr(cls._table, to_snake(field_name), None) if cls._table is not None else defined
+        return bool(getattr(field, "readable", True))
 
     @classmethod
     def _typedal_resolve_relationship_python_type(

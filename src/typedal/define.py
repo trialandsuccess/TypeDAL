@@ -80,6 +80,19 @@ class TableDefinitionBuilder:
             k: instanciate(v, True) for k, v in annotations.items() if is_typed_field(v)
         }
 
+        for name, annotation in annotations.items():
+            # the first definition of an inherited field counts, but a subclass can hide it by declaring it again
+            own = next((vars(klass)[name] for klass in cls.__mro__ if name in vars(klass)), None)
+            if (
+                isinstance(own, TypedField)
+                and isinstance(annotation, TypedField)
+                and own.kwargs.get("readable") is False
+                and annotation.kwargs.get("readable") is not False
+            ):
+                field = copy.copy(annotation)
+                field.kwargs = annotation.kwargs | {"readable": False}
+                annotations[name] = typedfields[name] = t.cast(t.Any, field)
+
         relationships: dict[str, type[Relationship[t.Any]]] = filter_out(annotations, Relationship)  # type: ignore
         fields = {fname: self.to_field(fname, ftype) for fname, ftype in annotations.items()}
 

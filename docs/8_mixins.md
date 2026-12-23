@@ -91,7 +91,11 @@ data = book.model_dump()
 
 # Use mode="json" for JSON-serializable output (dates as ISO strings, etc.)
 data = book.model_dump(mode="json")
+# without .join("author"), the author is dumped as its id: {"id": 1, "author": 1, ...}
 ```
+
+`readable=False` also applies to fields that come from a mixin or a parent class, to a field that a subclass declares again,
+and to the records and rows that a property returns.
 
 > **Note:** When referencing other TypedTable models from a PydanticMixin class, those models must also include
 > `PydanticMixin`. This ensures the entire object graph can be serialized consistently.

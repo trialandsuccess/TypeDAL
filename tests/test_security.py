@@ -9,11 +9,14 @@ from pathlib import Path
 
 import pytest
 from pydal import Field
+from pydal.objects import Row
+from pydantic import TypeAdapter
 from testcontainers.community.mysql import MySqlContainer
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 from src.typedal.caching import _memoize_key
 from src.typedal.fields import JSONField
+from src.typedal.mixins import Mixin, PydanticMixin
 
 # --- values in orderby() ---
 
@@ -715,6 +718,133 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
         db.rollback()
         JsonAccount.drop()
         db.commit()
+
+
+# --- hidden fields in dumps and schemas ---
+
+
+class HiddenMixin(Mixin):
+    secret = TypedField(str, readable=False)
+
+
+class HidesFromMixin(TypedTable, PydanticMixin, HiddenMixin):
+    name: str
+
+
+class ShowsAll(TypedTable):
+    name: str
+    secret = TypedField(str)
+
+
+class HidesInherited(ShowsAll, PydanticMixin):
+    secret = TypedField(str, readable=False)
+
+
+class HidesOwn(TypedTable, PydanticMixin):
+    name: str
+    secret = TypedField(str, readable=False)
+
+
+class HidesPlain(TypedTable):  # without PydanticMixin
+    name: str
+    secret = TypedField(str, readable=False)
+    owner: HidesOwn | None
+
+
+HIDDEN_VALUE = "not for output"
+
+
+@pytest.fixture
+def hidden_db(dal_sqlite: TypeDAL) -> Iterator[TypeDAL]:
+    models = (HidesFromMixin, ShowsAll, HidesInherited, HidesOwn, HidesPlain)
+    for model in models:
+        dal_sqlite.define(model)
+        model.insert(name="a", secret=HIDDEN_VALUE)
+    HidesPlain(1).update_record(owner=1)
+    yield dal_sqlite
+
+
+@pytest.mark.parametrize("model", [HidesFromMixin, HidesInherited, HidesOwn])
+def test_hidden_fields_of_any_origin_are_left_out(hidden_db: TypeDAL, model: t.Any) -> None:
+    adapter = TypeAdapter(model)
+    for _ in range(2):
+        row = model(1)
+        assert row.secret == HIDDEN_VALUE
+        assert row.model_dump() == row.model_dump(mode="json") == {"id": 1, "name": "a"}
+        assert adapter.validate_python(row) == {"id": 1, "name": "a"}
+        assert set(adapter.json_schema()["properties"]) == {"id", "name"}
+        assert set(model.as_typeddict().__annotations__) == {"id", "name"}
+        hidden_db.define(model, redefine=True, migrate=False)
+
+    # the setting can be changed later on
+    model.secret.readable = True
+    assert model(1).model_dump()["secret"] == HIDDEN_VALUE
+
+
+def test_a_collect_into_target_can_hide_fields(hidden_db: TypeDAL) -> None:
+    class View(TypedTable, PydanticMixin):
+        name: str
+        secret = TypedField(str, readable=False)
+
+    assert ShowsAll.where(id=1).collect_into(View).first().model_dump() == {"id": 1, "name": "a"}
+    ShowsAll.name.readable = False
+    assert ShowsAll.where(id=1).collect_into(View).first().model_dump() == {"id": 1}
+
+
+def _alias_row(db: TypeDAL) -> t.Any:
+    alias = db.hides_own.with_alias("hidden_alias")
+    return db(alias.id > 0).select(alias.ALL)
+
+
+SHOWN = {"id": 1, "name": "a"}
+SHOWN_PLAIN = SHOWN | {"owner": 1}
+PAGE = {"total_items": 1, "current_page": 1, "per_page": 1, "total_pages": 1}
+PAGE |= {"has_next_page": False, "has_prev_page": False, "next_page": None, "prev_page": None}
+DUMPED: dict[str, tuple[t.Callable[[TypeDAL], t.Any], t.Any]] = {
+    "model": (lambda db: HidesPlain(1), SHOWN_PLAIN),
+    "joined model": (lambda db: HidesPlain.join("owner").first(), SHOWN | {"owner": SHOWN}),
+    "in containers": (lambda db: {"x": [HidesPlain(1), (HidesOwn(1),)]}, {"x": [SHOWN_PLAIN, [SHOWN]]}),
+    "typed rows": (lambda db: HidesOwn.all(), {1: SHOWN}),
+    "page": (lambda db: HidesOwn.paginate(limit=1), {"data": {1: SHOWN}, "pagination": PAGE}),
+    "pydal row": (lambda db: db(db.hides_own).select().first(), SHOWN),
+    "pydal rows": (lambda db: db(db.hides_own).select(), {1: SHOWN}),
+    "joined pydal row": (
+        lambda db: db(db.hides_own.id == db.hides_plain.owner).select().first(),
+        {"hides_own": SHOWN, "hides_plain": SHOWN_PLAIN},
+    ),
+    "alias": (lambda db: _alias_row(db).first(), SHOWN),
+    "alias after commit": (lambda db: (_alias_row(db), db.commit())[0], {1: SHOWN}),
+    "row without a table": (lambda db: Row(name="a", items=[Row(b=1), 2]), {"name": "a", "items": [{"b": 1}, 2]}),
+}
+
+
+@pytest.mark.parametrize(("make", "expected"), DUMPED.values(), ids=DUMPED.keys())
+def test_json_dumps_leave_out_hidden_fields(hidden_db: TypeDAL, make: t.Any, expected: t.Any) -> None:
+    @hidden_db.define()
+    class Report(TypedTable, PydanticMixin):
+        name: str
+
+        @property
+        def content(self) -> t.Any:
+            return make(hidden_db)
+
+    assert Report.insert(name="r").model_dump(mode="json") == {"id": 1, "name": "r", "content": expected}
+
+
+def test_an_unjoined_reference_is_dumped_as_its_id(hidden_db: TypeDAL) -> None:
+    @hidden_db.define()
+    class Note(TypedTable, PydanticMixin):
+        owner: HidesOwn
+
+        @property
+        def title(self) -> str:
+            return f"by {self.owner.name}"
+
+    Note.insert(owner=1)
+    note = Note(1)
+    for _ in range(2):
+        assert note.model_dump(mode="json") == {"id": 1, "owner": 1, "title": "by a"}
+    assert Note.join("owner").first().model_dump(mode="json")["owner"] == SHOWN
 
 
 # --- saving joined records ---
