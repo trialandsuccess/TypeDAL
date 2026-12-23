@@ -226,6 +226,7 @@ class CacheMetadata(t.TypedDict):
     status: t.NotRequired[CacheStatus | None]
     expires_at: t.NotRequired[dt.datetime | None]
     cached_at: t.NotRequired[dt.datetime | None]
+    matching_rows: t.NotRequired[int]  # for a limited query without pagination, see QueryBuilder.__limit
 
 
 class PaginationMetadata(t.TypedDict):

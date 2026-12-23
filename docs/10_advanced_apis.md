@@ -252,7 +252,7 @@ Before deleting from `typedal_cache` on a write, TypeDAL runs a `LIMIT 1` check 
 - `QueryBuilder.delete()` and delete cache hooks fetch matching IDs directly instead of building intermediate `Row` objects.
 - Plain `TypedRows.from_rows()` and joined relationship hydration construct stock `TypedTable` instances directly from `Row` storage without going through metaclass lookups or `__setattr__`.
 - `collect()` builds its SQL once on stock adapters (instead of twice for `metadata["sql"]`), and Python's cyclic GC is paused (`gc.disable()`) while 500 or more rows are being built. It keeps running while waiting for the database, and one thread's pause is never extended by another. A collector you disabled yourself stays disabled.
-- `first()`, `chunk()`, and their async twins only add `LIMIT`/`OFFSET` instead of going through `paginate()`, so they skip the `COUNT` query. Use `paginate()` if you need `metadata["pagination"]`: `chunk()` no longer includes it, and `after_collect` hooks triggered by `first()` get plain `TypedRows` without it.
+- `first()`, `chunk()`, and their async twins only add `LIMIT`/`OFFSET` instead of going through `paginate()`, so they skip the `COUNT` query. With `.cache()` they do count, because the number of matching rows is part of the cache key. Use `paginate()` if you need `metadata["pagination"]`: `chunk()` no longer includes it, and `after_collect` hooks triggered by `first()` get plain `TypedRows` without it.
 - `exists()` stops at the first match instead of counting all of them, unless the query filters on a left-joined table.
 
 ---

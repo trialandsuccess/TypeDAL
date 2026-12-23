@@ -4,6 +4,7 @@ Cached queries must return what the database holds after every kind of write, on
 Pins the cache invalidation behaviour before the dependency probe (performance step 1) changes how it runs.
 """
 
+import asyncio
 import select
 import subprocess
 import sys
@@ -26,6 +27,7 @@ class CachePet(TypedTable):
     code = TypedField(str, unique=True, notnull=False)
     owner: int | None
     tenant: int | None
+    owned_by = relationship("CacheOwner", lambda self, other: self.owner == other.id, join="left")
 
 
 class CacheOwner(TypedTable):
@@ -338,3 +340,65 @@ def test_classmethod_update_after_a_cache_hit(cdb: TypeDAL) -> None:
 
     CachePet.update(CachePet.name == "p05", name="q5")
     assert warm() == truth(cdb)
+
+
+# --- first() and chunk(): the number of matching rows is part of the cache key ----------------------------------------
+
+
+def pets_of_tenant(tenant: int = 7) -> t.Any:
+    return CachePet.where(tenant=tenant).orderby(CachePet.name)
+
+
+async def _async_chunks(builder: t.Any) -> list[list[str]]:
+    return [[pet.name for pet in chunk] async for chunk in builder.chunk_async(1)]
+
+
+LIMITED_READS: dict[str, t.Callable[[t.Any], t.Any]] = {
+    "first": lambda builder: (builder.first() or CachePet()).get("name"),
+    "first_or_fail": lambda builder: builder.first_or_fail().name,
+    "chunk": lambda builder: [[pet.name for pet in chunk] for chunk in builder.chunk(1)],
+    "window": lambda builder: [pet.name for pet in builder.window(2)],
+    "first joined": lambda builder: builder.join("owned_by").first().name,
+    "first_async": lambda builder: asyncio.run(builder.first_async()).name,
+    "chunk_async": lambda builder: asyncio.run(_async_chunks(builder)),
+}
+
+
+@pytest.mark.parametrize("read", LIMITED_READS.values(), ids=LIMITED_READS.keys())
+@pytest.mark.parametrize("change", ["match", "unmatch", "raw delete"])
+def test_cached_limited_reads_notice_other_matching_rows(cdb: TypeDAL, read: t.Any, change: str) -> None:
+    CachePet.where(CachePet.name.belongs(["p10", "p11"])).update(tenant=7)
+    if change != "match":
+        CachePet.where(name="p01").update(tenant=7)
+    cdb.commit()
+
+    before = read(pets_of_tenant())
+    assert read(pets_of_tenant().cache()) == before  # stored
+    cdb.commit()
+    assert read(pets_of_tenant().cache()) == before  # loaded
+
+    if change == "match":  # p01 comes first now
+        CachePet.where(name="p01").update(tenant=7)
+    elif change == "unmatch":
+        CachePet.where(name="p01").update(tenant=1)
+    else:
+        cdb.executesql("DELETE FROM cache_pet WHERE name = 'p01'")
+    cdb.commit()
+
+    after = read(pets_of_tenant())
+    assert after != before
+    assert read(pets_of_tenant().cache()) == after
+    assert read(pets_of_tenant().cache()) == after
+
+
+def test_cached_limited_reads_still_use_the_cache(cdb: TypeDAL) -> None:
+    def statuses() -> list[str]:
+        return [chunk.metadata["cache"]["status"] for chunk in pets_of_tenant(1).cache().chunk(20)]
+
+    assert statuses() == ["fresh", "fresh"]
+    assert statuses() == ["cached", "cached"]
+
+    # a page of paginate() has its own entry, since it holds the page numbers too
+    page = pets_of_tenant(1).cache().paginate(limit=20)
+    assert page.metadata["cache"]["status"] == "fresh"
+    assert page.pagination["total_items"] == 35

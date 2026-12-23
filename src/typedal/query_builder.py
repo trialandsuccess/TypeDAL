@@ -1812,7 +1812,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     def __limit(self, limit: int, page: int = 1) -> "QueryBuilder[T_MetaInstance]":
         """The rows of one page, without counting how many pages there are (see __paginate for that)."""
-        return self._extend(select_kwargs={"limitby": (limit * (page - 1), limit * page)})
+        metadata: Metadata = {}
+        if (cache := self.metadata.get("cache")) and cache.get("enabled"):
+            # part of the cache key, so the page is loaded again when another number of rows matches:
+            metadata["cache"] = cache | {"matching_rows": self.__pagination_count()}
+
+        return self._extend(select_kwargs={"limitby": (limit * (page - 1), limit * page)}, metadata=metadata)
 
     def __paginate(
         self,
@@ -1891,7 +1896,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         Also adds paginate, since it would be a waste to select more rows than needed.
         """
         require_permission(self._permissions, "read")
-        # not paginate(): that counts every matching row first, for page numbers nobody reads here
+        # not paginate(): that counts every matching row first, which only a cached query needs (see __limit)
         row = self.__limit(1).collect(verbose=verbose).first()
         if not row:
             return None
