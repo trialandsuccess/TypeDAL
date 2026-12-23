@@ -7,7 +7,7 @@ They patch only that adapter and its dialect, never PyDAL's global registrations
 import typing as t
 from decimal import Decimal, InvalidOperation
 
-from .pydal_compat import BaseAdapter
+from .pydal_compat import BaseAdapter, SQLAdapter, SQLDialect
 from .updates import install_update
 from .upsert import install_upsert
 
@@ -83,8 +83,30 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
         compiler._adapt_for_bind = guarded
 
 
+def install_json_guard(adapter: SQLAdapter) -> None:
+    """
+    Escape strings that are compared with a json value.
+
+    PyDAL puts the string between quotes without escaping it (`_binary_cmp`, shared by `==`, `!=`, `<`, `>`, ...), both
+    for a json column and for a part of one (`json_key_value`, `json_path_value`). Patched on this dialect only.
+    """
+    dialect = adapter.dialect
+    compare = getattr(dialect, "_binary_cmp", None)
+    if compare is None:  # pragma: no cover - only on other PyDAL versions
+        return
+
+    def guarded(op: str, first: t.Any, second: t.Any, null_form: str | None, query_env: dict[str, t.Any]) -> str:
+        if first.type in ("json", "jsonb") and isinstance(second, str):
+            return f"({adapter.expand(first, query_env=query_env)} {op} {adapter.adapt(str(second))})"
+        return t.cast(str, compare(op, first, second, null_form, query_env))
+
+    setattr(dialect, "_binary_cmp", guarded)
+
+
 def install_extensions(adapter: BaseAdapter) -> None:
-    """Install the decimal guard and the upsert and affected-ID update extensions on `adapter`."""
+    """Install the guards and the upsert and affected-ID update extensions on `adapter`."""
     install_decimal_guard(adapter)
+    if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
+        install_json_guard(adapter)
     install_upsert(adapter)
     install_update(adapter)
