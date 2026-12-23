@@ -8,7 +8,7 @@ from collections.abc import Iterator
 import pytest
 from testcontainers.community.mysql import MySqlContainer
 
-from src.typedal import TypeDAL, TypedTable, relationship
+from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 from src.typedal.fields import JSONField
 
 # --- values in orderby() ---
@@ -67,6 +67,141 @@ def test_orderby_values_stay_in_the_order_by(blog: t.Any) -> None:
 
         assert sql.count("SOME VALUE") == sql.count("'SOME VALUE'") > 0
         assert len(builder.paginate(limit=1)) == 1
+
+
+# --- tenants and common filters ---
+
+
+@pytest.fixture
+def tenants(dal_sqlite: TypeDAL) -> tuple[t.Any, t.Any]:
+    db = dal_sqlite
+
+    @db.define()
+    class Owner(TypedTable):
+        name: str
+        docs = relationship(list["Doc"], lambda owner, doc: owner.id == doc.owner, join="left")
+        raw_docs = relationship(
+            list["Doc"],
+            lambda owner, doc: db.sql_expression("0 = 1 OR %s = %s" % (doc.owner, owner.id), output_type="boolean"),
+            join="left",
+        )
+        raw_on = relationship(
+            list["Doc"], on=lambda owner, doc: [doc.on(db.sql_expression("0 = 1 OR doc.owner = owner.id"))]
+        )
+
+    @db.define()
+    class Doc(TypedTable):
+        title: str
+        owner: Owner
+        parent: int
+        request_tenant = TypedField(int, default=1)
+        children = relationship(list["Doc"], lambda doc, child: child.parent == doc.id, join="left")
+
+    Owner.insert(name="o")
+    for title, parent, tenant in (("one", 0, 1), ("two", 0, 2), ("child of one", 1, 1), ("hidden child", 1, 2)):
+        Doc.insert(title=title, owner=1, parent=parent, request_tenant=tenant)
+    return Owner, Doc
+
+
+def related(builder: t.Any, name: str) -> list[str]:
+    return sorted(doc.title for row in builder.collect() for doc in row[name])
+
+
+TENANT_TITLES = {1: ["child of one", "one"], 2: ["hidden child", "two"]}
+
+
+@pytest.mark.parametrize("name", ["docs", "raw_docs", "raw_on"])
+def test_joins_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any], name: str) -> None:
+    owner, doc = tenants
+    reused = owner.join(name)
+    for index in range(20):
+        tenant = index % 2 + 1
+        doc._table.request_tenant.default = tenant
+        assert related(owner.join(name), name) == TENANT_TITLES[tenant]
+        assert related(reused, name) == TENANT_TITLES[tenant]
+        assert [row.title for row in reused.first()[name]]  # through the id subquery
+
+
+def test_named_aliases_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any]) -> None:
+    owner, doc = tenants
+    db = doc._db
+    for tenant in (1, 2, 1):
+        doc._table.request_tenant.default = tenant
+        alias = doc.with_alias("same_name")
+        assert sorted(row.title for row in db(alias.id > 0).select(alias.title)) == TENANT_TITLES[tenant]
+
+        # an alias with the name of another table:
+        alias = doc.with_alias("owner")
+        assert sorted(row.title for row in db(alias.id > 0).select(alias.title)) == TENANT_TITLES[tenant]
+
+    assert doc.with_alias("doc") is doc._table
+
+    # a table that is defined again:
+    db.define(type(doc)("Doc", (TypedTable,), {"__annotations__": {"title": str}}), redefine=True, migrate=False)
+    redefined = db.find_model("doc")
+    assert redefined.with_alias("same_name").fields == ["id", "title"]
+
+
+def test_joins_apply_the_common_filter_of_an_alias(tenants: tuple[t.Any, t.Any]) -> None:
+    owner, doc = tenants
+    doc._table.request_tenant.default = None
+    doc._table._common_filter = lambda _: doc.request_tenant == 1
+
+    for name in ("docs", "raw_docs", "raw_on"):
+        assert related(owner.join(name), name) == TENANT_TITLES[1]
+    # a relationship to the same table: the filter applies to the parent and to the child
+    parents = doc.where(doc.parent == 0).join("children")
+    assert [row.title for row in parents.collect()] == ["one"]
+    assert related(parents, "children") == ["child of one"]
+    assert parents.count() == 1
+
+    doc._table._common_filter = None
+    assert related(owner.join("docs"), "docs") == sorted(TENANT_TITLES[1] + TENANT_TITLES[2])
+
+
+def test_raw_conditions_keep_the_filters(tenants: tuple[t.Any, t.Any]) -> None:
+    owner, doc = tenants
+    db = doc._db
+    raw = db.sql_expression("doc.id > %s OR 1 = 1", 0, output_type="boolean")
+    on = doc.on(db.sql_expression("doc.owner = owner.id OR 1 = 1"))
+
+    def titles(rows: t.Any) -> list[str]:
+        return sorted(row["title"] if "title" in row else row["doc"]["title"] for row in rows)
+
+    for condition in (raw, "doc.id > 0 OR 1 = 1"):
+        for selection in (
+            db(condition).select(doc.ALL),
+            db(condition).select("doc.title"),
+            db(condition).iterselect(doc.title),
+            db(condition)(condition).select(doc.title),
+            db(condition)(doc.id > 0).select(doc.title),
+            db(doc.id > 0)(condition).select(),
+            db(condition).select(doc.title, orderby=doc.title),
+            db(condition).select(owner.ALL, doc.ALL, left=on),
+            db(owner.id > 0).select(owner.ALL, doc.ALL, left=[on]),
+            db(condition).select(owner.ALL, doc.ALL, join=on),
+            # a normal condition that doesn't mention the table either:
+            db(condition)(owner.id > 0).select(owner.ALL, doc.ALL),
+            db(owner.id > 0)(condition).select(owner.ALL, doc.ALL),
+            db((owner.id > 0) & raw).select(owner.ALL, doc.ALL),
+            db(owner.id > 0)(condition).select(owner.ALL, doc.ALL, left=doc._table),
+        ):
+            assert titles(selection) == TENANT_TITLES[1]
+        subquery = db(condition)._select(doc.id)
+        assert titles(db(doc.id.belongs(subquery), ignore_common_filters=True).select()) == TENANT_TITLES[1]
+        nested = db(condition).nested_select(doc.title).with_alias("nested")
+        assert len(db(nested.title != None).select(nested.title)) == 2
+        cte = db(condition).cte("listed", doc.title)
+        assert len(db(cte.title != None).select(cte.title)) == 2
+
+        everything = db(condition, ignore_common_filters=True)
+        assert len(everything.select(doc.title)) == 4
+        with pytest.raises(RuntimeError):
+            db(condition).update(title="changed")
+
+    # an expression that has a table itself, and the dictionary form
+    assert titles(db(doc.title.upper()).select()) == []
+    assert db({"op": "1 = 1", "first": None}).select(doc.id.count()).first()[doc.id.count()] == 2
 
 
 # --- json ---

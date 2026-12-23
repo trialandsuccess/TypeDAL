@@ -31,7 +31,7 @@ from .helpers import (
     throw,
 )
 from .pydal_compat import inline_sql
-from .tables import TableMeta, TypedTable, _TypedTable
+from .tables import TableMeta, TypedTable, _TypedTable, alias_table
 from .types import (
     AnyDict,
     CacheMetadata,
@@ -811,7 +811,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         other = relation.get_table(self._get_db())
         if other is parent or other is self.model or not relation.on:
-            return other.with_alias(_join_alias(key, relation)), True
+            table = other._ensure_table_defined() if isinstance(other, TableMeta) else t.cast(Table, other)
+            return t.cast(t.Type[TypedTable], alias_table(table, _join_alias(key, relation))), True
         return other, False
 
     def _collect_joined_tables(

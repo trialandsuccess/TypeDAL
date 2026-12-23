@@ -12,12 +12,15 @@ import operator
 import typing as t
 from dataclasses import dataclass
 
+from pydal.objects import Expression as PydalExpression
+from pydal.objects import Field as PydalField
+from pydal.objects import Query as PydalQuery
 from pydal.objects import Set
 
 if t.TYPE_CHECKING:
     from pydal import DAL
 
-    from .types import Field, OpRow, PrimaryKey, Query, Table, UpsertKeyValue
+    from .types import Expression, Field, OpRow, PrimaryKey, Query, Table, UpsertKeyValue
 
 
 @dataclass
@@ -69,16 +72,54 @@ def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
     return AffectedSet(table._db, ids_query(table, ids), ids)
 
 
+def is_raw_condition(condition: object) -> t.TypeIs[Expression | str]:
+    """Whether this is a condition PyDAL doesn't treat as a Query: `sql_expression()` or a string with SQL."""
+    return isinstance(condition, (PydalExpression, str)) and not isinstance(condition, PydalField) and bool(condition)
+
+
+def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool | None = None) -> Query:
+    """
+    Turn a raw condition into a Query, because PyDAL applies common and tenant filters to a Query only.
+
+    It is put between parentheses, since those filters are added with AND and the condition can contain an OR.
+    """
+
+    def grouped(raw: Expression | str, query_env: dict[str, t.Any] | None = None) -> str:
+        return f"({db._adapter.expand(raw, query_env=query_env or {})})"
+
+    if isinstance(condition, str):
+        condition = PydalExpression(db, db._adapter.dialect.raw, condition)
+    return PydalQuery(db, grouped, condition, ignore_common_filters=bool(ignore_common_filters))
+
+
+def _contains_raw_sql(node: object) -> bool:
+    """Whether there is raw SQL anywhere in this query, which can use tables that PyDAL doesn't know about."""
+    if not isinstance(node, (PydalQuery, PydalExpression)) or isinstance(node, PydalField):
+        return False
+    if isinstance(node.op, str) or getattr(node.op, "__name__", None) == "raw":
+        return True
+    return _contains_raw_sql(node.first) or _contains_raw_sql(node.second)
+
+
+def set_for(db: DAL, query: t.Any, ignore_common_filters: bool | None = None) -> UpdateSet:
+    """The Set for a query or raw condition."""
+    if is_raw_condition(query):
+        query = as_query(db, query, ignore_common_filters)
+    return RawSet(db, query) if _contains_raw_sql(query) else UpdateSet(db, query)
+
+
 class UpdateSet(Set):
     """A real PyDAL Set with affected-ID after-update callback semantics."""
 
     def where(self, query: Query | None, ignore_common_filters: bool = False) -> UpdateSet:
-        """Narrow this set; the result is a plain UpdateSet."""
+        """Narrow this set."""
         if query is None:
             return self
+        if is_raw_condition(query):
+            query = as_query(self.db, query, ignore_common_filters)
         rows = super().where(query, ignore_common_filters=ignore_common_filters)
-        # always a plain UpdateSet: a narrowed AffectedSet no longer matches its affected_ids
-        return UpdateSet(self.db, rows.query)
+        # never an AffectedSet: a narrowed one no longer matches its affected_ids
+        return set_for(self.db, rows.query)
 
     def _update_row(self, fields: dict[str, t.Any]) -> tuple[Table, OpRow]:
         """The table this set updates and the validated changes; refuses an update without any."""
@@ -122,6 +163,55 @@ class UpdateSet(Set):
     def update_naive(self, **fields: t.Any) -> int:
         """Update the matching rows without running any hooks and return the rowcount."""
         return self._write(*self._update_row(fields), run_callbacks=False).count
+
+
+class RawSet(UpdateSet):
+    """
+    A Set whose query contains raw SQL, so it doesn't say (all of) the tables it is about.
+
+    PyDAL applies the common and tenant filters of the tables in the query. Here those of the selected tables are used
+    as well.
+    """
+
+    def _filtered(self, fields: tuple[t.Any, ...], attributes: dict[str, t.Any]) -> UpdateSet:
+        if t.cast("Query", self.query).ignore_common_filters:
+            return UpdateSet(self.db, self.query)
+
+        adapter = self.db._adapter
+        joins: list[t.Any] = []
+        for name in ("join", "left"):
+            value = attributes.get(name) or ()
+            joins.extend(value if isinstance(value, (list, tuple)) else (value,))
+
+        related = adapter.tables(*joins, attributes.get("orderby"), attributes.get("groupby"))
+        tables = adapter.tables(*adapter.expand_all(fields, related)) | related
+        for join in joins:
+            # the filters of a joined table belong in its ON clause, where PyDAL puts them itself
+            if isinstance(join, PydalExpression):
+                tables.pop(join.first._tablename, None)
+
+        tables |= adapter.tables(self.query)
+        query = adapter.common_filter(self.query, list(tables.values()))
+        return UpdateSet(self.db, query, ignore_common_filters=True)
+
+    def select(self, *fields: t.Any, **attributes: t.Any) -> t.Any:
+        """See Set.select."""
+        return self._filtered(fields, attributes).select(*fields, **attributes)
+
+    def _select(self, *fields: t.Any, **attributes: t.Any) -> t.Any:
+        return self._filtered(fields, attributes)._select(*fields, **attributes)
+
+    def iterselect(self, *fields: t.Any, **attributes: t.Any) -> t.Any:
+        """See Set.iterselect."""
+        return self._filtered(fields, attributes).iterselect(*fields, **attributes)
+
+    def nested_select(self, *fields: t.Any, **attributes: t.Any) -> t.Any:
+        """See Set.nested_select."""
+        return self._filtered(fields, attributes).nested_select(*fields, **attributes)
+
+    def cte(self, name: str, *fields: t.Any, **attributes: t.Any) -> t.Any:
+        """See Set.cte."""
+        return self._filtered(fields, attributes).cte(name, *fields, **attributes)
 
 
 class AffectedSet(UpdateSet):

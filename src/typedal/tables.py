@@ -82,6 +82,38 @@ def reorder_fields(
     table._fields = t.cast(SQLCallableList, new_order)
 
 
+def alias_table(table: Table, alias: str) -> Table:
+    """
+    `table.with_alias(alias)`, with the common filter and tenant that `table` has now.
+
+    PyDAL keeps every alias until the next commit or rollback and returns that copy when the name is used again. For a
+    joined relationship that happens by itself, and the copy would still filter on the tenant it was made for.
+    """
+    aliased = table.with_alias(alias)
+    if aliased is table or aliased is vars(table._db).get(alias):
+        # not an alias but a table, which PyDAL returns when it has this name
+        return aliased
+
+    if getattr(aliased, "_typedal_source", table) is not table:
+        # made from a table that was defined again since
+        delattr(table._db._aliased_tables, alias)
+        aliased = table.with_alias(alias)
+    setattr(aliased, "_typedal_source", table)
+
+    tenant = table._db._request_tenant
+    if tenant in table.fields:
+        aliased[tenant].default = table[tenant].default
+
+    if common_filter := table._common_filter:
+        # the filter is written for the table itself, so make it about the alias:
+        names = {table._tablename: aliased}
+        aliased._common_filter = lambda query: _rewrite_tables(common_filter(query), names)
+    else:
+        aliased._common_filter = None
+
+    return aliased
+
+
 class TableMeta(type):
     """
     This metaclass contains functionality on table classes, that doesn't exist on its instances.
@@ -834,7 +866,7 @@ class TableMeta(type):
             http://web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#One-to-mt.Any-relation
         """
         table = self._ensure_table_defined()
-        return t.cast(t.Type[T_MetaInstance], table.with_alias(alias))
+        return t.cast(t.Type[T_MetaInstance], alias_table(table, alias))
 
     def unique_alias(self: t.Type[T_MetaInstance]) -> t.Type[T_MetaInstance]:
         """
@@ -1791,6 +1823,6 @@ TypedRow = TypedTable
 
 # note: at the bottom to prevent circular import issues:
 from .fields import TypedField, is_typed_field  # noqa: E402
-from .query_builder import QueryBuilder  # noqa: E402
+from .query_builder import QueryBuilder, _rewrite_tables  # noqa: E402
 from .relationships import Relationship, resolve_relationship_type  # noqa: E402
 from .serializers.typescript import TypedDictRegistry  # noqa: E402

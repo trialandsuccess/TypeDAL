@@ -35,6 +35,7 @@ from .helpers import (
     to_snake,
 )
 from .serializers.typescript import TypedDictRegistry
+from .set_types import is_raw_condition, set_for
 
 # noinspection PyUnusedImports
 from .types import CacheStatus, Expression, Field, Template, UpdateSet
@@ -599,8 +600,10 @@ class TypeDAL(_TypeDALBase):
 
     def where(self, query: T_Query | AnyDict | None = None, ignore_common_filters: bool | None = None) -> "UpdateSet":
         """Build a PyDAL Set with TypeDAL's affected-ID update callbacks."""
-        rows = super().where(query, ignore_common_filters=ignore_common_filters)
-        return UpdateSet(self, rows.query)
+        condition: t.Any = query
+        if not is_raw_condition(condition):
+            condition = super().where(query, ignore_common_filters=ignore_common_filters).query
+        return set_for(self, condition, ignore_common_filters)
 
     def __getitem__(self, key: str) -> "Table":
         """

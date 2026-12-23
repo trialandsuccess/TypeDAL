@@ -7,7 +7,10 @@ They patch only that adapter and its dialect, never PyDAL's global registrations
 import typing as t
 from decimal import Decimal, InvalidOperation
 
+from pydal.objects import Expression
+
 from .pydal_compat import BaseAdapter, SQLAdapter, SQLDialect
+from .set_types import as_query
 from .updates import install_update
 from .upsert import install_upsert
 
@@ -103,10 +106,28 @@ def install_json_guard(adapter: SQLAdapter) -> None:
     setattr(dialect, "_binary_cmp", guarded)
 
 
+def install_join_filter_guard(adapter: SQLAdapter) -> None:
+    """
+    Apply the common and tenant filters of a joined table, whatever its ON condition is.
+
+    PyDAL only does that when the condition is a Query, so a raw one (`sql_expression()`) is turned into one.
+    """
+    dialect = adapter.dialect
+    on = dialect.on
+
+    def guarded(first: t.Any, second: t.Any, query_env: dict[str, t.Any] | None = None) -> str:
+        if isinstance(second, (Expression, str)):
+            second = as_query(adapter.db, second)
+        return t.cast(str, on(first, second, query_env=query_env or {}))
+
+    setattr(dialect, "on", guarded)
+
+
 def install_extensions(adapter: BaseAdapter) -> None:
     """Install the guards and the upsert and affected-ID update extensions on `adapter`."""
     install_decimal_guard(adapter)
     if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
         install_json_guard(adapter)
+        install_join_filter_guard(adapter)
     install_upsert(adapter)
     install_update(adapter)
