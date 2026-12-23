@@ -715,3 +715,113 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
         db.rollback()
         JsonAccount.drop()
         db.commit()
+
+
+# --- saving joined records ---
+
+
+class OwnAssignment(TypedTable):
+    """A model that handles assignments itself."""
+
+    def __setattr__(self, key: str, value: t.Any) -> None:
+        super().__setattr__(key, value)
+
+
+@pytest.fixture(params=[TypedTable, OwnAssignment], ids=["plain", "own __setattr__"])
+def saving(dal_sql: TypeDAL, request: pytest.FixtureRequest) -> Iterator[tuple[t.Any, ...]]:
+    @dal_sql.define()
+    class SaveTag(TypedTable):
+        name: str
+        active: bool
+
+    @dal_sql.define()
+    class SavePost(request.param):
+        title: str
+        author: SaveTag | None
+        tags: list[SaveTag]
+        comments = relationship(list["SaveComment"], lambda post, comment: comment.post == post.id, join="left")
+
+    @dal_sql.define()
+    class SaveComment(TypedTable):
+        post: SavePost
+
+    for name, active in (("a", True), ("b", False), ("c", True)):
+        SaveTag.insert(name=name, active=active)
+    SavePost.insert(title="old", author=2, tags=[1, 2])
+    SaveComment.insert(post=1)
+
+    yield SavePost, SaveTag, SaveComment
+    dal_sql.rollback()
+    for model in (SaveComment, SavePost, SaveTag):
+        model.drop()
+    dal_sql.commit()
+
+
+def active_only(post: t.Any) -> t.Any:
+    """The post with its active author and tags; author 2 and tag 2 are left out."""
+    return post.join("author", "tags", method="left", condition_and=lambda _, tag: tag.active == True).first()
+
+
+def stored(post: t.Any) -> tuple[t.Any, ...]:
+    row = post(1)
+    return row.title, row.author, row.tags
+
+
+def test_saving_keeps_references_that_the_join_left_out(saving: tuple[t.Any, ...]) -> None:
+    post, tag, _ = saving
+    row = active_only(post)
+    assert row.author is None and [_.name for _ in row.tags] == ["a"]
+
+    row.update_record()
+    row.title = "new"
+    assert row.update_record() is row
+    assert stored(post) == ("new", 2, [1, 2])
+    assert row.author is None and [_.name for _ in row.tags] == ["a"]  # still what was joined
+
+    # and a reference that was found stays joined
+    row = post.join("author", "tags", method="left").first()
+    row.update_record(title="newer")
+    assert stored(post) == ("newer", 2, [1, 2])
+    assert row.author.name == "b" and [_.name for _ in row.tags] == ["a", "b"]
+
+
+def test_saving_changes_to_joined_references(saving: tuple[t.Any, ...]) -> None:
+    post, tag, _ = saving
+
+    def save(change: t.Callable[[t.Any], t.Any]) -> tuple[t.Any, t.Any]:
+        post(1).update_record(author=2, tags=[1, 2])
+        row = active_only(post)
+        change(row)
+        row.update_record()
+        row.update_record()
+        return stored(post)[1:]
+
+    assert save(lambda row: setattr(row, "author", tag(3))) == (3, [1, 2])
+    assert save(lambda row: setattr(row, "author", None)) == (None, [1, 2])
+    assert save(lambda row: setattr(row, "tags", [tag(3)])) == (2, [3])
+    # lists that are changed in place; tag 2 was not in the list, so it stays
+    assert save(lambda row: row.tags.append(tag(3))) == (2, [1, 2, 3])
+    assert save(lambda row: row.tags.clear()) == (2, [2])
+
+    post(1).update_record(tags=[1, 2])
+    row = post.join("tags", method="left").first()
+    row.tags.reverse()
+    row.update_record()
+    assert stored(post)[2] == [2, 1]
+
+    row = active_only(post)
+    assert row.update_record(author=3).author == 3
+    assert stored(post)[1] == 3
+
+
+def test_saving_a_nested_joined_record(saving: tuple[t.Any, ...]) -> None:
+    post, _, comment = saving
+    assert [_.id for _ in post.join("comments").first().comments] == [1]
+    row = comment.join("post.author").first().post
+    assert row.author.name == "b"
+    assert row._row.author == 2  # what saving writes
+    if post._db._dbname == "postgres":  # SQLite can't update through the alias of a join
+        row.title = "nested"
+        row.update_record()
+        assert stored(post) == ("nested", 2, [1, 2])
+        assert row.author.name == "b"

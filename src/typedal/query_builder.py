@@ -33,7 +33,7 @@ from .helpers import (
     throw,
 )
 from .pydal_compat import inline_sql
-from .tables import TableMeta, TypedTable, _TypedTable, alias_table
+from .tables import TableMeta, TypedTable, _TypedTable, alias_table, append_joined, attach_joined
 from .types import (
     AnyDict,
     CacheMetadata,
@@ -1663,7 +1663,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
                 # Setup all relationship defaults (once)
                 for col, relationship in self.relationships.items():
-                    records[main_id][col] = [] if relationship.multiple else None
+                    attach_joined(records[main_id], col, [] if relationship.multiple else None)
 
             # Process each top-level relationship
             for column, relation in self.relationships.items():
@@ -1748,9 +1748,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             # current_value = parent_record.get(column)
             # if not isinstance(current_value, list):
             #     setattr(parent_record, column, [])
-            parent_record[column].append(instance)
+            append_joined(parent_record, column, instance)
         else:
-            parent_record[column] = instance
+            attach_joined(parent_record, column, instance)
 
         return instance
 

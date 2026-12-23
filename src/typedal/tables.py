@@ -84,6 +84,57 @@ def reorder_fields(
     table._fields = t.cast(SQLCallableList, new_order)
 
 
+def attach_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """
+    Set the (initial) value of a joined relationship.
+
+    A relationship can have the name of a reference column. The row then keeps the stored id (or ids), because
+    `update_record()` writes that.
+    """
+    row = record.__dict__.get("_row") if isinstance(record, _TypedTable) else None
+    if row is None or name not in row.__dict__:
+        record[name] = value
+        return
+
+    stored = row.__dict__[name]
+    record[name] = value
+    row.__dict__[name] = stored
+    record.__dict__.setdefault("_joined", {})[name] = [] if isinstance(value, list) else None
+
+
+def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """Add a record to a joined relationship that holds a list, after `attach_joined`."""
+    record[name].append(value)
+    joined = record.__dict__.get("_joined")
+    if joined and joined.get(name) is not None:
+        joined[name].append(int(value))
+
+
+def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[int] | None]) -> None:
+    """
+    Copy changes made in place to a joined list (`post.tags.append(tag)`) to the ids in the row.
+
+    Ids that the join left out are not in that list, so they are kept.
+    """
+    for name, before in joined.items():
+        records, stored = record.__dict__.get(name), row.__dict__[name]
+        if before is None or records is stored or not isinstance(records, list):
+            # a single record, or a list that was replaced: assigning already updated the row
+            continue
+
+        ids = [int(related) for related in records]
+        if ids == before:
+            continue
+
+        left_out = {int(idx) for idx in stored or ()}.difference(before)
+        if left_out:
+            kept = [int(idx) for idx in stored if int(idx) in left_out or int(idx) in ids]
+            row.__dict__[name] = kept + [idx for idx in ids if idx not in kept]
+        else:
+            row.__dict__[name] = ids
+        joined[name] = ids
+
+
 def alias_table(table: Table, alias: str) -> Table:
     """
     `table.with_alias(alias)`, with the common filter and tenant that `table` has now.
@@ -1683,11 +1734,16 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
     def _update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:
         require_permission(getattr(self, "_permissions", None), "update")
         row = self._ensure_matching_row()
+        joined: dict[str, list[int] | None] = self.__dict__.get("_joined", {})
+        if not fields:
+            _store_changed_lists(self, row, joined)
         new_row = row.update_record(**fields)
         # only the data: the row also holds PyDAL's own update_record and delete_record, which would replace this
         # instance's methods and so skip its permissions
         data = dict(new_row).items()
-        self._update(**{key: val for key, val in data if not (callable(val) or isinstance(val, LazySet))})
+        data = [(key, val) for key, val in data if not (callable(val) or isinstance(val, LazySet))]
+        # joined records stay on the instance, unless this update replaced them
+        self._update(**{key: val for key, val in data if key in fields or key not in joined})
         return self
 
     def update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:  # pragma: no cover
