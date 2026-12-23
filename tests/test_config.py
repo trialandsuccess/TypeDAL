@@ -3,6 +3,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import traceback
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -10,9 +11,11 @@ from textwrap import dedent
 
 import pytest
 from contextlib_chdir import chdir
+from edwh_migrate import Config as MigrateConfig
 
 from src.typedal import TypeDAL, TypedField, TypedTable
 from src.typedal.config import (
+    TypeDALConfig,
     _load_dotenv,
     _load_toml,
     expand_env_vars_into_toml_values,
@@ -105,10 +108,12 @@ def test_converting(at_temp_dir):
 
 
 def test_typescript_output_from_toml(at_temp_dir):
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     typescript_output = "types/models.ts"
-    """))
+    """)
+    )
 
     config = load_config()
     assert config.typescript_output == "types/models.ts"
@@ -132,22 +137,26 @@ def test_async_workers_has_a_config_default_matching_the_constructor(at_temp_dir
     assert db._async_workers._max_workers == config.async_workers == 4
 
     # above the floor it follows `pool_size`:
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "postgres://user:pass@localhost:9631/postgres"
     pool_size = 10
-    """))
+    """)
+    )
 
     assert load_config().async_workers == 10
 
 
 def test_async_workers_from_pyproject(at_temp_dir):
     """A value in `[tool.typedal]` reaches the pool, exactly like `pool_size` does."""
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "sqlite:memory"
     async_workers = 7
-    """))
+    """)
+    )
 
     assert load_config().async_workers == 7
 
@@ -170,17 +179,82 @@ def test_async_workers_from_env(at_temp_dir, monkeypatch):
 
 def test_async_workers_kwarg_wins_from_the_config(at_temp_dir):
     """The keyword stays the last layer, as it is for every other setting."""
-    Path("pyproject.toml").write_text(dedent("""
+    Path("pyproject.toml").write_text(
+        dedent("""
     [tool.typedal]
     database = "sqlite:memory"
     async_workers = 7
-    """))
+    """)
+    )
 
     db = TypeDAL(attempts=1, async_workers=2)
 
     assert db._async_workers._max_workers == 2
     # via the config, like `pool_size` and `lazy_policy`, so the config is not left lying:
     assert db._config.async_workers == 2
+
+
+@pytest.fixture
+def clean_env(at_temp_dir, monkeypatch):
+    """Without the settings that the environment, or another test, contains."""
+    for name in list(os.environ):
+        if name.lower().removeprefix("typedal_") in TypeDALConfig.__annotations__:
+            monkeypatch.delenv(name)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("value", ["${unclosed", "$", "a$b"])
+def test_unrelated_environment_variables_are_ignored(clean_env, value):
+    clean_env.setenv("UNRELATED", value)
+    config = load_config()
+
+    assert config.database == "sqlite:memory"
+    assert "unrelated" not in vars(config)
+    TypeDAL("sqlite:memory", attempts=1).close()
+
+
+@pytest.mark.parametrize(
+    ("toml", "env"),
+    [
+        ("", {"POOL_SIZE": "many"}),
+        ("pool_size = 'many'", {}),
+        ("database = 'sqlite://${unclosed'", {}),
+        ("tables = 5", {"OTHER": "${unclosed"}),
+    ],
+)
+def test_configuration_errors_do_not_show_the_environment(clean_env, toml, env):
+    Path("pyproject.toml").write_text(f"[tool.typedal]\nfolder = 'x'\n{toml}")
+    clean_env.setenv("UNRELATED", "unrelated-value")
+    for name, value in env.items():
+        clean_env.setenv(name, value)
+
+    with pytest.raises(Exception) as caught:
+        load_config()
+
+    assert "unrelated-value" not in "".join(traceback.format_exception(caught.value))
+    error: BaseException | None = caught.value
+    while error:  # chained exceptions included
+        assert "unrelated-value" not in f"{error!r} {error} {error.args} {vars(error)}"
+        error = error.__cause__ or error.__context__
+
+
+def test_dollar_signs_in_environment_values_are_kept(clean_env):
+    uri = "postgres://app:pa$word${x:y}@localhost/app"
+    clean_env.setenv("TYPEDAL_DATABASE", uri)
+    config = load_config()
+    assert config.database == uri
+    MigrateConfig.clear()  # it is a singleton
+    assert config.to_migrate().migrate_uri == uri
+    MigrateConfig.clear()
+
+    # but pyproject.toml can use variables, whose values are not expanded again
+    clean_env.delenv("TYPEDAL_DATABASE")
+    clean_env.setenv("DB_PASSWORD", "pa$word")
+    Path("pyproject.toml").write_text(
+        """[tool.typedal]\ndatabase = 'postgres://app:${DB_PASSWORD:none}@localhost/app'"""
+    )
+    assert load_config().database == "postgres://app:pa$word@localhost/app"
+    assert load_config(_use_env=False).database == "postgres://app:none@localhost/app"
 
 
 def test_expand_env_vars():

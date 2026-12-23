@@ -180,6 +180,7 @@ DB_PASSWORD="secretpassword"
 ```
 
 Use `${VAR:default}` syntax. If `VAR` is not set, `default` is used.
+This only applies to `pyproject.toml`: a `$` in the value of an environment variable is used as it is.
 
 ## TypeDAL() Constructor Options
 

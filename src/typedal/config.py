@@ -98,7 +98,8 @@ class TypeDALConfig(TypedConfig):
                 "input": self.input,
                 "output": self.output,
                 "pyproject": self.pyproject,
-            }
+            },
+            use_env="no",
         )
 
     def to_migrate(self) -> "MigrateConfig":
@@ -127,7 +128,8 @@ class TypeDALConfig(TypedConfig):
                 "schema": self.schema,
                 "db_folder": self.folder,
                 "migrations_file": self.output,
-            }
+            },
+            use_env="no",
         )
 
 
@@ -268,13 +270,16 @@ def load_config(
     toml_path, toml = _load_toml(_use_pyproject)
     _dotenv_path, dotenv = _load_dotenv(_use_env)
 
-    expand_env_vars_into_toml_values(toml, dotenv)
+    # an empty environment (use_env=False) would skip the defaults in `${VAR:default}` too:
+    expand_env_vars_into_toml_values(toml, dotenv or {"typedal": ""})
 
     connection_name = connection_name or dotenv.get("connection", "") or toml.get("default", "")
     connection: AnyDict = (toml.get(connection_name) if connection_name else toml) or {}
 
     combined = connection | dotenv | fallback
     combined = {k.replace("-", "_"): v for k, v in combined.items()}
+    # the environment holds much more than settings, which must not end up in an error message:
+    combined = {k: v for k, v in combined.items() if k in TypeDALConfig.__annotations__}
 
     combined["pyproject"] = toml_path
     combined["connection"] = connection_name
@@ -285,4 +290,5 @@ def load_config(
     for prop in TypeDALConfig.__annotations__:
         transform(combined, prop)
 
-    return TypeDALConfig.load(combined, convert_types=True)
+    # use_env="no": variables are only filled in for pyproject.toml, which is done above
+    return TypeDALConfig.load(combined, convert_types=True, use_env="no")
