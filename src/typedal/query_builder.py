@@ -1324,52 +1324,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         return joins
 
-    def _selectable_orderby_fields(self, orderby: OrderBy | t.Iterable[OrderBy] | None) -> list[OrderBy]:
-        """Extract expressions that must be selected for a DISTINCT order by."""
-        if not orderby:
-            return []
-
-        if isinstance(orderby, (list, tuple, set)):
-            return [field for item in orderby for field in self._selectable_orderby_fields(item)]
-
-        if isinstance(orderby, str):
-            expression = orderby.rstrip()
-            for nulls_order in (" NULLS FIRST", " NULLS LAST"):
-                if expression.upper().endswith(nulls_order):
-                    expression = expression[: -len(nulls_order)].rstrip()
-                    break
-
-            expression_without_direction, _, direction = expression.rpartition(" ")
-            return [expression_without_direction if direction.upper() in {"ASC", "DESC"} else orderby]
-
-        if isinstance(orderby, Field):
-            return [orderby]
-
-        fields = []
-        first = getattr(orderby, "first", None)
-        second = getattr(orderby, "second", None)
-
-        if first is not None:  # pragma: no branch - an orderby expression with a second part has a first
-            fields.extend(self._selectable_orderby_fields(first))
-        if second is not None:
-            fields.extend(self._selectable_orderby_fields(second))
-
-        return fields
-
     def _select_distinct_ids_with_orderby_fields(self, query: Query, select_kwargs: SelectKwargs) -> str:
         db = self._get_db()
         model = self.model
         id_field = t.cast(TypedField[int], model.id)
-
-        # named, because a joined table's id can be among the orderby fields too:
-        select_args: list[OrderBy] = [t.cast(OrderBy, id_field.with_alias("typedal_paginate_id"))]
-        seen = {str(model.id)}
-
-        for field in self._selectable_orderby_fields(select_kwargs.get("orderby")):
-            key = str(field)
-            if key not in seen:
-                select_args.append(field)
-                seen.add(key)
 
         kwargs = select_kwargs.copy()
         limitby = kwargs.pop("limitby", None)
@@ -1378,9 +1336,11 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         sql_orderby = ", ".join(db._adapter.expand(field) for field in ordering)
         # Rank joined rows before reducing them to one entry per root. The first
         # occurrence in the requested ordering determines each root's page.
-        select_args.append(f"ROW_NUMBER() OVER (ORDER BY {sql_orderby}) AS typedal_paginate_position")
+        # The orderby fields are not selected themselves: PyDAL treats every selected string as raw SQL, so a value
+        # in an orderby expression (`~(Author.name == value)`) must only end up in the ORDER BY, which escapes it.
+        position = f"ROW_NUMBER() OVER (ORDER BY {sql_orderby}) AS typedal_paginate_position"
         kwargs["distinct"] = False
-        ids = db(query)._select(*select_args, **kwargs).rstrip(";")
+        ids = db(query)._select(id_field.with_alias("typedal_paginate_id"), position, **kwargs).rstrip(";")
         dialect = db._adapter.dialect
         id_column = dialect.quote("typedal_paginate_id")
         position_column = dialect.quote("typedal_paginate_position")
