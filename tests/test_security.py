@@ -2,6 +2,7 @@
 Values are escaped, cached results belong to one context, and permissions, tenants and common filters apply everywhere.
 """
 
+import io
 import typing as t
 from collections.abc import Iterator
 from pathlib import Path
@@ -259,6 +260,259 @@ def test_memoize_keeps_arguments_apart(cached_db: TypeDAL) -> None:
     for expected in ("fresh", "cached"):
         for args, kwargs in calls:
             assert cached_db.memoize(_texts, *args, **kwargs) == (_texts(*args, **kwargs), expected)
+
+
+# --- permissions ---
+
+
+def test_update_record_keeps_the_instance_methods(dal_sqlite: TypeDAL) -> None:
+    @dal_sqlite.define(permissions={"delete": False})
+    class KeepsRows(TypedTable):
+        title: str
+
+    row = KeepsRows.insert(title="v1")
+    for title in ("v2", "v3"):
+        assert row.update_record(title=title) is row
+        assert row.title == row["title"] == KeepsRows(row.id).title == title
+
+    row.title = "v4"
+    assert row.update_record().title == KeepsRows(row.id).title == "v4"
+
+    with pytest.raises(PermissionError, match="delete"):
+        row.delete_record()
+    with pytest.raises(PermissionError, match="delete"):
+        KeepsRows.update(KeepsRows.id == row.id, title="v5").delete_record()
+    assert KeepsRows.count() == 1
+
+
+def test_delete_record_empties_an_updated_instance(dal_sqlite: TypeDAL) -> None:
+    @dal_sqlite.define()
+    class Emptied(TypedTable):
+        title: str
+
+    row = Emptied.insert(title="v1").update_record(title="v2")
+
+    assert row.delete_record() == 1
+    assert not row
+
+
+def test_denied_permissions_hold_for_every_write(dal_sqlite: TypeDAL) -> None:
+    @dal_sqlite.define(permissions={"update": False, "delete": False})
+    class Ledger(TypedTable):
+        amount: int
+
+    class LedgerView(TypedTable):
+        amount: int
+
+    class LedgerInstance(TypedTable):
+        amount: int
+
+    row = Ledger.insert(amount=100)
+    writes: dict[str, list[t.Callable[[], t.Any]]] = {
+        "update": [
+            lambda: Ledger.update_or_insert(Ledger.id == 1, amount=0),
+            lambda: Ledger.update_or_insert({"id": 1}, amount=0),
+            lambda: Ledger.where(id=1).collect().update(amount=0),
+            lambda: Ledger.where(id=1).paginate(limit=1).update(amount=0),
+            lambda: Ledger.where(id=1).collect_into(LedgerView).update(amount=0),
+            lambda: Ledger.where(id=1).collect_into(LedgerInstance).first().update_record(amount=0),
+            lambda: row.update_record(amount=0),
+        ],
+        "delete": [
+            lambda: Ledger.where(id=1).collect().delete(),
+            lambda: Ledger.where(id=1).collect_into(LedgerInstance).first().delete_record(),
+            lambda: Ledger.truncate(),
+            lambda: Ledger.import_from_csv_file(io.StringIO("amount\n1\n"), restore=True),
+        ],
+    }
+    for permission, functions in writes.items():
+        for write in functions:
+            with pytest.raises(PermissionError, match=f"{permission} is not allowed"):
+                write()
+
+    assert dal_sqlite.executesql("SELECT amount FROM ledger") == [(100,)]
+
+    # inserting is still allowed:
+    Ledger.update_or_insert(Ledger.id == 2, amount=200)
+    Ledger.import_from_csv_file(io.StringIO("amount\n300\n"))
+    assert Ledger.orderby(Ledger.id).column(Ledger.amount) == [100, 200, 300]
+
+
+def test_csv_import_permissions(dal_sqlite: TypeDAL) -> None:
+    @dal_sqlite.define(permissions={"insert": False})
+    class NoInsert(TypedTable):
+        uuid: str
+
+    @dal_sqlite.define(permissions={"update": False})
+    class NoUpdate(TypedTable):
+        name: str
+        uuid: str
+
+    NoUpdate.insert(name="original", uuid="a")
+    data = "name,uuid\nchanged,a\n"
+
+    with pytest.raises(PermissionError, match="insert"):
+        NoInsert.import_from_csv_file(io.StringIO("uuid\na\n"))
+    # a row with a known `unique` value is an update:
+    with pytest.raises(PermissionError, match="update"):
+        NoUpdate.import_from_csv_file(io.StringIO(data))
+    assert [row.name for row in NoUpdate.all()] == ["original"]
+
+    # new rows are no updates
+    NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,b\n"))
+    NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,c\n"), transform=lambda line: line | {"name": "own"})
+    NoUpdate.import_from_csv_file(io.StringIO(data), unique="")
+    assert [row.name for row in NoUpdate.all()] == ["original", "new", "own", "changed"]
+
+
+def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
+    class Shared(TypedTable):
+        amount: int
+
+    shared_name = {"__annotations__": {"amount": int}, "__module__": __name__}
+    restricted = type("Shared", (TypedTable,), shared_name)
+
+    class SharedView(TypedTable):
+        amount: int
+
+    first = TypeDAL("sqlite:memory", folder=str(tmp_path / "a"), enable_typedal_caching=False)
+    second = TypeDAL(f"sqlite://{tmp_path / 'b.db'}", folder=str(tmp_path / "b"), enable_typedal_caching=False)
+    first.define(Shared)
+    second.define(restricted, permissions={"update": False, "delete": False})
+    for model in (Shared, restricted):
+        model.insert(amount=1)
+
+    assert Shared.where(id=1).collect_into(SharedView).first().update_record(amount=2).amount == 2
+    # the same target for a table with the same name, on another database:
+    allowed = Shared.where(id=1).collect_into(SharedView).first()
+    denied = restricted.where(id=1).collect_into(SharedView).first()
+    seen = []
+
+    def init(row: t.Any, _: t.Any) -> None:
+        with pytest.raises(PermissionError):
+            row.update_record(amount=3)
+        seen.append(row.id)
+
+    restricted.where(id=1).collect_into(SharedView, init=init)
+    assert seen == [1]
+    for _ in range(2):
+        for write in (lambda: denied.update_record(amount=3), denied.delete_record):
+            with pytest.raises(PermissionError):
+                write()
+        # the instances don't influence each other, in whatever order they are made:
+        assert allowed.update_record(amount=4).amount == Shared(1).amount == 4
+        allowed = Shared.where(id=1).collect_into(SharedView).first()
+    # a target that is a model itself, on the other database
+    with pytest.raises(PermissionError):
+        restricted.where(id=1).collect_into(Shared).first().update_record(amount=3)
+    assert Shared._db is SharedView._db is first and restricted(1).amount == 1
+
+    # a target can't move to another table
+    class Unshared(TypedTable):
+        amount: int
+
+    first.define(Unshared)
+    with pytest.raises(ValueError, match="must be bound to table"):
+        Unshared.collect_into(SharedView)
+
+    # a table that is defined again with other permissions:
+    first.define(Shared, redefine=True, migrate=False, permissions={"update": False})
+    with pytest.raises(PermissionError):
+        Shared.where(id=1).collect_into(SharedView).first().update_record(amount=5)
+    with pytest.raises(PermissionError):
+        SharedView.where(id=1).update(amount=5)
+    assert allowed.update_record(amount=6).amount == 6  # made before that
+    second.close()
+    first.close()
+
+
+@pytest.fixture
+def salaries(dal_sqlite: TypeDAL) -> tuple[t.Any, t.Any]:
+    @dal_sqlite.define(permissions={"read": False})
+    class Salary(TypedTable):
+        amount: int
+        person: int
+
+    @dal_sqlite.define()
+    class Person(TypedTable):
+        name: str
+        salary = relationship(Salary, lambda person, salary: salary.person == person.id, join="left", lazy="allow")
+        lazy_salary = relationship(
+            Salary, lambda person, salary: salary.person == person.id, join="left", lazy="tolerate"
+        )
+        salary_on = relationship(
+            list[Salary], on=lambda person, salary: [salary.on(salary.person == person.id)], explicit=True
+        )
+
+    Person.insert(name="ann")
+    dal_sqlite.executesql("INSERT INTO salary(id, amount, person) VALUES (1, 5000, 1)")
+    return Person, Salary
+
+
+READS: dict[str, t.Callable[[t.Any, t.Any], t.Any]] = {
+    "id": lambda person, salary: salary(1),
+    "query": lambda person, salary: salary(salary.id == 1),
+    "filters": lambda person, salary: salary(amount=5000),
+    "item": lambda person, salary: salary[1],
+    "key": lambda person, salary: salary[{"id": 1}],
+    "collect": lambda person, salary: salary.collect(),
+    "left join": lambda person, salary: person.join("salary").collect(),
+    "inner join": lambda person, salary: person.join("salary", method="inner").first(),
+    "on join": lambda person, salary: person.join("salary_on").paginate(limit=1),
+    "join execute": lambda person, salary: person.join("salary").execute(),
+    "join everything": lambda person, salary: person.join().collect(),
+    "count joined": lambda person, salary: person.join("salary", method="inner").count(),
+    "count filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).count(),
+    "exists filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).exists(),
+    "lazy allow": lambda person, salary: person(1).salary,
+    "lazy tolerate": lambda person, salary: person(1).lazy_salary,
+    "select": lambda person, salary: person.where(salary.person == person.id).select(salary.ALL).execute(),
+    "select by name": lambda person, salary: person.where(salary.person == person.id).select("salary.amount").execute(),
+    "orderby": lambda person, salary: person.where(salary.person == person.id).orderby(salary.amount).collect(),
+    "select left": lambda person, salary: person.select(left=salary.on(salary.person == person.id)).execute(),
+    "cross join": lambda person, salary: person.cross_join(salary).collect(),
+    "subquery": lambda person, salary: person.where(person.id.belongs(salary.select(salary.person))).collect(),
+    "rows join": lambda person, salary: person.collect().join(salary.person),
+    "cached": lambda person, salary: person.join("salary").cache().collect(),
+    "upsert": lambda person, salary: salary.upsert({"amount": 5000}),
+}
+
+
+@pytest.mark.filterwarnings("ignore:Lazy loading")
+@pytest.mark.parametrize("read", READS.values(), ids=READS.keys())
+def test_denied_read_holds_for_every_read(salaries: tuple[t.Any, t.Any], read: t.Callable[..., t.Any]) -> None:
+    with pytest.raises(PermissionError, match="read is not allowed"):
+        read(*salaries)
+
+
+def test_unreadable_tables_can_be_written(salaries: tuple[t.Any, t.Any]) -> None:
+    person, salary = salaries
+
+    # the methods that return the row they write keep doing so
+    row = salary.insert(amount=1, person=2)
+    assert row.update_record(amount=2).amount == 2
+    assert salary.update(salary.id == row.id, amount=3).amount == 3
+    assert salary.update_or_insert({"id": row.id}, amount=4).amount == 4
+    assert salary.validate_and_update(salary.id == row.id, amount=5)[0].amount == 5
+    assert salary.validate_and_insert(amount=6, person=3)[0].amount == 6
+    assert salary.upsert({"person": 2}, amount=7).amount == 7
+    assert salary.update(salary.id == 100, amount=8) is None
+    assert salary.update(row, amount=9).amount == 9  # an instance that is already loaded
+    assert row.delete_record() == 1
+
+    # other tables, and queries that leave the unreadable one out
+    assert person(1).name == person[1].name == "ann"
+    assert person.join("salary").count() == person.count() == 1
+
+
+def test_a_cached_join_needs_permission_too(cached_db: TypeDAL) -> None:
+    builder = CachedDoc.join("notes").cache()
+    assert builder.collect().metadata["cache"]["status"] == "fresh"
+    assert builder.collect().metadata["cache"]["status"] == "cached"
+
+    CachedNote._permissions = {"read": False}
+    with pytest.raises(PermissionError, match="read"):
+        CachedDoc.join("notes").cache().collect()
 
 
 # --- tenants and common filters ---

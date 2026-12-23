@@ -16,6 +16,7 @@ from collections import defaultdict
 
 from pydal.helpers.classes import SQLALL
 from pydal.helpers.methods import use_common_filters
+from pydal.helpers.regex import REGEX_TABLE_DOT_FIELD
 
 from .asynchronous import run_async
 from .constants import DEFAULT_JOIN_OPTION, JOIN_OPTIONS
@@ -151,6 +152,22 @@ def _walk_tables(node: object, tables: set[str], parents: dict[str, str]) -> set
     return found
 
 
+def _tables_in(node: object, db: TypeDAL) -> t.Iterator[Table]:
+    """Every table that a query, a selected field or an option of a select refers to."""
+    if isinstance(node, (list, tuple, set)):
+        for item in node:
+            yield from _tables_in(item, db)
+    elif isinstance(node, Table):
+        yield node
+    elif isinstance(node, (SQLALL, Field)):
+        yield t.cast(Table, node._table)
+    elif isinstance(node, (Expression, Query)):
+        yield from _tables_in(node.first, db)
+        yield from _tables_in(node.second, db)
+    elif isinstance(node, str) and (match := REGEX_TABLE_DOT_FIELD.match(node)) and match[1] in db.tables:
+        yield db[match[1]]
+
+
 def _join_alias(key: str, relation: Relationship[t.Any]) -> str:
     """The alias a relationship's table is joined under; normalize_table_keys strips the suffix from result rows."""
     return f"{key}_{hash(relation)}"
@@ -264,7 +281,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         cte_collector: t.Any = None,  # noqa ARG002 - inherit from Select
     ) -> tuple[list[t.Any], str]:
         """Provide pyDAL's Select protocol without changing QueryBuilder rendering."""
-        return [], self.to_sql()
+        # used as a subquery, which can reveal rows as well
+        query, select_args, select_kwargs = self._before_query({}, add_id=False)
+        self._require_read(query, select_args, *select_kwargs.values())
+        return [], str(self._get_db()(query)._select(*select_args, **select_kwargs))
 
     def __init__(
         self,
@@ -295,6 +315,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         self._permissions = merge_permissions(getattr(model, "_permissions", None), permissions)
         self.cross_joins = cross_joins or []
         self.deferred_queries = deferred_queries or []
+
+    def _require_read(self, *parts: t.Any) -> None:
+        """Require the read permission of this builder and of every (joined) table in these parts of its select."""
+        require_permission(self._permissions, "read")
+        for table in _tables_in(parts, self._get_db()):
+            # see TableMeta.__setattr__: the permissions of a model are on its table too, and an alias copies them
+            require_permission(getattr(table, "_permissions", None), "read")
 
     def _ensure_table_defined(self) -> Table:
         model = self.model
@@ -1125,6 +1152,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         metadata: Metadata = self.metadata.copy()
 
         query, select_args, select_kwargs = self._before_query(metadata, add_id=add_id)
+        self._require_read(query, select_args, *select_kwargs.values())
 
         for fn_before in db._before_execute:
             fn_before(self)
@@ -1164,14 +1192,26 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         metadata: Metadata = self.metadata.copy()
 
+        # before looking in the cache, which can hold rows that may not be read here:
+        built: Metadata = {}
+        query, select_args, select_kwargs = self._before_query(built, add_id=add_id)
+        self._require_read(query, select_args, *select_kwargs.values())
+
         if metadata.get("cache", {}).get("enabled"):
             if _init:
                 # what `init` does to an instance can't be part of the key and isn't fully stored, so don't cache:
                 metadata["cache"] = metadata["cache"] | {"enabled": False}
             elif result := self._collect_cached(metadata, into):
+                self._restrict_instances(result, into)
                 return result
 
-        query, select_args, select_kwargs = self._before_query(metadata, add_id=add_id)
+        metadata |= built
+
+        if (init := _init) and into is not self.model:
+
+            def _init(instance: _TypedTable, row: Row) -> None:
+                self._restrict_instances([instance], into)
+                init(instance, row)
 
         window_size = metadata.get("window_size", None)
         is_iterating = metadata.get("iterating", False)
@@ -1210,6 +1250,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             # if that's not the case, return default behavior again
             typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
 
+        self._restrict_instances(typed_rows, into)
+
         for fn_after in db._after_collect:
             fn_after(self, typed_rows, rows)
 
@@ -1240,8 +1282,22 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         source = self.model._ensure_table_defined()
 
+        db = self._get_db()
+
         if not getattr(into, "_table", None):
-            into.__set_internals__(db=self._get_db(), table=source, relationships={})
+            # instances of `into` write to the same table, so its permissions apply to them too:
+            permissions = getattr(self.model, "_permissions", None)
+            into.__set_internals__(db=db, table=source, relationships={}, permissions=permissions)
+        elif (
+            into._db is db
+            and into._table is not source
+            and str(into._table) == str(source)
+            and into not in db._class_map.values()
+        ):
+            # bound by an earlier collect_into, and the source was defined again since.
+            # (not via TableMeta.__setattr__, which would change the old table)
+            type.__setattr__(into, "_permissions", merge_permissions(self.model._permissions))
+            type.__setattr__(into, "_table", source)
 
         target = into._ensure_table_defined()
 
@@ -1251,6 +1307,21 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         raise ValueError(
             f"collect_into target '{into.__name__}' must be bound to table '{source}', got '{target}'",
         )
+
+    def _restrict_instances(self, instances: t.Iterable[_TypedTable], into: t.Type[_TypedTable]) -> None:
+        """
+        Give the instances of a collect_into target the permissions of the table they come from.
+
+        The permissions of the target class don't have to match: it can be used for the same table on several databases.
+        """
+        if into is self.model:
+            return
+        permissions = merge_permissions(self.model._permissions)
+        if into in into._ensure_db()._class_map.values():
+            # a model with permissions of its own
+            permissions = merge_permissions(permissions, into._permissions)
+        for instance in instances:
+            instance.__dict__["_permissions"] = permissions
 
     def _collect_into_default_fields(self, into: t.Type[_TypedTable]) -> list[t.Any]:
         source = self.model._ensure_table_defined()
@@ -1788,12 +1859,14 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             query &= table.id > 0
 
         if left_joins := self._count_left_joins(resolved.joined, query, distinct):
+            self._require_read(query, distinct, left_joins, self._build_inner_joins())
             return self._count_sql_with_left_joins(db, query, distinct, left_joins, resolved.joined), distinct
 
         conditions: list[QueryLike] = [join.second for join in self._build_inner_joins()]
         if distinct and include_left_for_distinct:
             conditions += self._left_join_conditions()
 
+        self._require_read(query, distinct, conditions)
         self._validate_joins(query, conditions, [self.model.id], {}, resolved.joined)
         for condition in conditions:
             query &= condition

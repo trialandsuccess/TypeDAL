@@ -16,6 +16,7 @@ import uuid
 import pydal
 from pydal._globals import DEFAULT
 from pydal.helpers.classes import SQLALL, SQLCallableList
+from pydal.objects import LazySet
 
 from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
@@ -46,6 +47,7 @@ from .types import (
     UpsertHookPolicy,
     UpsertKey,
     merge_permissions,
+    permission_allowed,
     require_permission,
 )
 from .upsert import HookRegistration, check_before_hooks, execute_upsert, register_before_hook, validate_upsert
@@ -238,6 +240,9 @@ class TableMeta(type):
         Allow dict notation to get a column of this table (-> Field instance).
         """
         table = self._ensure_table_defined()
+        if str(item).isdigit() or isinstance(item, dict):
+            # PyDAL looks up a row for these
+            require_permission(self._permissions, "read")
         return table[item]
 
     def __str__(self) -> str:
@@ -254,6 +259,15 @@ class TableMeta(type):
         Create a model instance from a pydal row.
         """
         return self(row)
+
+    def _find(self: t.Type[T_MetaInstance], row_or_id: t.Any) -> T_MetaInstance | None:
+        """
+        Load an instance without requiring the read permission, for methods that return the row they write.
+        """
+        if row_or_id is None or isinstance(row_or_id, (Row, TypedTable)):
+            return self(row_or_id)
+        row = self._ensure_table_defined()(row_or_id)
+        return self(row) if row else None
 
     def all(self: t.Type[T_MetaInstance]) -> "TypedRows[T_MetaInstance]":
         """
@@ -288,7 +302,7 @@ class TableMeta(type):
 
         result = table.insert(**fields)
         # it already is an int but mypy doesn't understand that
-        return self(result)
+        return t.cast(T_MetaInstance, self._find(result))
 
     def _insert(self, **fields: t.Any) -> str:
         table = self._ensure_table_defined()
@@ -327,6 +341,7 @@ class TableMeta(type):
         if not record:
             return self.insert(**values)
 
+        require_permission(self._permissions, "update")
         record.update_record(**values)
         return self(record)
 
@@ -360,7 +375,11 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         require_permission(self._permissions, "update")
         key = validate_upsert(table, key, values, self.__name__)
-        return self(execute_upsert(table, key, values).row)
+        result = execute_upsert(table, key, values)
+        if result.outcome == "unchanged":
+            # nothing was written, so this only read an existing row
+            require_permission(self._permissions, "read")
+        return self(result.row)
 
     def validate_and_insert(
         self: t.Type[T_MetaInstance],
@@ -375,7 +394,7 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         result = table.validate_and_insert(**fields)
         if row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:
             return None, result.get("errors")
 
@@ -397,7 +416,7 @@ class TableMeta(type):
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -425,7 +444,7 @@ class TableMeta(type):
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -783,6 +802,7 @@ class TableMeta(type):
         Remove all data and reset index.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "delete")
         table.truncate(mode)
 
     def drop(self, mode: str = "") -> None:
@@ -828,6 +848,13 @@ class TableMeta(type):
         Load a csv file into the database.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "insert")
+        if unique in table.fields and not permission_allowed(self._permissions, "update"):
+            transform = self._refuse_csv_updates(table, unique, transform)
+        if restore:
+            # existing rows are truncated first
+            require_permission(self._permissions, "delete")
+
         table.import_from_csv_file(
             csvfile,
             id_map=id_map,
@@ -843,6 +870,18 @@ class TableMeta(type):
             restore=restore,
             **kwargs,
         )
+
+    def _refuse_csv_updates(
+        self, table: Table, unique: str, transform: t.Callable[[AnyDict], AnyDict] | None
+    ) -> t.Callable[[AnyDict], AnyDict]:
+        """Extend a csv `transform` to refuse lines PyDAL would update: those with an existing `unique` value."""
+
+        def checked(line: AnyDict) -> AnyDict:
+            if unique in line and table._db(table[unique] == line[unique]).count():
+                require_permission(self._permissions, "update")
+            return transform(line) if transform else line
+
+        return checked
 
     def on(self, query: QueryLike) -> Expression:
         """
@@ -1291,8 +1330,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         elif isinstance(row_or_id, Row):
             row = row_or_id
         elif row_or_id is not None:
+            require_permission(cls._permissions, "read")
             row = table(row_or_id, **filters)
         elif filters:
+            require_permission(cls._permissions, "read")
             row = table(**filters)
         else:
             # dummy object
@@ -1627,7 +1668,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable.update(MyTable.id == 1, name="NewName") -> MyTable
         """
         # todo: update multiple?
-        if record := cls(query):
+        if record := cls._find(query):
             return record.update_record(**fields)
         else:
             return None
@@ -1643,7 +1684,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         require_permission(getattr(self, "_permissions", None), "update")
         row = self._ensure_matching_row()
         new_row = row.update_record(**fields)
-        self._update(**new_row)
+        # only the data: the row also holds PyDAL's own update_record and delete_record, which would replace this
+        # instance's methods and so skip its permissions
+        data = dict(new_row).items()
+        self._update(**{key: val for key, val in data if not (callable(val) or isinstance(val, LazySet))})
         return self
 
     def update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:  # pragma: no cover

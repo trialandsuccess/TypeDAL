@@ -303,6 +303,9 @@ class Relationship[To_Type]:
                 )
 
             return builder.first()[self.name]  # type: ignore
+        except PermissionError:
+            # not a failure to hide behind an empty value: the related table may not be read
+            raise
         except Exception as e:  # pragma: no cover
             warnings.warn(
                 f"Failed to lazy load relationship '{self.name}': {e}",
