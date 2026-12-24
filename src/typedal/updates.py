@@ -9,7 +9,7 @@ from pydal.helpers._internals import Dispatcher
 
 from .pydal_compat import BaseAdapter, PostgresDialect, SQLAdapter, SQLDialect, SQLiteDialect, bound_parameters
 from .set_types import UpdateResult, ids_query, key_fields, key_value
-from .types import Field, Query, Row, Rows, Table
+from .types import Field, PrimaryKey, Query, Row, Rows, Table
 
 update_dialects = Dispatcher("update returning dialect")
 
@@ -111,7 +111,7 @@ def _update_with_ids(
             if not hasattr(table, "_on_update_error"):
                 raise
             return UpdateResult(t.cast(t.Callable[..., int], table._on_update_error)(table, query, fields, error), [])
-        ids = [key_value(keys, row) for row in returned]
+        ids: list[PrimaryKey] = [row[0] for row in returned] if len(keys) == 1 else [tuple(row) for row in returned]
         return UpdateResult(len(ids), ids)
 
     # Without RETURNING: lock the matching rows where the backend can (MySQL), then restrict the

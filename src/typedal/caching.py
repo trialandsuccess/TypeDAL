@@ -9,8 +9,12 @@ import json
 import typing as t
 
 import dill
+from pydal.helpers.methods import delete_uploaded_files
+from pydal.objects import LazySet
 
 from .fields import TypedField
+from .helpers import first_column, plain_rows
+from .pydal_compat import SQLAdapter, from_pydal
 from .rows import TypedRows
 from .tables import TypedTable
 from .types import CacheStatus, Field, Query, Rows, Set
@@ -195,6 +199,49 @@ def _determine_dependencies(instance: TypedRows[t.Any], rows: Rows, depends_on: 
     return _get_dependency_ids(rows, dependency_keys)
 
 
+def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
+    adapter = db._adapter
+    if not isinstance(adapter, SQLAdapter) or not from_pydal(type(adapter)):
+        return None
+
+    cache, dependency = cache_models(db)
+    cache_table = cache._ensure_table_defined()
+    dep_table = dependency._ensure_table_defined()
+    if (
+        any(t_._common_filter is not None or db._request_tenant in t_.fields for t_ in (cache_table, dep_table))
+        or any(hook is not delete_uploaded_files for hook in cache_table._before_delete)
+        or cache_table._after_delete
+    ):
+        # Fall back when cache tables have filters or delete hooks.
+        return None
+
+    from .core import TypeDAL
+
+    remember = type(db).where is TypeDAL.where
+    known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
+    if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
+        return found[2]
+
+    # Don't cache probe SQL when a subclass overrides `where`.
+    related = db.where(dep_table.table == table)._select(dep_table.entry)
+    sql = str(
+        db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
+    )
+    if remember:
+        known[table] = (cache_table, dep_table, sql)
+    return sql
+
+
+def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:
+    """Return True if any cache entry might depend on `table`."""
+    sql = _dependency_probe_sql(db, table)
+    if sql is None:
+        return True
+    adapter = db._adapter
+    adapter.execute(sql)
+    return bool(adapter.fetchall())
+
+
 def remove_cache(db: "TypeDAL", idx: int | t.Iterable[int], table: str) -> None:
     """
     Remove any cache entries that are dependant on one or multiple indices of a table.
@@ -202,6 +249,11 @@ def remove_cache(db: "TypeDAL", idx: int | t.Iterable[int], table: str) -> None:
     if not isinstance(idx, t.Iterable):
         idx = [idx]
 
+    if has_cache_dependencies(db, table):
+        _remove_cache_entries(db, idx, table)
+
+
+def _remove_cache_entries(db: "TypeDAL", idx: t.Iterable[int], table: str) -> None:
     cache, dependency = cache_models(db)
     related = dependency.where(table=table).where(lambda row: row.idx.belongs(idx)).select("entry").to_sql()
 
@@ -217,6 +269,9 @@ def remove_cache_for_table(db: "TypeDAL", table: str | type[TypedTable]) -> None
     """
     if not isinstance(table, str):
         table = str(table._table)
+
+    if not has_cache_dependencies(db, table):
+        return
 
     cache, dependency = cache_models(db)
     related = dependency.where(table=table).select("entry").to_sql()
@@ -249,8 +304,12 @@ def _remove_cache(db: "TypeDAL", s: Set, tablename: str) -> None:
     """
     Used as the table._before_delete for every TypeDAL table (on by default).
     """
-    indeces = s.select("id").column("id")
-    remove_cache(db, indeces, tablename)
+    if plain_rows(s):
+        indeces = t.cast(list[int], s.select("id", processor=first_column))
+    else:
+        indeces = s.select("id").column("id")
+    if has_cache_dependencies(db, tablename):
+        _remove_cache_entries(db, indeces, tablename)
 
 
 def _remove_cache_after_update(db: "TypeDAL", rows: Set, tablename: str) -> None:
@@ -267,6 +326,44 @@ def _remove_cache_after_update(db: "TypeDAL", rows: Set, tablename: str) -> None
     else:
         # cache dependencies only exist for TypedTables, whose primary key is always the integer id
         remove_cache(db, t.cast(list[int], affected_ids), tablename)
+
+
+class _CacheInvalidationHook:
+    __slots__ = ("db", "tablename")
+
+    def __init__(self, db: "TypeDAL", tablename: str) -> None:
+        self.db = db
+        self.tablename = tablename
+
+
+class AfterInsertCacheHook(_CacheInvalidationHook):
+    """Table `_after_insert` hook that clears cached queries for the table."""
+
+    __slots__ = ()
+
+    def __call__(self, _row: t.Any, _id: t.Any) -> None:
+        """Clear cached queries that depend on the table."""
+        remove_cache_for_table(self.db, self.tablename)
+
+
+class AfterUpdateCacheHook(_CacheInvalidationHook):
+    """Table `_after_update` hook that clears cached queries for updated rows."""
+
+    __slots__ = ()
+
+    def __call__(self, rows: Set, _row: t.Any) -> None:
+        """Clear cached queries that depend on the updated rows."""
+        _remove_cache_after_update(self.db, rows, self.tablename)
+
+
+class BeforeDeleteCacheHook(_CacheInvalidationHook):
+    """Table `_before_delete` hook that clears cached queries for deleted rows."""
+
+    __slots__ = ()
+
+    def __call__(self, s: Set) -> None:
+        """Clear cached queries for the rows being deleted and return None."""
+        _remove_cache(self.db, s, self.tablename)
 
 
 def get_expire(
@@ -609,6 +706,23 @@ def calculate_stats(db: "TypeDAL") -> Stats[GenericStats]:
     }
 
 
+def _memoize_key(value: t.Any) -> str:
+    if isinstance(value, TypedTable):
+        # Key on loaded row data, excluding methods and lazy sets.
+        data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
+        return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
+    elif isinstance(value, TypedRows):
+        return f"{value.model}{_memoize_key([value.metadata.get('pagination'), *value])}"
+    elif isinstance(value, dict):
+        return "{%s}" % ", ".join(sorted(f"{key!r}: {_memoize_key(val)}" for key, val in value.items()))
+    elif isinstance(value, (list, tuple)):
+        return "[%s]" % ", ".join(_memoize_key(val) for val in value)
+    elif isinstance(value, (set, frozenset)):
+        return "{%s}" % ", ".join(sorted(_memoize_key(val) for val in value))
+    else:
+        return repr(value)
+
+
 def memoize[T: t.Any](
     db: "TypeDAL",
     func: FunctionWithMetadata[T],
@@ -651,7 +765,7 @@ def memoize[T: t.Any](
             deps.add((str(arg._table), arg.id))
 
     # Generate cache key
-    _, hashed_key = create_and_hash_cache_key(key, *[getattr(arg, "id", None) for arg in args], kwargs)
+    _, hashed_key = create_and_hash_cache_key(key, _memoize_key(args), _memoize_key(kwargs))
 
     # Try to load from cache
     cached = _load_memoize_from_cache(hashed_key, db)

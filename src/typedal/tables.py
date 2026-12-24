@@ -6,23 +6,28 @@ from __future__ import annotations
 
 import copy
 import csv
+import datetime as dt
+import decimal
 import enum
 import functools
 import json
 import types
 import typing as t
 import uuid
+import weakref
 
 import pydal
 from pydal._globals import DEFAULT
-from pydal.helpers.classes import SQLALL, SQLCallableList
+from pydal.helpers.classes import SQLALL, RecordDeleter, RecordUpdater, SQLCallableList
+from pydal.objects import LazySet
 
 from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
 from .core import TypeDAL
-from .helpers import all_dict, classproperty, filter_out, throw
+from .helpers import all_dict, classproperty, filter_out, throw, to_snake
 from .pydal_compat import inline_sql
 from .serializers import as_json
+from .set_types import match_fields
 from .types import (
     AffectedSet,
     AnyCallable,
@@ -46,6 +51,7 @@ from .types import (
     UpsertHookPolicy,
     UpsertKey,
     merge_permissions,
+    permission_allowed,
     require_permission,
 )
 from .upsert import HookRegistration, check_before_hooks, execute_upsert, register_before_hook, validate_upsert
@@ -53,6 +59,37 @@ from .upsert import HookRegistration, check_before_hooks, execute_upsert, regist
 if t.TYPE_CHECKING:
     from .relationships import Relationship
     from .rows import PaginatedRows, TypedRows
+
+
+_MODEL_BINDINGS = frozenset(("_db", "_table", "_relationships", "_upsert_hook_registrations"))
+_AS_DICT_KEEPS = frozenset((types.NoneType, str, int, float, bool, list, dict, dt.date, dt.datetime, dt.time))
+_AS_DICT_CONVERTS: dict[type, t.Callable[[t.Any], t.Any]] = {Reference: int, decimal.Decimal: float}
+_AS_DICT_DROPS = frozenset((RecordUpdater, RecordDeleter, LazySet))
+_BACK_REFERENCES: "weakref.WeakKeyDictionary[type, tuple[t.Any, tuple[str, ...]]]" = weakref.WeakKeyDictionary()
+# Bypass TableMeta.__getattribute__, which returns columns before class attributes.
+_type_getattribute = type.__getattribute__
+_STR_ONLY = {str}
+_INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
+_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", "_nested", *_INSTANCE_METHODS)
+_HYDRATION_HOOKS = frozenset(
+    (
+        "__new__",
+        "__init__",
+        "__setattr__",
+        "__setitem__",
+        "_ensure_table_defined",
+        "_setup_instance_methods",
+        "from_row",
+    )
+)
+_STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
+# Data descriptors on Row that take priority over instance __dict__ entries.
+_ROW_DATA_DESCRIPTORS = frozenset(
+    name
+    for klass in Row.__mro__
+    for name, found in vars(klass).items()
+    if hasattr(type(found), "__set__") or hasattr(type(found), "__delete__")
+)
 
 
 def reorder_fields(
@@ -80,6 +117,80 @@ def reorder_fields(
         new_order.extend(f for f in table._fields if f not in desired)
 
     table._fields = t.cast(SQLCallableList, new_order)
+
+
+def attach_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """Attach a joined relationship while preserving any underlying reference IDs in `_row`."""
+    row = record.__dict__.get("_row") if isinstance(record, _TypedTable) else None
+    if row is None or name not in row.__dict__:
+        record[name] = value
+        return
+
+    stored = row.__dict__[name]
+    record[name] = value
+    row.__dict__[name] = stored
+    record.__dict__.setdefault("_joined", {})[name] = [] if isinstance(value, list) else None
+
+
+def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """Append a record to a joined relationship's list after `attach_joined`."""
+    record[name].append(value)
+    joined = record.__dict__.get("_joined")
+    if joined and joined.get(name) is not None:
+        joined[name].append(int(value))
+
+
+def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[int] | None]) -> None:
+    for name, before in joined.items():
+        records, stored = record.__dict__.get(name), row.__dict__[name]
+        if before is None or records is stored or not isinstance(records, list):
+            continue
+
+        ids = [int(related) for related in records]
+        if ids == before:
+            continue
+
+        # keep the IDs of records that the join left out
+        left_out = {int(idx) for idx in stored or ()}.difference(before)
+        if left_out:
+            kept = [int(idx) for idx in stored if int(idx) in left_out or int(idx) in ids]
+            row.__dict__[name] = kept + [idx for idx in ids if idx not in kept]
+        else:
+            row.__dict__[name] = ids
+        joined[name] = ids
+
+
+def alias_table(table: Table, alias: str) -> Table:
+    """Return `table.with_alias(alias)` refreshed with the table's current common filter and tenant."""
+    aliased = table.with_alias(alias)
+    if aliased is table or aliased is vars(table._db).get(alias):
+        return aliased
+
+    if getattr(aliased, "_typedal_source", table) is not table:
+        delattr(table._db._aliased_tables, alias)
+        aliased = table.with_alias(alias)
+    setattr(aliased, "_typedal_source", table)
+
+    tenant = table._db._request_tenant
+    if tenant in table.fields:
+        aliased[tenant].default = table[tenant].default
+
+    if common_filter := table._common_filter:
+        names = {table._tablename: aliased}
+        aliased._common_filter = lambda query: _rewrite_tables(common_filter(query), names)
+    else:
+        aliased._common_filter = None
+
+    return aliased
+
+
+def lookup_row(table: Table, values: AnyDict) -> Row | None:
+    """Return the first matching row, handling a column named `key` as a regular field."""
+    if "key" not in values or "key" not in table.fields:
+        return table(**values)
+    options = {name: value for name, value in values.items() if name in ("_orderby", "_for_update")}
+    fields = ((getattr(table, name), value) for name, value in values.items() if name not in options)
+    return table(match_fields(fields), **options)
 
 
 class TableMeta(type):
@@ -135,6 +246,14 @@ class TableMeta(type):
         self._permissions = merge_permissions(permissions)
         self._upsert_hook_registrations = []
 
+    def _borrow(self, db: TypeDAL, table: Table, permissions: Permissions | None) -> None:
+        # `setattr` would also change the permissions of the table
+        type.__setattr__(self, "_relationships", self._relationships or {})
+        type.__setattr__(self, "_permissions", merge_permissions(permissions))
+        type.__setattr__(self, "_upsert_hook_registrations", [])
+        type.__setattr__(self, "_db", db)
+        type.__setattr__(self, "_table", table)
+
     def unbind(self) -> None:
         """Remove the database bindings created by `db.define`."""
         for value in self.__dict__.values():
@@ -157,28 +276,31 @@ class TableMeta(type):
         precedence on the model class; use 'QueryBuilder(Model).window()' to
         call the query helper in that case.
         """
-        table = type.__getattribute__(self, "_table")
-        if table is not None and col in table._fields:
-            return table[col]
+        if col and col[0] != "_":
+            table = type.__getattribute__(self, "_table")
+            if table is not None and col in table._fields:
+                return table[col]
 
         return type.__getattribute__(self, col)
 
-    def __getattr__(self, col: str) -> t.Optional[Field]:
+    def __getattr__(self, col: str) -> t.Any:
         """
         Magic method used by TypedTableMeta to get a database field with dot notation on a class.
 
         Example:
             SomeTypedTable.col -> db.table.col (via TypedTableMeta.__getattr__)
 
+        Raises AttributeError if neither the class nor its table defines the name.
         """
-        if self._table:
-            return getattr(self._table, col, None)
+        missing = object()
+        if self._table and (found := getattr(self._table, col, missing)) is not missing:
+            return found
 
-        return None
+        raise AttributeError(f"{self.__name__!r} has no field or attribute {col!r}", name=col, obj=self)
 
     def __setattr__(self, name: str, value: t.Any) -> None:
         """Keep PyDAL's table label metadata in sync with its model class."""
-        if name.startswith("_") and self._table is not None:
+        if name.startswith("_") and name not in _MODEL_BINDINGS and self._table is not None:
             # include base table for internal stuff such as _singular/_plural:
             setattr(self._table, name, value)
 
@@ -206,6 +328,9 @@ class TableMeta(type):
         Allow dict notation to get a column of this table (-> Field instance).
         """
         table = self._ensure_table_defined()
+        if str(item).isdigit() or isinstance(item, dict):
+            # these keys tell PyDAL to fetch a row
+            require_permission(self._permissions, "read")
         return table[item]
 
     def __str__(self) -> str:
@@ -222,6 +347,13 @@ class TableMeta(type):
         Create a model instance from a pydal row.
         """
         return self(row)
+
+    def _find(self: t.Type[T_MetaInstance], row_or_id: t.Any) -> T_MetaInstance | None:
+        """Fetch a row without checking read permission, for write methods returning the row they wrote."""
+        if row_or_id is None or isinstance(row_or_id, (Row, TypedTable)):
+            return self(row_or_id)
+        row = self._ensure_table_defined()(row_or_id)
+        return self(row) if row else None
 
     def all(self: t.Type[T_MetaInstance]) -> "TypedRows[T_MetaInstance]":
         """
@@ -256,7 +388,7 @@ class TableMeta(type):
 
         result = table.insert(**fields)
         # it already is an int but mypy doesn't understand that
-        return self(result)
+        return t.cast(T_MetaInstance, self._find(result))
 
     def _insert(self, **fields: t.Any) -> str:
         table = self._ensure_table_defined()
@@ -268,9 +400,19 @@ class TableMeta(type):
         """
         Insert multiple rows, returns a TypedRows set of new instances.
         """
+        from .bulk_insert import bulk_insert_rows
+        from .rows import TypedRows
+        from .types import Rows
+
         table = self._ensure_table_defined()
         require_permission(self._permissions, "insert")
-        result = table.bulk_insert(items)
+        can_read = permission_allowed(self._permissions, "read")
+        result = bulk_insert_rows(table, items, return_rows=can_read)
+        if isinstance(result, Rows):
+            return TypedRows.from_rows(result, self)
+        if result is None:
+            result = table.bulk_insert(items)
+        # select the rows again to include values set by database defaults or triggers
         return self.where(lambda row: row.id.belongs(result)).collect()
 
     def update_or_insert(
@@ -286,15 +428,16 @@ class TableMeta(type):
         table = self._ensure_table_defined()
 
         if query is DEFAULT:
-            record = table(**values)
+            record = lookup_row(table, values)
         elif isinstance(query, dict):
-            record = table(**query)
+            record = lookup_row(table, query)
         else:
             record = table(query)
 
         if not record:
             return self.insert(**values)
 
+        require_permission(self._permissions, "update")
         record.update_record(**values)
         return self(record)
 
@@ -328,7 +471,10 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         require_permission(self._permissions, "update")
         key = validate_upsert(table, key, values, self.__name__)
-        return self(execute_upsert(table, key, values).row)
+        result = execute_upsert(table, key, values)
+        if result.outcome == "unchanged":
+            require_permission(self._permissions, "read")
+        return self(result.row)
 
     def validate_and_insert(
         self: t.Type[T_MetaInstance],
@@ -343,7 +489,7 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         result = table.validate_and_insert(**fields)
         if row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:
             return None, result.get("errors")
 
@@ -359,13 +505,15 @@ class TableMeta(type):
         """
         table = self._ensure_table_defined()
         require_permission(self._permissions, "update")
+        if isinstance(query, dict) and "key" in query and "key" in table.fields:
+            query = match_fields((getattr(table, name), value) for name, value in query.items())
 
         result = table.validate_and_update(query, **fields)
 
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -393,7 +541,7 @@ class TableMeta(type):
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -751,6 +899,7 @@ class TableMeta(type):
         Remove all data and reset index.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "delete")
         table.truncate(mode)
 
     def drop(self, mode: str = "") -> None:
@@ -796,6 +945,13 @@ class TableMeta(type):
         Load a csv file into the database.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "insert")
+        if unique in table.fields and not permission_allowed(self._permissions, "update"):
+            transform = self._refuse_csv_updates(table, unique, transform)
+        if restore:
+            # PyDAL truncates the table before importing the CSV
+            require_permission(self._permissions, "delete")
+
         table.import_from_csv_file(
             csvfile,
             id_map=id_map,
@@ -811,6 +967,16 @@ class TableMeta(type):
             restore=restore,
             **kwargs,
         )
+
+    def _refuse_csv_updates(
+        self, table: Table, unique: str, transform: t.Callable[[AnyDict], AnyDict] | None
+    ) -> t.Callable[[AnyDict], AnyDict]:
+        def checked(line: AnyDict) -> AnyDict:
+            if unique in line and table._db(table[unique] == line[unique]).count():
+                require_permission(self._permissions, "update")
+            return transform(line) if transform else line
+
+        return checked
 
     def on(self, query: QueryLike) -> Expression:
         """
@@ -834,7 +1000,7 @@ class TableMeta(type):
             http://web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#One-to-mt.Any-relation
         """
         table = self._ensure_table_defined()
-        return t.cast(t.Type[T_MetaInstance], table.with_alias(alias))
+        return t.cast(t.Type[T_MetaInstance], alias_table(table, alias))
 
     def unique_alias(self: t.Type[T_MetaInstance]) -> t.Type[T_MetaInstance]:
         """
@@ -849,18 +1015,24 @@ class TableMeta(type):
     # hooks:
     def _hook_once[**P, R, T_MetaInstance: _TypedTable](
         cls: t.Type[T_MetaInstance],
-        hooks: list[t.Callable[P, R]],
+        event: str,
         fn: t.Callable[P, R],
-        register: t.Callable[[t.Callable[P, R]], None] | None = None,
+        register: t.Callable[[t.Callable[P, R | None]], None] | None = None,
     ) -> t.Type[T_MetaInstance]:
-        @functools.wraps(fn)
-        def wraps(*a: P.args, **kw: P.kwargs) -> R:
-            try:
-                return fn(*a, **kw)
-            finally:
-                hooks.remove(wraps)
+        pending = [fn]
 
-        (register or hooks.append)(wraps)
+        @functools.wraps(fn)
+        def wraps(*a: P.args, **kw: P.kwargs) -> R | None:
+            try:
+                once = pending.pop()
+            except IndexError:  # a bulk insert or another thread can still call this hook from the old list
+                return None
+            # Replace the list so active hook iterators don't skip the next hook.
+            table = cls._ensure_table_defined()
+            setattr(table, event, [hook for hook in getattr(table, event) if hook is not wraps])
+            return once(*a, **kw)
+
+        (register or getattr(cls, event).append)(wraps)
         return cls
 
     def _register_before(
@@ -890,7 +1062,7 @@ class TableMeta(type):
         Add a before insert hook that only fires once and then removes itself (see before_insert for `upsert`).
         """
         register = functools.partial(cls._register_before, "insert", upsert=upsert)
-        return cls._hook_once(cls._before_insert, fn, register)  # type: ignore
+        return cls._hook_once("_before_insert", fn, register)  # type: ignore
 
     def after_insert(
         cls: t.Type[T_MetaInstance],
@@ -914,7 +1086,7 @@ class TableMeta(type):
         """
         Add an after insert hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_insert, fn)  # type: ignore
+        return cls._hook_once("_after_insert", fn)  # type: ignore
 
     def before_update(
         cls: t.Type[T_MetaInstance],
@@ -936,7 +1108,7 @@ class TableMeta(type):
         Add a before update hook that only fires once and then removes itself (see before_update for `upsert`).
         """
         register = functools.partial(cls._register_before, "update", upsert=upsert)
-        return cls._hook_once(cls._before_update, fn, register)  # type: ignore
+        return cls._hook_once("_before_update", fn, register)  # type: ignore
 
     def after_update(
         cls: t.Type[T_MetaInstance],
@@ -958,7 +1130,7 @@ class TableMeta(type):
         """
         Add an after update hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_update, fn)  # type: ignore
+        return cls._hook_once("_after_update", fn)  # type: ignore
 
     def before_delete(cls: t.Type[T_MetaInstance], fn: t.Callable[[Set], t.Optional[bool]]) -> t.Type[T_MetaInstance]:
         """
@@ -975,7 +1147,7 @@ class TableMeta(type):
         """
         Add a before delete hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._before_delete, fn)
+        return cls._hook_once("_before_delete", fn)
 
     def after_delete(cls: t.Type[T_MetaInstance], fn: t.Callable[[Set], t.Optional[bool]]) -> t.Type[T_MetaInstance]:
         """
@@ -992,7 +1164,7 @@ class TableMeta(type):
         """
         Add an after delete hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_delete, fn)
+        return cls._hook_once("_after_delete", fn)
 
     def reorder_fields(cls, *fields: str | Field | TypedField[t.Any], keep_others: bool = True) -> None:
         """
@@ -1072,6 +1244,10 @@ class _TypedTable(metaclass=TableMeta):
         # Declared here for generic update flows; real behavior is implemented in TypedTable.
         raise NotImplementedError  # pragma: no cover
 
+    def _own_db(self) -> TypeDAL:
+        # Declared here for generic update flows; real behavior is implemented in TypedTable.
+        raise NotImplementedError  # pragma: no cover
+
     def update_record(self: t.Self, **fields: t.Any) -> t.Self:
         # Declared here for generic update flows; real behavior is implemented in TypedTable.
         raise NotImplementedError  # pragma: no cover
@@ -1105,6 +1281,7 @@ class _TypedTable(metaclass=TableMeta):
         include_relationships: bool = False,
         include_properties: bool = False,
         relationship_fields: dict[str, t.Any] | None = None,
+        include_unreadable: bool = False,
     ) -> dict[str, t.Any]:
         annotations: dict[str, t.Any] = {
             field_name: field_type
@@ -1160,12 +1337,20 @@ class _TypedTable(metaclass=TableMeta):
             field_name: cls._unwrap_model_field_type(field_type) for field_name, field_type in annotations.items()
         }
 
-        for field_name in list(fields):
-            model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if hasattr(model_attr, "readable") and not getattr(model_attr, "readable"):
-                fields.pop(field_name, None)
+        if include_unreadable:
+            return fields
 
-        return fields
+        return {field_name: field_type for field_name, field_type in fields.items() if cls._is_readable(field_name)}
+
+    @classmethod
+    def _is_readable(cls, field_name: str) -> bool:
+        defined = next((vars(klass)[field_name] for klass in cls.__mro__ if field_name in vars(klass)), None)
+        if isinstance(defined, TypedField) and defined._field is None and not defined.kwargs.get("readable", True):
+            # a `collect_into()` target can have fields that are unbound to a database column
+            return False
+
+        field = getattr(cls._table, to_snake(field_name), None) if cls._table is not None else defined
+        return bool(getattr(field, "readable", True))
 
     @classmethod
     def _typedal_resolve_relationship_python_type(
@@ -1249,9 +1434,8 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable(id=1)
             MyTable(MyTable.id == 1)
         """
-        table = cls._ensure_table_defined()
-        inst = super().__new__(cls)
-
+        stock = stock_hydration(cls)
+        table = (_type_getattribute(cls, "_table") if stock else None) or cls._ensure_table_defined()
         if isinstance(row_or_id, TypedTable):
             # existing typed table instance!
             return t.cast(t.Self, row_or_id)
@@ -1259,26 +1443,42 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         elif isinstance(row_or_id, Row):
             row = row_or_id
         elif row_or_id is not None:
+            require_permission(cls._permissions, "read")
             row = table(row_or_id, **filters)
         elif filters:
-            row = table(**filters)
+            require_permission(cls._permissions, "read")
+            row = lookup_row(table, filters)
         else:
             # dummy object
-            return inst
+            return super().__new__(cls)
 
         if not row:
             return None  # type: ignore
 
-        inst._row = t.cast(Row, row)
+        inst = super().__new__(cls)
 
-        if hasattr(row, "id"):
-            inst.__dict__.update(row)
+        own = inst.__dict__
+        if stock:
+            own["_row"] = row
+        else:
+            inst._row = t.cast(Row, row)
+
+        storage = row.__dict__ if type(row) is Row else None
+        if storage is not None and "id" in storage and _plain_storage(storage):
+            own.update(storage)
+        elif hasattr(row, "id"):
+            own.update(row)
         else:
             # deal with _extra (and possibly others?)
             # Row <{actual: {}, _extra: ...}>
-            inst.__dict__.update(row[str(cls)])
+            own.update(row[str(cls)])
 
-        inst._setup_instance_methods()
+        if hidden := back_reference_names(cls):
+            drop_back_references(own, hidden)
+        if stock:
+            store_instance_methods(inst, own)
+        else:
+            inst._setup_instance_methods()
         return inst
 
     def __iter__(self) -> t.Generator[t.Any, None, None]:
@@ -1534,7 +1734,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
     ) -> AnyDict:
         row = self._ensure_matching_row()
 
-        result = row.as_dict(datetime_to_str=datetime_to_str, custom_types=custom_types)
+        if datetime_to_str or custom_types:
+            result = row.as_dict(datetime_to_str=datetime_to_str, custom_types=custom_types)
+        else:
+            result = row_as_dict(row)
 
         def asdict_method(obj: t.Any) -> t.Any:  # pragma: no cover
             if hasattr(obj, "_as_dict"):  # typedal
@@ -1595,7 +1798,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable.update(MyTable.id == 1, name="NewName") -> MyTable
         """
         # todo: update multiple?
-        if record := cls(query):
+        if record := cls._find(query):
             return record.update_record(**fields)
         else:
             return None
@@ -1610,8 +1813,15 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
     def _update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:
         require_permission(getattr(self, "_permissions", None), "update")
         row = self._ensure_matching_row()
+        joined: dict[str, list[int] | None] = self.__dict__.get("_joined", {})
+        if not fields:
+            _store_changed_lists(self, row, joined)
         new_row = row.update_record(**fields)
-        self._update(**new_row)
+        # skip PyDAL's `update_record` and `delete_record` so the instance keeps its permission checks
+        data = dict(new_row).items()
+        data = [(key, val) for key, val in data if not (callable(val) or isinstance(val, LazySet))]
+        # keep joined records for fields the caller didn't update
+        self._update(**{key: val for key, val in data if key in fields or key not in joined})
         return self
 
     def update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:  # pragma: no cover
@@ -1653,17 +1863,22 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         update = t.cast(t.Callable[..., T_MetaInstance | None], cls.update)
         return await run_async(cls._ensure_db(), update, query, **fields)
 
+    def _own_db(self) -> TypeDAL:
+        # Prefer the record's own database in case the model was rebound.
+        updater = self._row.get("update_record") if self._row else None
+        return updater.db if isinstance(updater, RecordUpdater) else type(self)._ensure_db()
+
     async def update_record_async(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:
         """
         Async twin of `update_record()`.
         """
-        return await run_async(type(self)._ensure_db(), self.update_record, **fields)
+        return await run_async(self._own_db(), self.update_record, **fields)
 
     async def delete_record_async(self) -> int:
         """
         Async twin of `delete_record()`.
         """
-        return await run_async(type(self)._ensure_db(), self.delete_record)
+        return await run_async(self._own_db(), self.delete_record)
 
     # __del__ is also called on the end of a scope so don't remove records on every del!!
 
@@ -1677,14 +1892,14 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         Similar to as_dict but without changing the data of the relationships (dill does that recursively)
         """
         row = self._ensure_matching_row()
-        result: AnyDict = row.as_dict()
+        result: AnyDict = row_as_dict(row)
 
-        if _with := getattr(self, "_with", None):
-            result["_with"] = _with
-            for relationship in _with:
-                data = self.get(relationship)
-
-                result[relationship] = data
+        own = self.__dict__
+        for marker in ("_with", "_nested"):
+            if relationships := own.get(marker):
+                result[marker] = relationships
+                for relationship in relationships:
+                    result[relationship] = self.get(relationship)
 
         result["_row"] = self._row.as_json() if self._row else ""
         return result
@@ -1697,7 +1912,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         # then create a new (more empty) row object:
         state["_row"] = Row(json.loads(state["_row"]))
         self.__dict__ |= state
-        self._setup_instance_methods()
+        if stock_hydration(type(self)):
+            store_instance_methods(self, self.__dict__)
+        else:
+            self._setup_instance_methods()
 
     @classmethod
     def _sql(cls) -> str:
@@ -1789,8 +2007,92 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
 # backwards compat:
 TypedRow = TypedTable
 
+
+def store_instance_methods(instance: TypedTable, storage: dict[str, t.Any]) -> None:
+    """Store bound methods in the instance's `__dict__`, as `__setattr__` does for callables."""
+    storage["as_dict"] = instance._as_dict
+    storage["__json__"] = storage["as_json"] = instance._as_json
+    storage["as_xml"] = instance._as_xml
+    storage["update"] = instance._update
+    storage["delete_record"] = instance._delete_record
+    storage["update_record"] = instance._update_record
+
+
+def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
+    return (
+        "_extra" not in storage  # `row[key]` checks `_extra` before the row data
+        # a column named `keys` would hide the `Row.keys` method that `dict.update(row)` calls
+        and "keys" not in storage
+        and storage.keys().isdisjoint(_ROW_DATA_DESCRIPTORS)
+        and set(map(type, storage)) == _STR_ONLY  # `row[key]` converts `key` to a string before looking it up
+    )
+
+
+def row_as_dict(row: Row) -> AnyDict:
+    """Return the same as `row.as_dict()`, but faster for rows that hold only ordinary values."""
+    storage = row.__dict__
+    if type(row) is not Row or not _plain_storage(storage):
+        return row.as_dict()
+
+    result: AnyDict = {}
+    for key, value in storage.items():
+        value_type = type(value)
+        if value_type in _AS_DICT_KEEPS:
+            result[key] = value
+        elif value_type in _AS_DICT_CONVERTS:
+            result[key] = _AS_DICT_CONVERTS[value_type](value)
+        elif value_type not in _AS_DICT_DROPS:
+            return row.as_dict()
+    return result
+
+
+def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:
+    """Return relationship names on `cls` that collide with PyDAL's back-reference sets."""
+    table = _type_getattribute(cls, "_table")
+    relationships = _type_getattribute(cls, "_relationships")
+    if table is None or not relationships:
+        return ()
+
+    # Recompute if tables or relationships were added since caching.
+    state = (id(table), len(table._referenced_by), len(relationships))
+    known = _BACK_REFERENCES.get(cls)
+    if known is None or known[0] != state:
+        link = table._db._referee_name
+        added = {link % {"table": field.tablename, "field": field.name} for field in table._referenced_by if link}
+        known = _BACK_REFERENCES[cls] = state, tuple(name for name in relationships if name in added)
+    return known[1]
+
+
+def drop_back_references(own: dict[str, t.Any], names: tuple[str, ...]) -> None:
+    """Remove conflicting PyDAL back-reference sets from an instance's `__dict__` while leaving `_row` intact."""
+    for name in names:
+        if type(own.get(name)) is LazySet:
+            del own[name]
+
+
+def _customises_hydration(klass: type) -> bool:
+    own = vars(klass)
+    return not _HYDRATION_HOOKS.isdisjoint(own) or any(
+        # Data descriptors on instance attributes run custom code on assignment.
+        hasattr(type(own[name]), "__set__") or hasattr(type(own[name]), "__delete__")
+        for name in _INSTANCE_ATTRIBUTES
+        if name in own
+    )
+
+
+def stock_hydration(cls: type) -> bool:
+    """Return True when `cls` uses TypeDAL's default instance creation and setup."""
+    try:
+        return _STOCK_HYDRATION[cls]
+    except KeyError:
+        stock = _STOCK_HYDRATION[cls] = type(cls) is TableMeta and not any(
+            _customises_hydration(klass) for klass in cls.__mro__ if klass not in (TypedTable, _TypedTable, object)
+        )
+        return stock
+
+
 # note: at the bottom to prevent circular import issues:
 from .fields import TypedField, is_typed_field  # noqa: E402
-from .query_builder import QueryBuilder  # noqa: E402
+from .query_builder import QueryBuilder, _rewrite_tables  # noqa: E402
 from .relationships import Relationship, resolve_relationship_type  # noqa: E402
 from .serializers.typescript import TypedDictRegistry  # noqa: E402

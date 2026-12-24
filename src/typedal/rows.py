@@ -8,13 +8,14 @@ import csv
 import json
 import typing as t
 
+from ._hydration import hydrate_plain_rows
 from .asynchronous import run_async
 from .core import TypeDAL
 from .fields import TypedField
 from .helpers import mktable
 from .query_builder import QueryBuilder
 from .serializers import as_json
-from .tables import TypedTable, _TypedTable
+from .tables import TypedTable, _TypedTable, stock_hydration
 from .types import (
     AnyDict,
     Field,
@@ -26,6 +27,7 @@ from .types import (
     Rows,
     Set,
     T_MetaInstance,
+    require_permission,
 )
 
 
@@ -62,11 +64,15 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         `metadata` can be t.Any (un)structured data
         `model` is a Typed Table class
         """
-        records = records or {self._get_id(row, model): model(row) for row in rows}
-        raw = raw or {}
-
+        if records is None:  # an empty dict means that nothing matched
+            records = {self._get_id(row, model): model(row) for row in rows}
+        stock = {model_cls: stock_hydration(model_cls) for model_cls in set(map(type, records.values()))}
         for idx, entity in records.items():
-            entity._rows = tuple(raw.get(idx, []))
+            raw_rows = tuple(raw.get(idx, ())) if raw else ()
+            if stock[type(entity)]:
+                entity.__dict__["_rows"] = raw_rows
+            else:
+                entity._rows = raw_rows
 
         super().__init__(rows.db, records, rows.colnames, rows.compact, rows.response, rows.fields)
         self.model = model
@@ -98,7 +104,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Loop through the rows.
         """
-        yield from self.records.values()
+        return iter(self.records.values())
 
     def __contains__(self, ind: t.Any) -> bool:
         """
@@ -348,6 +354,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Update the current rows in the database with new_values.
         """
+        require_permission(self.model._permissions, "update")
         # cast to make mypy understand .id is a TypedField and not an int!
         table = t.cast(t.Type[TypedTable], self.model._ensure_table_defined())
 
@@ -359,6 +366,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Delete the currently selected rows from the database.
         """
+        require_permission(self.model._permissions, "delete")
         # cast to make mypy understand .id is a TypedField and not an int!
         table = t.cast(t.Type[TypedTable], self.model._ensure_table_defined())
 
@@ -391,6 +399,8 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
 
         Using the querybuilder's .join() method is prefered!
         """
+        for selected in (field, *(fields or ())):
+            require_permission(getattr(getattr(selected, "_table", None), "_permissions", None), "read")
         # TypedField is an Expression, not a pydal Field, but carries the
         # .name/.tablename attributes join() actually reads.
         result = super().join(field, name, constraint, fields or [], orderby)  # ty: ignore[invalid-argument-type]
@@ -440,14 +450,23 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         Internal method to convert a Rows object to a TypedRows.
         """
         target_model = into or model
+        if (
+            init is None
+            and cls._get_id is TypedRows._get_id
+            and stock_hydration(target_model)
+            and type(rows) is Rows
+            and rows.compact
+        ):
+            records = hydrate_plain_rows(rows, target_model, model, cls._get_id)
+            return cls(rows, model, records=records, metadata=metadata)
 
-        def build(row: Row) -> T_MetaInstance:
+        records = {}
+        for row in rows:
+            idx = cls._get_id(row, model)
             instance = t.cast(T_MetaInstance, target_model(row))
             if init:
                 init(instance, row)
-            return instance
-
-        records = {cls._get_id(row, model): build(row) for row in rows}
+            records[idx] = instance
         return cls(rows, model, records=records, metadata=metadata)
 
     def __getstate__(self) -> AnyDict:
