@@ -288,7 +288,7 @@ class Relationship[To_Type]:
         try:
             resolved_table = self.get_table(db)
 
-            # a left join, so an `on` without a match gives the empty value
+            # use a left join so an unmatched `on` condition returns the empty value
             builder = owner.where(id=instance.id).join(self.name, method="left" if self.on else None)
             if issubclass(resolved_table, TypedTable) or isinstance(resolved_table, Table):  # pragma: no branch
                 # is a table so we can select ALL and ignore non-required fields of parent row:
@@ -305,7 +305,7 @@ class Relationship[To_Type]:
 
             return builder.first()[self.name]  # type: ignore
         except PermissionError:
-            # not a failure to hide behind an empty value: the related table may not be read
+            # propagate the error when reading the related table is forbidden
             raise
         except Exception as e:  # pragma: no cover
             warnings.warn(

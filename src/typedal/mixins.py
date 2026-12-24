@@ -298,7 +298,7 @@ _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tupl
 
 
 def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
-    """`rows.as_dict()`, with every record as `_readable_dict` gives it."""
+    """Return the equivalent of `rows.as_dict()` with each record converted by `_readable_dict`."""
     if isinstance(rows, TypedRows):
         records = {idx: _readable_dict(record) for idx, record in rows.records.items()}
         return {**rows.as_dict(), "data": records} if isinstance(rows, PaginatedRows) else records
@@ -309,7 +309,7 @@ def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
 
 
 def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict[str, t.Any]:
-    """`record.as_dict()` without the fields that have `readable=False`, also for the records inside it."""
+    """Return `record.as_dict()` with `readable=False` fields removed from the record and any nested records."""
     data = record.as_dict()
     for name in getattr(record, "_with", ()) if isinstance(record, TypedTable) else list(data):
         value = record.get(name)
@@ -322,7 +322,7 @@ def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict
         return {name: value for name, value in data.items() if type(record)._is_readable(name)}
 
     if isinstance(operator := record.get("update_record"), RecordOperator):
-        # a selected row knows its table by name (an alias is gone after a commit)
+        # a selected row stores its table name (an alias is gone after a commit)
         table = getattr(operator.db, operator.tablename, table)
     hidden = {field.name for field in table if not field.readable} if table is not None else set()
     return {name: value for name, value in data.items() if name not in hidden}
@@ -338,7 +338,7 @@ def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
     if vtype is list or vtype is tuple or vtype is set:
         return [dump_pydantic(value, _shallow_nested) for value in values]  # type: ignore
     if isinstance(values, Reference):
-        # not joined, so only its id: the reference loads and keeps the whole row when a field of it is used
+        # return only the unjoined reference's id because accessing a field loads and caches the whole row
         return int(values)  # type: ignore
     elif isinstance(values, PydanticMixin):
         return values.model_dump(mode="json", _shallow=_shallow_nested)  # type: ignore

@@ -92,8 +92,8 @@ def install_json_guard(adapter: SQLAdapter) -> None:
     """
     Escape strings that are compared with a json value.
 
-    PyDAL puts the string between quotes without escaping it (`_binary_cmp`, shared by `==`, `!=`, `<`, `>`, ...), both
-    for a json column and for a part of one (`json_key_value`, `json_path_value`). Patched on this dialect only.
+    PyDAL's `_binary_cmp` (shared by `==`, `!=`, `<`, `>`, ...) quotes strings without escaping them when comparing
+    against a json column or part of one (`json_key_value`, `json_path_value`). Patch only this dialect.
     """
     dialect = adapter.dialect
     compare = getattr(dialect, "_binary_cmp", None)
@@ -110,9 +110,9 @@ def install_json_guard(adapter: SQLAdapter) -> None:
 
 def install_join_filter_guard(adapter: SQLAdapter) -> None:
     """
-    Apply the common and tenant filters of a joined table, whatever its ON condition is.
+    Apply the common and tenant filters of a joined table regardless of its ON condition.
 
-    PyDAL only does that when the condition is a Query, so a raw one (`sql_expression()`) is turned into one.
+    Convert raw ON conditions (`sql_expression()`) to Query objects because PyDAL applies these filters only to a Query.
     """
     dialect = adapter.dialect
     on = dialect.on
@@ -127,9 +127,11 @@ def install_join_filter_guard(adapter: SQLAdapter) -> None:
 
 def install_raw_condition_guard(adapter: BaseAdapter) -> None:
     """
-    Keep a raw condition (`sql_expression()`) together when it is combined with another one, on this dialect only.
+    Group a raw condition (`sql_expression()`) when combining it with another condition.
 
-    The raw SQL can contain an OR, so it gets parentheses of its own: `(x AND (a OR b))`.
+    Apply this only to this dialect.
+
+    Wrap the raw SQL in parentheses because it can contain OR, as in `(x AND (a OR b))`.
     """
     dialect = adapter.dialect
     if not isinstance(dialect, SQLDialect):  # pragma: no cover - TypeDAL's tests only use SQL databases

@@ -87,16 +87,18 @@ In pydal, this is the part that would be in `db(...)`.
 Can be used in multiple ways:
 
 - `.where(query)` -> with a direct query such as `query = (Table.id == 5)`
-- `.where(lambda table: table.id == 5)` -> with a query via a lambda; return `None` for no condition
+- `.where(lambda table: table.id == 5)` -> Use a lambda to return a query condition. Return `None` to omit the
+  condition.
 - `.where(id=5)` -> via keyword arguments
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
 
-> **BREAKING after 6.1.4:** what a lambda returns always counts, except `None`.
-> - `False` matches nothing. It used to be ignored, so `lambda row: flag and row.x == 1` gave every row when `flag` was
->   `False`. Write `lambda row: row.x == 1 if flag else None` for a filter that is only used when `flag` is set.
-> - Anything that isn't a condition raises a `ValueError`. An empty string, `0` or empty list used to be ignored, as in
->   `lambda row: search and row.name == search`. A string with SQL used to work; use `db.sql_expression()` for that.
+> **BREAKING after 6.1.4:** `.where()` uses the lambda's return value unless it is `None`.
+> - `False` matches no rows. It used to be ignored, so `lambda row: flag and row.x == 1` returned every row when `flag`
+>   was `False`. Use `lambda row: row.x == 1 if flag else None` to apply the filter only when `flag` is set.
+> - Any other value that isn't a condition raises a `ValueError`. An empty string, `0` or an empty list used to be
+>   ignored, as in `lambda row: search and row.name == search`. A string with SQL used to work. Use
+>   `db.sql_expression()` for that.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -164,10 +166,10 @@ Person.where(expr).collect()
 
 Expressions can be used in `where()`, `select()`, `orderby()`, and other query methods.
 
-> **BREAKING after 6.1.4:** a raw expression is kept together (between parentheses) when it is combined with other
-> conditions. `.where(owner=1).where(db.sql_expression("a OR b"))` now means `owner = 1 AND (a OR b)`, also for `update()`
-> and `delete()`, in `condition_and=` and in `db(query & expression)`. It used to mean `(owner = 1 AND a) OR b`. The
-> text of the generated SQL changes too.
+> **BREAKING after 6.1.4:** TypeDAL wraps a raw expression in parentheses when combining it with other conditions.
+> `.where(owner=1).where(db.sql_expression("a OR b"))` now means `owner = 1 AND (a OR b)`. The same applies to
+> `update()`, `delete()`, `condition_and=` and `db(query & expression)`. It used to mean `(owner = 1 AND a) OR b`. The
+> generated SQL text changes too.
 
 ### join
 
@@ -183,12 +185,12 @@ This can be overwritten with the `method` keyword argument (left or inner)
 Person.join("articles", method="inner")  # will only yield persons that have related articles
 ```
 
-Below a left join every nested relationship is a left join too, whatever its own method is: `Person.join("articles.main_tag")`
-keeps the persons without articles.
+Every relationship nested under a left join is a left join too, whatever its own method is. For example,
+`Person.join("articles.main_tag")` keeps persons without articles.
 
-`condition_and` adds an extra condition to a join. For a path it is about the last relationship, and gets the two tables of
-that one. `condition` replaces the condition of the relationship. Both can also be a query, in which a plain table means the
-joined one:
+`condition_and` adds a condition to a join. For a relationship path, it applies to the last relationship and receives
+that relationship's two tables. `condition` replaces the relationship's condition. Either argument can also be a query.
+In that case, a plain table reference refers to the joined table:
 
 ```python
 Person.join("articles", condition_and=lambda person, article: article.published == True)
@@ -196,26 +198,30 @@ Person.join("articles", condition_and=Article.published == True)  # the same
 Person.join("articles.comments", condition_and=lambda article, comment: comment.approved == True)
 ```
 
-Joining a relationship again adds to the earlier join: nested relationships are combined, and options that aren't given
-again stay as they were. A second `condition_and` replaces the first.
+Joining a relationship again combines its nested relationships with those from the earlier join and keeps any options
+you omit. A second `condition_and` replaces the first.
 
 ```python
 published = Person.join("articles", method="inner", condition_and=Article.published == True)
 published.join("articles.comments")  # still an inner join, with only published articles
 ```
 
-`select(join=..., left=...)` can be combined with relationships. In their conditions a plain table means the joined
-relationship, just like in `where()`. When several relationships join that table, it raises `AliasedTableMismatchError`.
+You can combine `select(join=..., left=...)` with relationships. In the join conditions, a plain table reference refers
+to the table joined through the relationship, as in `where()`. If several relationships join the same table, TypeDAL
+raises `AliasedTableMismatchError`.
 
-> **BREAKING after 6.1.4:** these joins now do what was asked for, so queries can return other rows than before:
+> **BREAKING after 6.1.4:** TypeDAL now applies all joins and join options that you ask for, so queries can return
+> different rows. Before:
 >
-> - `join(method=..., condition_and=...)` without names ignored both arguments;
-> - `condition_and` was ignored for relationships with `on=`, and `condition_and` of `"articles.comments"` was about the articles;
-> - a query as `condition` combined every row with every other row, and one as `condition_and` was ignored;
-> - joining a relationship again dropped its earlier nested relationships and options;
-> - an inner relationship below a left join combined every row with every other row, or raised `ImplicitCrossJoinError`;
-> - `select(left=...)` was dropped next to any relationship, and `select(join=...)` next to an inner joined one;
-> - selecting fields of an unrelated table next to a `join()` now raises `ImplicitCrossJoinError`, as it does without one.
+> - `join(method=..., condition_and=...)` ignored both arguments when you omitted the relationship names.
+> - `condition_and` was ignored for relationships with `on=`. For `"articles.comments"`, it applied to the articles
+>   instead of the comments.
+> - A query as `condition` combined every row with every other row, and a query as `condition_and` was ignored.
+> - Joining a relationship again dropped its earlier nested relationships and options.
+> - An inner join nested under a left join combined every row with every other row or raised `ImplicitCrossJoinError`.
+> - `select(left=...)` was ignored next to any joined relationship, and `select(join=...)` next to a relationship with
+>   an inner join.
+> - Selecting fields from an unrelated table next to a `join()` did not raise an `ImplicitCrossJoinError`.
 
 For more details about relationships and joins, see [4. Relationships](./4_relationships.md).
 
@@ -271,10 +277,11 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
 
-> **BREAKING after 6.1.4:** `delete()` and `update()` on a query builder only write the rows of its `limitby`, in the order of
-> its `orderby`: the same rows that `collect()` gives, so an inner join counts for the limit. The limit used to be ignored,
-> so every matching row was written. A builder with `groupby` or `having` raises
-> a `ValueError`, as those can't be applied to a write. `_delete()` and `_update()` select the ids for a limit too.
+> **BREAKING after 6.1.4:** the query builder's `delete()` and `update()` affect only the rows selected by `limitby` in
+> `orderby` order. These are the same rows `collect()` returns, so inner joins affect which rows fall within the limit.
+> Previously, both methods ignored the limit and affected every matching row. A builder with `groupby` or `having`
+> raises a `ValueError` because neither applies to writes. `_delete()` and `_update()` also select row IDs when a limit
+> is set.
 
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.
@@ -372,8 +379,8 @@ Supported flags are `read`, `insert`, `update`, and `delete`.
 
 The Query Builder has a few operations that don't return a new builder instance:
 
-- count: get the number of rows this query matches. With `groupby` that is the number of groups that `having` leaves, and
-  with `select(..., distinct=True)` the number of different rows. A left join only counts when the query uses it.
+- count: get the number of rows this query matches. With `groupby`, count the groups that pass `having`. With
+  `select(..., distinct=True)`, count distinct rows. The count includes a left join only when the query uses it.
 - collect: get a TypedRows result set of items matching your query, possibly with relationships loaded (if .join was
   used). TypedRows is almost the same as
   pydal [Rows](http://www.web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#select), except they can
@@ -394,9 +401,9 @@ The Query Builder has a few operations that don't return a new builder instance:
 
 Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first()` on a model (e.g. `User.all()`).
 
-> **BREAKING after 6.1.4:** `count()`, `exists()` and the totals of `paginate()` take `groupby`, `having`, `distinct` and the
-> joins of `select(join=..., left=...)` into account. They used to count as if those weren't there. `count(distinct=<field>)`
-> together with `groupby` or `having` raises a `ValueError`.
+> **BREAKING after 6.1.4:** `count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct`
+> and the joins in `select(join=..., left=...)` into account. They used to ignore these options.
+> `count(distinct=<field>)` together with `groupby` or `having` raises a `ValueError`.
 >
 > `rows.find()` and `rows.exclude()` return no rows when nothing matches. They used to return all of them.
 
@@ -494,10 +501,10 @@ assert "password_hash" not in row
 
 With `.cache()`, `init` runs only for rows fetched from the database. The cache stores the rows as `init` left them.
 
-> **BREAKING after 6.1.4:** a target that isn't defined on a database itself belongs to the database it was last used with, so
-> it can be used for the same table on several databases. `View.where()` and `View.count()` use that last database; they
-> used to stay on the first one. A target that is a model of another database raises a `ValueError`.
-> `update_record_async()` and `delete_record_async()` always use the database that the row came from.
+> **BREAKING after 6.1.4:** a target that isn't defined on a database itself uses the database it was last used with.
+> You can use such a target for the same table on several databases. `View.where()` and `View.count()` use the most
+> recent database. They used to keep using the first one. Using a model from another database as a target raises a
+> `ValueError`. `update_record_async()` and `delete_record_async()` always use the database that the row came from.
 
 ## Update
 

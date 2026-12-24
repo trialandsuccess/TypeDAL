@@ -107,21 +107,21 @@ Permissions are currently available for:
 - `update`
 - `delete`
 
-Any permission you do not specify is treated as allowed by default.
-A denied operation raises a `PermissionError`, whether it is done via the model, a query, a `TypedRows` or a model instance.
-Without `read`, a table can't be used in another model's query either: not in a join (also when a relationship is loaded
-lazily, or by `.join()` without arguments), a filter, a selected field or a subquery. Methods that write a row, such as
-`insert()` and `update_or_insert()`, still return that row; `bulk_insert()` needs `read` as well.
-`truncate()` needs `delete`. `import_from_csv_file()` needs `insert`, `delete` when `restore=True`, and `update` for lines
-whose `unique` column (`uuid` by default) has a value that already exists, since those rows are updated.
-Permissions are part of TypeDAL's model API: use that for tables that have them. pyDAL-style access (`db.article`,
-`db(query)`, pyDAL rows), SQL from `.to_sql()` and schema changes such as `drop()` don't check them.
-Use this when a table should exist in the schema but should not be writable, or when you want to prevent reads from a given model entirely.
+Any permission you do not specify is treated as allowed by default. A denied operation raises a `PermissionError`,
+whether you use the model, a query, a `TypedRows` or a model instance. Without `read` permission, another model's query
+can't use the table in a join, filter, selected field or subquery. This includes joins that load a relationship lazily
+and `.join()` without arguments. Methods that write a row, such as `insert()` and `update_or_insert()`, still return
+that row. `bulk_insert()` also needs `read`. `truncate()` needs `delete`. `import_from_csv_file()` needs `insert`, and
+`delete` when `restore=True`. It needs `update` for lines whose `unique` column (`uuid` by default) has a value that
+already exists, because it updates those rows. Use TypeDAL's model API for tables with permissions. pyDAL-style access
+(`db.article`, `db(query)`, pyDAL rows), SQL from `.to_sql()` and schema changes such as `drop()` don't check
+permissions. Use this when a table should exist in the schema but should not be writable, or when you want to prevent
+reads from a given model entirely.
 
 ### Inheritance
 
-A model or mixin can redeclare a field that it inherits. As with any Python class, the declaration closest to the model
-counts, and it replaces the inherited one completely, including options such as `readable=False`:
+A model or mixin can redeclare an inherited field. As with other Python class attributes, the declaration closest to the
+model replaces the entire inherited declaration, including options such as `readable=False`:
 
 ```python
 class Base(TypedTable):
@@ -135,23 +135,25 @@ class Child(Base):
     score = TypedField(int, default=2)
 ```
 
-> **BREAKING after 6.1.4:** the inherited declaration used to win, so redeclaring a field had no effect. If your models do
-> this, their columns can change (type, `notnull`, `length`, ...): check what `typedal migrations.generate` makes of it before
-> you deploy. A field that is hidden or protected in the parent needs its `readable=False` or `writable=False` again.
+> **BREAKING after 6.1.4:** the inherited declaration used to take precedence, so redeclaring a field had no effect. If
+> your models redeclare fields, column settings such as type, `notnull` and `length` can change. Run
+> `typedal migrations.generate` and review the result before you deploy. Repeat `readable=False` or `writable=False` for
+> fields hidden or protected in the parent.
 
 ### Unknown names
 
 `MyTable.no_such_field` raises an `AttributeError`, so `hasattr(MyTable, name)` and `getattr(MyTable, name, default)` work as
 for any class.
 
-> **BREAKING after 6.1.4:** an unknown name used to be `None`. Code that relies on that, such as `if MyTable.deleted_at:` in a
-> shared mixin, has to use `getattr(MyTable, "deleted_at", None)`.
+> **BREAKING after 6.1.4:** accessing an unknown attribute used to return `None`. Code that relies on this, such as
+> `if MyTable.deleted_at:` in a shared mixin, has to use `getattr(MyTable, "deleted_at", None)`.
 
 ### One model on several databases
 
-A model class belongs to the database that defined it last. Of an earlier database, the table (`db1.person`), queries
-(`db1(...)`) and `update_record()` and `delete_record()` of rows keep working on that database. Other things a row does via
-its model, such as loading a relationship or `render()`, use the last database.
+A model class belongs to the database that defined it last. For an earlier database, the table (`db1.person`), queries
+(`db1(...)`) and row methods `update_record()` and `delete_record()` still use that earlier database. Other row
+operations that go through the model, such as loading a relationship or calling `render()`, use the database that
+defined the model last.
 
 > **BREAKING after 6.1.4:** `db1.person.insert()` and other writes through the table of an earlier database now go to `db1`.
 > They used to go to the database that defined the model last.

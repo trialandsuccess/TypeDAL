@@ -753,11 +753,11 @@ def _memoize_key(value: t.Any) -> str:
     """
     Describe an argument of a memoized function for its cache key.
 
-    Rows are described by their data and not just their id: the same row can be loaded with other fields, or with
-    other related rows (because of a common filter, for example).
+    Use the row's data in addition to its id. The same row can be loaded with different fields or related rows, for
+    example because of a common filter.
     """
     if isinstance(value, TypedTable):
-        # dict() uses keys(), which includes the joined relationships, but also methods such as `update_record`
+        # dict() uses keys(), which includes joined relationships and methods such as `update_record`
         data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
         return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
     elif isinstance(value, TypedRows):

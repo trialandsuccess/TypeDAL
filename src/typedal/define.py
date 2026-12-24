@@ -98,7 +98,7 @@ class TableDefinitionBuilder:
             typedfields[key] = clone
 
         inherited = {
-            # a subclass can have a field of that name instead
+            # a subclass can replace an inherited relationship with a field of the same name
             k: v
             for k, v in filter_out(full_dict, Relationship).items()
             if not (k in fields and annotated_later(cls, k))

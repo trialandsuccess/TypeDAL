@@ -1,4 +1,4 @@
-"""Joins, counts, rows, inheritance and hooks; the docs mark what existing code can notice as BREAKING."""
+"""Tests for joins, counts, rows, inheritance and hooks. The docs mark what existing code can notice as BREAKING."""
 
 import copy
 import functools
@@ -30,11 +30,11 @@ def mysql_uri() -> Iterator[str]:
 class Tag(TypedTable):
     name: str
     hidden = TypedField(bool, default=False)
-    # through a link table in a condition
+    # the relationship condition joins through a link table
     articles = relationship(
         list["Article"], lambda tag, article: (Tagged.tag == tag.id) & (article.id == Tagged.article), join="left"
     )
-    # nothing of this can go with the link table itself
+    # no part of this condition can be applied to the link table alone
     either = relationship(
         list["Article"],
         lambda tag, article: (
@@ -116,7 +116,7 @@ def related(builder: t.Any, relation: str) -> dict[str, list[str]]:
 
 
 def total(builder: t.Any) -> int:
-    """`paginate(...).pagination["total_items"]`, without the select: MySQL has no limit in a subquery."""
+    """The `total_items` of `paginate()`, without running the select, because MySQL has no LIMIT in that subquery."""
     return builder._QueryBuilder__pagination_count()
 
 
@@ -158,12 +158,12 @@ def test_condition_and_is_about_the_end_of_a_path(db: TypeDAL) -> None:
 
 
 def related_names(tag: t.Any) -> dict[str, list[str]]:
-    # from __dict__, since asking for a relationship that isn't there loads it
+    # read from __dict__ because attribute access loads an unloaded relationship
     return {article.title: names(article.__dict__["comments"]) for article in tag.articles}
 
 
 def test_conditions_as_a_query(db: TypeDAL) -> None:
-    """The plain tables in it are the joined ones, so nothing is cross joined."""
+    """The condition's unaliased table references resolve to the joined tables, so the query adds no cross joins."""
     by_query = Article.join("comments", condition=Comment.article == Article.id)
     assert related(by_query, "comments") == {"one": ["a", "b"], "two": [], "three": ["c"]}
     assert related(Article.join("comments", condition_and=Comment.text != "a"), "comments")["one"] == ["b"]
@@ -199,13 +199,13 @@ def test_joining_again_keeps_what_was_joined(db: TypeDAL) -> None:
     expected = {"red": ["one"], "blue": ["one"]}
     for again in (chosen, chosen.join("articles.comments"), chosen.join("articles"), chosen.join()):
         assert related(again, "articles") == expected
-    # an option that is given again replaces the earlier one, and the others stay
+    # passing an option again replaces its previous value and preserves the other options
     assert related(chosen.join("articles", method="left"), "articles") == {**expected, "unused": []}
     only_two = chosen.join("articles", condition_and=lambda _, article: article.title == "two")
     assert related(only_two, "articles") == {"blue": ["two"]}
     linked = chosen.join("articles", condition=lambda tag, article: article.main == tag.id)
     assert related(linked, "articles") == {"red": ["one"], "blue": ["three"]}
-    # the first builder is still what it was
+    # the original builder still returns the same results
     assert related(chosen, "articles") == expected
 
 
@@ -226,7 +226,11 @@ def test_a_relationship_and_a_path_in_one_join(db: TypeDAL) -> None:
 
 
 def test_inner_joins_below_a_left_join(db: TypeDAL) -> None:
-    """`article` of a comment is an inner join by itself, but the articles without comments have to stay."""
+    """
+    The comment's `article` relationship uses an inner join on its own.
+
+    The nested join must keep articles without comments.
+    """
     rows = Article.join("comments.article").orderby(Article.id).collect()
     assert [sorted((c.text, c.article.title) for c in row.comments) for row in rows] == [
         [("a", "one"), ("b", "one")],
@@ -254,10 +258,10 @@ def test_inner_joins_with_on(db: TypeDAL) -> None:
         for article in (1, 2):
             Defined.insert(article=article)
         assert [row.id for row in Defined.join("comment").collect()] == [1]
-        # another `on` is a left join again, unless `method` says otherwise
+        # a new `on` defaults to a left join unless `method` overrides it
         again = functools.partial(Defined.join, Defined.comment, on=lambda row, c: c.on(c.article == row.article))
         assert len(again().collect()) == 2 and len(again(method="inner").collect()) == 1
-        # without a join there is just nothing
+        # without the join, the relationship has no value
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             defined = Defined(2)
@@ -269,9 +273,9 @@ def test_inner_joins_with_on(db: TypeDAL) -> None:
 
 
 def test_the_first_records_of_inner_joins(db: TypeDAL) -> None:
-    """The limit is about the records, also when `where()` is about a joined table."""
+    """The limit applies to base records even when `where()` filters a joined table."""
     if db._adapter.dbengine == "mysql":
-        return  # has no limit in a subquery
+        return  # MySQL doesn't support LIMIT in this subquery
     red = Article.join("tags", method="inner").where(Tag.name == "red")
     commented = Article.select(Article.ALL, join=Comment.on(Comment.article == Article.id)).where(Comment.text != "a")
     for builder, expected in (
@@ -299,10 +303,10 @@ def test_the_first_records_of_inner_joins(db: TypeDAL) -> None:
 def test_a_link_table_in_a_condition(db: TypeDAL) -> None:
     assert related(Tag.join("articles"), "articles") == ARTICLES
     assert related(Tag.join("either"), "either") == ARTICLES
-    # no rows with NULLs for the links of others
+    # links belonging to other records don't produce rows with NULLs
     assert names(Tag.join("articles").where(Article.id == None).collect()) == ["unused"]  # noqa: E711
     assert len(Tag.join("articles").execute()) == 4
-    # the first record in the order is the first one with a match
+    # the first result is the earliest matching record in the sort order
     assert Tag.join("articles").orderby(~Article.title, Tag.id).where(Article.id > 0).collect().first().name == "blue"
     # each relationship has links of its own
     twice = Tag.join("articles", "either", method="inner")
@@ -318,7 +322,7 @@ def test_a_link_table_in_a_condition(db: TypeDAL) -> None:
 
 
 def test_a_link_table_that_is_asked_for_itself(db: TypeDAL) -> None:
-    """In where(), orderby() and select() it is the one that the relationship joins."""
+    """References to the link table in where(), orderby() and select() use the table joined by the relationship."""
     builder = Tag.join("articles")
     for condition, expected in ((Tagged.article == 2, ["blue"]), (Tagged.id == None, ["unused"])):  # noqa: E711
         assert names(builder.where(condition).collect()) == expected
@@ -331,7 +335,7 @@ def test_a_link_table_that_is_asked_for_itself(db: TypeDAL) -> None:
         "blue",
         "red",
     ]
-    # not when where() relates it to the record: then the relationship is about that row
+    # when where() ties a link row to the record, the relationship uses that link row
     assert related(Tag.where(Tagged.tag == Tag.id).join("articles"), "articles") == {
         name: articles for name, articles in ARTICLES.items() if articles
     }
@@ -343,7 +347,7 @@ def test_a_link_table_that_is_asked_for_itself(db: TypeDAL) -> None:
 
 
 def test_joins_that_start_at_a_link_table(db: TypeDAL) -> None:
-    """The articles of the tag of a link are more than the one article of that link."""
+    """Following a link to its tag returns all articles for the tag, including the article on that link."""
     for method in ("left", "inner"):
         for relation in ("articles", "either"):
             rows = Tagged.join(f"tag.{relation}", method=method).orderby(Tagged.id).collect()
@@ -365,7 +369,7 @@ def test_common_filters_of_a_link_table(db: TypeDAL) -> None:
 
     everything = Tag.join("articles", condition=unfiltered)
     assert related(everything, "articles") == ARTICLES
-    # also when the link table is used in the rest of the query
+    # the relationship returns the same results even if the rest of the query uses the link table
     assert related(everything.orderby(Tagged.id), "articles") == ARTICLES
 
 
@@ -393,7 +397,7 @@ def test_joins_of_select_next_to_relationships(db: TypeDAL) -> None:
             ["one"],
             ["three"],
         ]
-    # `left` can be used in the rest of the query
+    # the rest of the query can reference the table joined by `left`
     ordered = Article.select(Article.ALL, left=Comment.on(Comment.article == Article.id)).join("main")
     assert names(ordered.where(Comment.text == "c").collect()) == ["three"]
     assert [row.title for row in ordered.orderby(~Comment.text, Article.id).where(Comment.id > 0).collect()] == [
@@ -409,7 +413,7 @@ def test_joins_of_select_that_need_a_relationship(db: TypeDAL) -> None:
     assert names(left.where(Comment.text == "a").collect()) == ["blue", "red"]
     assert left.where(Comment.text == "a").count() == 2
     for method in ("left", "inner"):
-        # an inner join on something of a left join leaves nothing without it
+        # an inner join that depends on a left join drops rows with no match in the left join
         inner = Tag.select(Tag.ALL, join=on).join("articles", method=method)
         assert related(inner, "articles") == {"red": ["one"], "blue": ["one"]}
         assert inner.count(distinct=Tag.id) == total(inner) == 2 and inner.exists()
@@ -424,7 +428,7 @@ def test_a_table_in_select_and_in_a_relationship(db: TypeDAL) -> None:
 
 
 def test_joins_of_select_about_other_tables(db: TypeDAL) -> None:
-    """Without that table in the query it would be a cross join."""
+    """Referencing the tag table without joining it would create a cross join."""
     about_tags = Article.select(Article.ALL, left=Tagged.on(Tagged.tag == Tag.id))
     with pytest.raises(AliasedTableMismatchError, match="multiple aliases"):
         Tag.select(Tag.ALL, left=Comment.on(Comment.article == Article.id)).join("articles", "either").collect()
@@ -447,7 +451,7 @@ def test_joins_are_in_the_order_they_need_each_other(db: TypeDAL) -> None:
     assert _in_order([second, db.tagged]) == [db.tagged, second]
 
 
-# --- select() next to a join ---
+# --- select() with a join ---
 
 
 def test_unrelated_fields_next_to_a_join(db: TypeDAL) -> None:
@@ -457,7 +461,7 @@ def test_unrelated_fields_next_to_a_join(db: TypeDAL) -> None:
         with pytest.raises(ImplicitCrossJoinError):
             builder.join("main").collect()
         assert len(builder.join("main").cross_join(Comment).execute()) == 9
-        assert len(builder.join("main", "comments").collect()) == 3  # those of the relationship
+        assert len(builder.join("main", "comments").collect()) == 3  # the selected fields come from the relationship
 
 
 # --- counts ---
@@ -468,10 +472,10 @@ def test_counts_of_joins_in_select(db: TypeDAL) -> None:
     inner, left = Article.select(join=on), Article.select(left=on)
     assert (inner.count(), inner.count(distinct=Article.id), inner.count(distinct=Comment.text)) == (3, 2, 3)
     assert not inner.where(id=2).exists() and inner.where(id=1).exists()
-    # like a left joined relationship: only when it is used
+    # count() includes the left join only when the query uses it, just as with a left-joined relationship
     assert (left.count(), left.where(Comment.text != None).count()) == (3, 3)  # noqa: E711
     assert left.where(Comment.id == None).count() == 1  # noqa: E711
-    # pages are about the rows of the select
+    # pagination counts the rows returned by the select
     assert total(inner) == len(inner.execute()) == 3 and total(left) == len(left.execute()) == 4
     assert total(Article.where(id=1)) == 1
 
@@ -499,8 +503,8 @@ def test_counts_of_groups_with_relationships(db: TypeDAL) -> None:
     assert (per_article.count(), many.count(), total(per_article), total(many)) == (3, 1, 3, 1)
     inner = Article.join("comments", method="inner").groupby(Article.id)
     assert (inner.count(), total(inner)) == (2, 2)
-    # every join counts in `having`, also one that nothing else is about
-    if db._adapter.dbengine == "sqlite":  # the others don't take the columns of a relationship next to `groupby`
+    # `having` accounts for every join, even joins the rest of the query doesn't reference
+    if db._adapter.dbengine == "sqlite":  # the other databases don't accept relationship columns alongside `groupby`
         by_rows = Article.join("comments").groupby(Article.id).having(Article.id.count() > 1)
         assert [row.title for row in by_rows.paginate(limit=5)] == ["one"]
 
@@ -509,7 +513,7 @@ def test_counts_of_distinct_rows(db: TypeDAL) -> None:
     scores = Article.select(Article.score, distinct=True)
     assert scores.count() == len(scores.execute()) == 2
     assert scores.count(distinct=Article.title) == 3
-    assert total(scores) == 3  # the id is always there in what collect() selects
+    assert total(scores) == 3  # collect() always selects the id
     named = Article.select(Article.score, Article.score.with_alias("other"), distinct=True)
     assert named.count() == 2
     for text in ("UPPER(article.title) AS up", "UPPER(article.title)", "article.title"):
@@ -544,9 +548,9 @@ def test_nested_relationships_in_the_cache(db: TypeDAL) -> None:
     assert [related_names(tag) for tag in cached] == [related_names(tag) for tag in fresh]
     article = cached.first().articles[0]
     assert isinstance(article.comments[0], Comment)
-    again = dill.loads(dill.dumps(article))  # what was loaded can be stored again
+    again = dill.loads(dill.dumps(article))  # the loaded record can be serialized again
     assert names(again.__dict__["comments"]) == names(article.comments)
-    # what can't be seen in the record itself stays out of it
+    # as_dict() stays the same: it doesn't include nested relationships
     assert fresh.first().articles[0].as_dict().keys() == Article(1).as_dict().keys()
 
 
@@ -575,12 +579,12 @@ def test_relationship_with_the_name_of_a_table(dal_sql: TypeDAL) -> None:
         Team.insert(hero=hero.id)
         for found in (Hero(hero.id), Hero.where(id=hero.id).first(), Team.join("hero").first().hero):
             assert isinstance(found.sidekick, Sidekick) and found.sidekick.name == found.partner.name == "helper"
-            # other tables are still there as pydal adds them, and this one is in the row
+            # pydal still adds lazy sets for other tables, and the underlying row keeps the sidekick lazy set
             assert isinstance(found.team, LazySet) and isinstance(found._row.sidekick, LazySet)
         assert Hero(hero_without.id).sidekick is None
         assert Hero.select(Hero.name).where(id=hero.id).execute().first().name == "hero"
         named = dal_sql(Hero.id == hero.id).select().first()
-        named["sidekick"] = "other"  # only pydal's own set is left out
+        named["sidekick"] = "other"  # only the lazy set added by pydal is omitted
         assert Hero(named).sidekick == "other"
         assert Hero.join("sidekick").where(id=hero.id).first().sidekick.name == "helper"
     finally:
@@ -674,7 +678,7 @@ def test_once_hooks(dal_sql: TypeDAL) -> None:
 
         Hooked.bulk_insert([{"name": "a"}, {"name": "b"}])
         assert sorted(calls) == ["after", "after", "before", "before", "once after", "once before"]
-        # one that already ran does nothing for whoever still has the old list, and isn't in the way of the fast path
+        # a hook that already ran does nothing if called from the old list and doesn't block the fast path
         assert waiting[0](None, None) is None
         del dal_sql.hooked._after_insert[:]
         Hooked.after_insert_once(lambda row, row_id: calls.append("last"))
@@ -707,7 +711,7 @@ def test_setup_leaves_settings_of_the_environment_alone(monkeypatch: pytest.Monk
     assert "from-env" not in toml.read_text() and "database" not in written and "dialect" not in written
     assert (written["folder"], written["input"]) == ("databases", "models.py")
 
-    # what the file says itself stays
+    # setup preserves the database value already in the file
     toml.write_text(toml.read_text().replace("[tool.typedal]", '[tool.typedal]\ndatabase = "sqlite://own.db"'))
     assert CliRunner().invoke(cli.app, ["setup", "--minimal"]).exit_code == 0
     assert tomli.loads(toml.read_text())["tool"]["typedal"]["database"] == "sqlite://own.db"

@@ -215,7 +215,7 @@ def test_async_workers_kwarg_wins_from_the_config(at_temp_dir):
 
 @pytest.fixture
 def clean_env(at_temp_dir, monkeypatch):
-    """Without the settings that the environment, or another test, contains."""
+    """Clears TypeDAL settings from the environment, including any set by another test."""
     for name in list(os.environ):
         if name.lower().removeprefix("typedal_") in TypeDALConfig.__annotations__:
             monkeypatch.delenv(name)
@@ -266,7 +266,7 @@ def test_dollar_signs_in_environment_values_are_kept(clean_env):
     assert config.to_migrate().migrate_uri == uri
     MigrateConfig.clear()
 
-    # but pyproject.toml can use variables, whose values are not expanded again
+    # pyproject.toml can still use variables, and their values are expanded only once
     clean_env.delenv("TYPEDAL_DATABASE")
     clean_env.setenv("DB_PASSWORD", "pa$word")
     Path("pyproject.toml").write_text(

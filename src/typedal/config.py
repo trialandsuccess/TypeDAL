@@ -271,7 +271,7 @@ def load_config(
     toml_path, toml = _load_toml(_use_pyproject)
     _dotenv_path, dotenv = _load_dotenv(_use_env)
 
-    # an empty environment (use_env=False) would skip the defaults in `${VAR:default}` too:
+    # an empty environment (use_env=False) would skip the defaults in `${VAR:default}` too
     expand_env_vars_into_toml_values(toml, dotenv or {"typedal": ""})
 
     connection_name = connection_name or dotenv.get("connection", "") or toml.get("default", "")
@@ -279,7 +279,7 @@ def load_config(
 
     combined = connection | dotenv | fallback
     combined = {k.replace("-", "_"): v for k, v in combined.items()}
-    # the environment holds much more than settings, which must not end up in an error message:
+    # keep only settings so other environment values stay out of error messages
     combined = {k: v for k, v in combined.items() if k in TypeDALConfig.__annotations__}
 
     combined["pyproject"] = toml_path
@@ -291,5 +291,5 @@ def load_config(
     for prop in TypeDALConfig.__annotations__:
         transform(combined, prop)
 
-    # use_env="no": variables are only filled in for pyproject.toml, which is done above
+    # use_env="no" because only pyproject.toml needs variable expansion, which already happened above
     return TypeDALConfig.load(combined, convert_types=True, use_env="no")

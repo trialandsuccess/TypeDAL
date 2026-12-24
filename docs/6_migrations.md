@@ -89,9 +89,9 @@ You can however overwrite the behavior as defined in the config. See all options
 typedal migrations.run --help
 ```
 
-> **BREAKING after 6.1.4:** `migrations.run` and `migrations.fake` always use TypeDAL's config and the flags you pass. The
-> variables of edwh-migrate, such as `DB_URI`, `MIGRATE_URI` and `MIGRATE_TABLE`, used to win from both, also from
-> `--db-uri`. During a run these variables have the values from the config, so migrations that read them see those.
+> **BREAKING after 6.1.4:** `migrations.run` and `migrations.fake` always use TypeDAL's config and the flags you pass.
+> edwh-migrate variables such as `DB_URI`, `MIGRATE_URI` and `MIGRATE_TABLE` used to override both the config and flags
+> such as `--db-uri`. During a run, migrations that read these variables get their values from the config.
 
 ## Related: TypeScript generation
 

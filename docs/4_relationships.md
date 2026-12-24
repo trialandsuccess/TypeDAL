@@ -170,23 +170,23 @@ class Tagged(TypedTable):
     post: Post
 ```
 
-Instead of a `condition`, it is recommended to define an `on`. Using a condition is possible too:
-`condition=lambda tag, post: (Tagged.tag == tag.id) & (Tagged.post == post.id)`. On a left join the pivot table is then
-joined together with the related table.
-In this example, `Tag` is connected to `Post` and vice versa via the `Tagged` table.
-It is recommended to use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly),
-since these use aliases under the hood, which prevents conflicts when joining the same table multiple times.
+Instead of a `condition`, it is recommended to define an `on`. A condition works too: `condition=lambda tag, post:
+(Tagged.tag == tag.id) & (Tagged.post == post.id)`. On a left join, the pivot table is then joined together with the
+related table. In this example, `Tag` is connected to `Post` and vice versa via the `Tagged` table. It is recommended to
+use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly), since these use
+aliases under the hood, which prevents conflicts when joining the same table multiple times.
 
-A relationship with `on` is a left join, unless you ask for an inner join with `join="inner"` or
-`.join("tags", method="inner")`. Then all joins in its list are inner joins, so only rows with a match are left.
+A relationship with `on` uses a left join by default. If you request an inner join with `join="inner"` or
+`.join("tags", method="inner")`, every join in the relationship's list uses an inner join, so only matching rows remain.
 
 > **BREAKING after 6.1.4:**
 >
-> - `join="inner"` and `method="inner"` were ignored for relationships with `on`, so rows without a match were included;
-> - a left joined `condition` through a pivot table used to combine every row with every row of the pivot table. No rows
->   came back at all when the pivot table was empty, and `where(Post.id == None)` also gave tags that do have posts;
-> - `Tagged.join("tag.posts")` now loads all posts of the tag, not only the one of that `Tagged` row (or none). This is about
->   a `condition` or `condition_and` that compares the table that the query starts with to both sides of the join.
+> - `join="inner"` and `method="inner"` were ignored for relationships with `on`, so rows without a match were included.
+> - A left join using `condition` through a pivot table used to combine every row with every row of the pivot table. It
+>   returned no rows if the pivot table was empty. `where(Post.id == None)` also returned tags that had posts.
+> - `Tagged.join("tag.posts")` now loads all posts for the tag. It used to load just the post for that `Tagged` row, or
+>   none. This applies when a `condition` or `condition_and` compares the query's starting table with both sides of the
+>   join.
 
 ## Lazy Loading and Explicit Relationships
 
@@ -214,9 +214,9 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
-> **BREAKING after 6.1.4:** the policy also applies to a relationship with the name of a table that references this one, such
-> as `sidekick` in the example above. Without a join, `hero.sidekick` used to be PyDAL's `Set` of referencing rows. That set
-> is still available as `hero._row.sidekick`, or as `hero.sidekick` when there is no relationship of that name.
+> **BREAKING after 6.1.4:** the policy also applies when a relationship shares its name with a table that references the
+> current table, as `sidekick` does above. Without a join, `hero.sidekick` used to return PyDAL's `Set` of referencing
+> rows. You can still get that set as `hero._row.sidekick`, or as `hero.sidekick` if no relationship has that name.
 
 ### Explicit Relationships
 

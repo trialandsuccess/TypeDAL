@@ -111,7 +111,7 @@ def cached_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TypeD
 
 
 def assert_cached_apart(*variants: t.Callable[[bool], t.Any]) -> None:
-    """Every variant gives the same with a cache (stored, then loaded) as without one."""
+    """Check that each variant gives the same result with a cache (stored, then loaded) as without one."""
     expected = [variant(False) for variant in variants]
     assert all(result != expected[0] for result in expected[1:])
     for _ in range(2):
@@ -356,12 +356,12 @@ def test_csv_import_permissions(dal_sqlite: TypeDAL) -> None:
 
     with pytest.raises(PermissionError, match="insert"):
         NoInsert.import_from_csv_file(io.StringIO("uuid\na\n"))
-    # a row with a known `unique` value is an update:
+    # a row with a matching `unique` value updates the existing row
     with pytest.raises(PermissionError, match="update"):
         NoUpdate.import_from_csv_file(io.StringIO(data))
     assert [row.name for row in NoUpdate.all()] == ["original"]
 
-    # new rows are no updates
+    # new rows are inserted
     NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,b\n"))
     NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,c\n"), transform=lambda line: line | {"name": "own"})
     NoUpdate.import_from_csv_file(io.StringIO(data), unique="")
@@ -386,7 +386,7 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
         model.insert(amount=1)
 
     assert Shared.where(id=1).collect_into(SharedView).first().update_record(amount=2).amount == 2
-    # the same target for a table with the same name, on another database:
+    # reuse the same target for a table with the same name in another database
     allowed = Shared.where(id=1).collect_into(SharedView).first()
     denied = restricted.where(id=1).collect_into(SharedView).first()
     seen = []
@@ -402,10 +402,10 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
         for write in (lambda: denied.update_record(amount=3), denied.delete_record):
             with pytest.raises(PermissionError):
                 write()
-        # the instances don't influence each other, in whatever order they are made:
+        # the instances behave independently regardless of creation order
         assert allowed.update_record(amount=4).amount == Shared(1).amount == 4
         allowed = Shared.where(id=1).collect_into(SharedView).first()
-    # a target that is a model itself, on the other database
+    # use a model from the other database as the target
     with pytest.raises(ValueError):
         restricted.where(id=1).collect_into(Shared)
     assert Shared._db is first and restricted(1).amount == 1
@@ -418,7 +418,7 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must be bound to table"):
         Unshared.collect_into(SharedView)
 
-    # a table that is defined again with other permissions:
+    # redefine the table with different permissions
     first.define(Shared, redefine=True, migrate=False, permissions={"update": False})
     with pytest.raises(PermissionError):
         Shared.where(id=1).collect_into(SharedView).first().update_record(amount=5)
@@ -491,7 +491,7 @@ def test_denied_read_holds_for_every_read(salaries: tuple[t.Any, t.Any], read: t
 def test_unreadable_tables_can_be_written(salaries: tuple[t.Any, t.Any]) -> None:
     person, salary = salaries
 
-    # the methods that return the row they write keep doing so
+    # write methods that return the written row still do so
     row = salary.insert(amount=1, person=2)
     assert row.update_record(amount=2).amount == 2
     assert salary.update(salary.id == row.id, amount=3).amount == 3
@@ -503,7 +503,7 @@ def test_unreadable_tables_can_be_written(salaries: tuple[t.Any, t.Any]) -> None
     assert salary.update(row, amount=9).amount == 9  # an instance that is already loaded
     assert row.delete_record() == 1
 
-    # other tables, and queries that leave the unreadable one out
+    # other tables and queries that omit the unreadable table still work
     assert person(1).name == person[1].name == "ann"
     assert person.join("salary").count() == person.count() == 1
 
@@ -585,7 +585,7 @@ def test_named_aliases_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any]) -> 
 
     assert doc.with_alias("doc") is doc._table
 
-    # a table that is defined again:
+    # redefine the table
     db.define(type(doc)("Doc", (TypedTable,), {"__annotations__": {"title": str}}), redefine=True, migrate=False)
     redefined = db.find_model("doc")
     assert redefined.with_alias("same_name").fields == ["id", "title"]
@@ -598,7 +598,7 @@ def test_joins_apply_the_common_filter_of_an_alias(tenants: tuple[t.Any, t.Any])
 
     for name in ("docs", "raw_docs", "raw_on"):
         assert related(owner.join(name), name) == TENANT_TITLES[1]
-    # a relationship to the same table: the filter applies to the parent and to the child
+    # for a self-referential relationship, the filter applies to both the parent and the child
     parents = doc.where(doc.parent == 0).join("children")
     assert [row.title for row in parents.collect()] == ["one"]
     assert related(parents, "children") == ["child of one"]
@@ -629,7 +629,7 @@ def test_raw_conditions_keep_the_filters(tenants: tuple[t.Any, t.Any]) -> None:
             db(condition).select(owner.ALL, doc.ALL, left=on),
             db(owner.id > 0).select(owner.ALL, doc.ALL, left=[on]),
             db(condition).select(owner.ALL, doc.ALL, join=on),
-            # a normal condition that doesn't mention the table either:
+            # a regular query condition that also omits the table
             db(condition)(owner.id > 0).select(owner.ALL, doc.ALL),
             db(owner.id > 0)(condition).select(owner.ALL, doc.ALL),
             db((owner.id > 0) & raw).select(owner.ALL, doc.ALL),
@@ -648,7 +648,7 @@ def test_raw_conditions_keep_the_filters(tenants: tuple[t.Any, t.Any]) -> None:
         with pytest.raises(RuntimeError):
             db(condition).update(title="changed")
 
-    # an expression that has a table itself, and the dictionary form
+    # an expression that references a table, and the dictionary form
     assert titles(db(doc.title.upper()).select()) == []
     assert db({"op": "1 = 1", "first": None}).select(doc.id.count()).first()[doc.id.count()] == 2
 
@@ -690,7 +690,7 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
         for name in ("it's", "back\\slash", "plain"):
             JsonAccount.insert(meta={"name": name})
 
-        # Postgres has no `=` for json, so there it is the text of a key that is compared:
+        # compare the key's value as text on Postgres because it has no `=` operator for json
         meta = JsonAccount.meta
         values = [meta.json_key_value("name"), meta.json_path_value("{name}")] if is_postgres else [meta]
         quoted = "a 'quoted' word"
@@ -888,7 +888,7 @@ def saving(dal_sql: TypeDAL, request: pytest.FixtureRequest) -> Iterator[tuple[t
 
 
 def active_only(post: t.Any) -> t.Any:
-    """The post with its active author and tags; author 2 and tag 2 are left out."""
+    """Returns the post with its active author and tags. Author 2 and tag 2 are left out."""
     return post.join("author", "tags", method="left", condition_and=lambda _, tag: tag.active == True).first()
 
 
@@ -906,9 +906,9 @@ def test_saving_keeps_references_that_the_join_left_out(saving: tuple[t.Any, ...
     row.title = "new"
     assert row.update_record() is row
     assert stored(post) == ("new", 2, [1, 2])
-    assert row.author is None and [_.name for _ in row.tags] == ["a"]  # still what was joined
+    assert row.author is None and [_.name for _ in row.tags] == ["a"]  # the joined author and tags stay as loaded
 
-    # and a reference that was found stays joined
+    # a matching joined reference also stays loaded after the update
     row = post.join("author", "tags", method="left").first()
     row.update_record(title="newer")
     assert stored(post) == ("newer", 2, [1, 2])
@@ -929,7 +929,7 @@ def test_saving_changes_to_joined_references(saving: tuple[t.Any, ...]) -> None:
     assert save(lambda row: setattr(row, "author", tag(3))) == (3, [1, 2])
     assert save(lambda row: setattr(row, "author", None)) == (None, [1, 2])
     assert save(lambda row: setattr(row, "tags", [tag(3)])) == (2, [3])
-    # lists that are changed in place; tag 2 was not in the list, so it stays
+    # edit the list in place, keeping tag 2 because it was absent from the loaded list
     assert save(lambda row: row.tags.append(tag(3))) == (2, [1, 2, 3])
     assert save(lambda row: row.tags.clear()) == (2, [2])
 

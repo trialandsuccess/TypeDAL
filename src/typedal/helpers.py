@@ -67,9 +67,11 @@ def _cls_annotations(c: type) -> dict[str, type]:  # pragma: no cover
 
 def _merge_mro(cls: type, contents: t.Callable[[type], t.Mapping[str, t.Any]]) -> AnyDict:
     """
-    What a class has and inherits; for a name that several classes have, the one closest to `cls` counts.
+    Merge a class's own and inherited contents.
 
-    The names are in the order of a ChainMap over the reversed MRO, since that decides the order of the columns.
+    For duplicate names, use the value from the class closest to `cls` in the MRO.
+
+    Use a ChainMap over the reversed MRO to order names, which determines the column order.
     """
     per_class = [contents(c) for c in reversed_mro(cls)]
     nearest: AnyDict = {}
@@ -86,7 +88,7 @@ def _all_annotations(cls: type) -> dict[str, type]:
 
 
 def annotated_later(cls: type, name: str) -> bool:
-    """Whether a subclass replaced an inherited `name = TypedField(...)` by a plain annotation."""
+    """Check whether a subclass replaced an inherited `name = TypedField(...)` with a plain annotation."""
     for klass in cls.__mro__:  # pragma: no branch - the caller found the name in one of these
         if name in vars(klass):
             return False

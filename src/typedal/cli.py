@@ -128,9 +128,9 @@ def _get_question[T](prop: str, annotation: t.Type[T]) -> AnyDict | None:  # pra
 
 def _only_from_environment(config: TypeDALConfig, config_file: str | None, section: AnyDict) -> set[str]:
     """
-    The settings that come from the environment or `.env` and not from the `[tool.typedal]` section.
+    Return settings from the environment or `.env` that are absent from `[tool.typedal]`.
 
-    They stay where they are: setup only writes the settings of the project itself to pyproject.toml.
+    Setup leaves those settings in place and writes only project settings to pyproject.toml.
     """
     without_env = load_config(config_file, _use_env=False)
     in_section = {key.replace("-", "_") for key in section}
@@ -339,7 +339,8 @@ def _as_environment(config: "MigrateConfig") -> Generator[None]:
     """
     Make the environment match this config.
 
-    edwh-migrate reads its options from the environment again when it runs, over the config it is given.
+    When edwh-migrate runs, it rereads its options from the environment and gives them precedence over the supplied
+    config.
     """
     before = dict(os.environ)
     options = {

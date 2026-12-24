@@ -1,4 +1,4 @@
-"""Fixes that existing code can notice; the docs mark each of them as BREAKING."""
+"""Tests for fixes that existing code can notice. The docs mark each of them as BREAKING."""
 
 import asyncio
 import contextvars
@@ -61,12 +61,12 @@ def test_where_lambda_results(docs: t.Any) -> None:
     # the arguments of one where() are alternatives
     assert ids(docs.where(lambda doc: False, lambda doc: doc.owner == 1).collect()) == [1, 4]
     assert ids(docs.where(lambda doc: None, lambda doc: doc.owner == 1).collect()) == [1, 4]
-    # also with an argument for a joined table, which is called later
+    # also applies to a callable that takes a joined table and runs later
     joined = docs.join("notes")
     assert joined.where(lambda doc, notes: False).count() == 0
     assert ids(joined.where(lambda doc, notes: notes.text == "draft").collect()) == [1]
 
-    # nothing is written for False either
+    # a False condition also prevents writes
     assert docs.where(lambda doc: False).delete() == docs.where(lambda doc: False).update(owner=3) == []
     assert docs.count() == 4
 
@@ -93,7 +93,7 @@ def test_raw_conditions_are_kept_together(docs: t.Any) -> None:
         assert builder.count() == 1
     assert ids(db((docs.owner == 1) & raw).select(docs.ALL)) == [1]
     assert ids(docs.where(raw).collect()) == [1, 2, 3]
-    # | on an expression is the comma of an ORDER BY
+    # | combines expressions with a comma for ORDER BY
     assert ids(docs.where(raw, docs.owner == 1).collect()) == [1, 2, 3, 4]
     assert ids(docs.where(lambda doc: raw, {"owner": 1}).collect()) == [1, 2, 3, 4]
 
@@ -132,7 +132,7 @@ def test_limited_writes_follow_the_joins(docs: t.Any) -> None:
     note = docs._db.break_note
     note.insert(doc=3, text="z")
     docs._db.commit()
-    # only 1 and 3 have notes, and 3 has the last one
+    # only documents 1 and 3 have notes, and document 3 has the last note
     for builder, expected in (
         (docs.join("notes", method="inner").select(limitby=(0, 1), orderby=~docs.id), [3]),
         (docs.join("notes").select(limitby=(0, 2), orderby=~docs.id), [3, 4]),
@@ -176,7 +176,7 @@ def test_a_column_called_key(dal_sqlite: TypeDAL) -> None:
     assert KeySetting(key="twice", _orderby=~KeySetting.id).value == "y"
     KeySetting.where(key="twice").delete()
 
-    # without such a column it is still the id
+    # without a key column, key still refers to the id
     @dal_sqlite.define()
     class NoKey(TypedTable):
         name: str
@@ -228,7 +228,7 @@ def make_item(db: TypeDAL, n: int, **options: t.Any) -> t.Any:
 
 
 def stored(db: TypeDAL) -> list[int]:
-    db.rollback()  # only what was committed
+    db.rollback()  # discard uncommitted changes before reading
     return [n for (n,) in db.executesql("SELECT n FROM db_item")]
 
 
@@ -268,7 +268,7 @@ def test_a_collect_into_target_follows_its_database(two_dbs: tuple[TypeDAL, Type
     assert asyncio.run(from_one.delete_record_async()) == 1
     assert stored(first) == [] and stored(second) == [20]
 
-    # the models keep their own tables, and a model of another database is no target
+    # each model keeps its own table, and collect_into() rejects targets from another database
     assert one._db is first and two._db is second
     with pytest.raises(ValueError, match="of another database"):
         one.collect_into(two)
@@ -281,7 +281,7 @@ def test_a_collect_into_target_does_not_share_permissions(two_dbs: tuple[TypeDAL
     row = one.where(id=1).collect_into(SharedView).first()
     two.where(id=1).collect_into(SharedView)
     assert row.update_record(n=3).n == 3
-    # the table of a model has the permissions of that model
+    # each model's table has that model's permissions
     assert one._table._permissions["update"] and not two._table._permissions["update"]
 
 
@@ -292,7 +292,7 @@ def test_a_collect_into_target_can_be_a_model_of_the_same_table(two_dbs: tuple[T
     db.define(new, redefine=True, migrate=False)
 
     assert isinstance(old.where(id=1).collect_into(new).first(), new)
-    assert new._table is db.db_item  # a model stays as it was defined
+    assert new._table is db.db_item  # the target model keeps its original table binding
 
 
 def test_a_collect_into_target_keeps_its_relationships(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
@@ -395,7 +395,7 @@ def test_worker_threads_see_context_variables(events: t.Any) -> None:
         events._common_filter = lambda _: events.who == current_user.get()
         assert [row.tag for row in await events.orderby(events.id).collect_async()] == ["flat", "session"]
 
-        # changes on the worker don't come back, and don't stay there
+        # context variable changes on the worker neither reach the caller nor persist between calls
         await db.run_sync(lambda: current_user.set("worker"))
         assert current_user.get() == await db.run_sync(current_user.get) == "alice"
 
@@ -417,7 +417,7 @@ def test_entering_a_session_again_joins_it(events: t.Any) -> None:
             await save(session, "inner")
             await save(session, "again")
         assert len(db._async_workers._idle) == 1
-        # used nested first, and by itself afterwards
+        # use the session inside another session first, then on its own
         async with db.session():
             await save(session, "nested")
         await save(session, "alone")
@@ -549,7 +549,7 @@ def test_migrations_use_the_config(tmp_path: Path, variable: str, args: list[str
     }
     env |= {variable: "sqlite://environment.db", "PYTHONPATH": str(Path(__file__).parent.parent)}
 
-    # a process of its own, because edwh-migrate keeps its config and migrations
+    # run the command in a separate process because edwh-migrate keeps its config and migrations
     command = [sys.executable, "-c", "from src.typedal.cli import app; app()", *args]
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
 
@@ -565,8 +565,8 @@ def test_the_environment_matches_the_migrate_config(monkeypatch: pytest.MonkeyPa
     config = MigrateConfig.load({"migrate_uri": "sqlite://app.db", "create_flag_location": False, "redis_host": None})
     monkeypatch.setenv("db_uri", "sqlite://environment.db")
     monkeypatch.setenv("CREATE_FLAG_LOCATION", "1")
-    monkeypatch.setenv("REDIS_HOST", "redis")  # typedal has no value for this one
-    monkeypatch.setenv("MIGRATION_ORDERING_MODE", "intertwined")  # and no setting for this one
+    monkeypatch.setenv("REDIS_HOST", "redis")  # typedal has no value for REDIS_HOST
+    monkeypatch.setenv("MIGRATION_ORDERING_MODE", "intertwined")  # typedal has no setting for MIGRATION_ORDERING_MODE
 
     with _as_environment(config):
         assert os.environ["DB_URI"] == os.environ["MIGRATE_URI"] == "sqlite://app.db"

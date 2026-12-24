@@ -90,10 +90,10 @@ def reorder_fields(
 
 def attach_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
     """
-    Set the (initial) value of a joined relationship.
+    Set the initial value of a joined relationship.
 
-    A relationship can have the name of a reference column. The row then keeps the stored id (or ids), because
-    `update_record()` writes that.
+    If the relationship shares a reference column's name, keep the stored id or ids in the row so `update_record()`
+    writes those ids.
     """
     row = record.__dict__.get("_row") if isinstance(record, _TypedTable) else None
     if row is None or name not in row.__dict__:
@@ -107,7 +107,7 @@ def attach_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
 
 
 def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
-    """Add a record to a joined relationship that holds a list, after `attach_joined`."""
+    """Append a record to a joined relationship's list after `attach_joined`."""
     record[name].append(value)
     joined = record.__dict__.get("_joined")
     if joined and joined.get(name) is not None:
@@ -116,14 +116,14 @@ def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
 
 def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[int] | None]) -> None:
     """
-    Copy changes made in place to a joined list (`post.tags.append(tag)`) to the ids in the row.
+    Update the row's ids to reflect in-place changes to a joined list (`post.tags.append(tag)`).
 
-    Ids that the join left out are not in that list, so they are kept.
+    Preserve ids the join left out of the list.
     """
     for name, before in joined.items():
         records, stored = record.__dict__.get(name), row.__dict__[name]
         if before is None or records is stored or not isinstance(records, list):
-            # a single record, or a list that was replaced: assigning already updated the row
+            # skip single records and replaced lists because assignment already updated the row
             continue
 
         ids = [int(related) for related in records]
@@ -141,18 +141,18 @@ def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[i
 
 def alias_table(table: Table, alias: str) -> Table:
     """
-    `table.with_alias(alias)`, with the common filter and tenant that `table` has now.
+    Return `table.with_alias(alias)` with the current common filter and tenant from `table`.
 
-    PyDAL keeps every alias until the next commit or rollback and returns that copy when the name is used again. For a
-    joined relationship that happens by itself, and the copy would still filter on the tenant it was made for.
+    PyDAL caches each alias until the next commit or rollback and reuses it when the name is used again. Joined
+    relationships reuse aliases automatically, so a cached alias would still filter by its original tenant.
     """
     aliased = table.with_alias(alias)
     if aliased is table or aliased is vars(table._db).get(alias):
-        # not an alias but a table, which PyDAL returns when it has this name
+        # PyDAL returns the table itself when a table already has the requested alias name
         return aliased
 
     if getattr(aliased, "_typedal_source", table) is not table:
-        # made from a table that was defined again since
+        # the table was redefined after this alias was created
         delattr(table._db._aliased_tables, alias)
         aliased = table.with_alias(alias)
     setattr(aliased, "_typedal_source", table)
@@ -162,7 +162,7 @@ def alias_table(table: Table, alias: str) -> Table:
         aliased[tenant].default = table[tenant].default
 
     if common_filter := table._common_filter:
-        # the filter is written for the table itself, so make it about the alias:
+        # rewrite the filter to reference the alias in place of the source table
         names = {table._tablename: aliased}
         aliased._common_filter = lambda query: _rewrite_tables(common_filter(query), names)
     else:
@@ -172,7 +172,7 @@ def alias_table(table: Table, alias: str) -> Table:
 
 
 def lookup_row(table: Table, values: AnyDict) -> Row | None:
-    """The first row with these values. In `table(**values)`, a column called `key` would be taken for the id."""
+    """Return the first row matching these values. `table(**values)` would interpret a column named `key` as the id."""
     if "key" not in values or "key" not in table.fields:
         return table(**values)
     options = {name: value for name, value in values.items() if name in ("_orderby", "_for_update")}
@@ -180,7 +180,7 @@ def lookup_row(table: Table, values: AnyDict) -> Row | None:
     return table(match_fields(fields), **options)
 
 
-# what binds a model to a database: this belongs to the model, and not to the pydal table it is (or was) bound to
+# store database bindings on the model independently of its current or former pydal table
 _MODEL_BINDINGS = frozenset(("_db", "_table", "_relationships", "_upsert_hook_registrations"))
 
 
@@ -239,9 +239,9 @@ class TableMeta(type):
 
     def _borrow(self, db: TypeDAL, table: Table, permissions: Permissions | None) -> None:
         """
-        Bind a collect_into target to the table of another model, or move it to the same table of another database.
+        Bind a collect_into target to another model's table, or move the target to the same table in another database.
 
-        Not via __setattr__, which would copy the permissions of the target to that table.
+        Set attributes directly because __setattr__ would copy the target's permissions to that table.
         """
         type.__setattr__(self, "_relationships", self._relationships or {})
         type.__setattr__(self, "_permissions", merge_permissions(permissions))
@@ -324,7 +324,7 @@ class TableMeta(type):
         """
         table = self._ensure_table_defined()
         if str(item).isdigit() or isinstance(item, dict):
-            # PyDAL looks up a row for these
+            # PyDAL looks up a row for these keys
             require_permission(self._permissions, "read")
         return table[item]
 
@@ -971,7 +971,9 @@ class TableMeta(type):
     def _refuse_csv_updates(
         self, table: Table, unique: str, transform: t.Callable[[AnyDict], AnyDict] | None
     ) -> t.Callable[[AnyDict], AnyDict]:
-        """Extend a csv `transform` to refuse lines PyDAL would update: those with an existing `unique` value."""
+        """
+        Extend a CSV `transform` to reject lines with an existing `unique` value that PyDAL would use to update a row.
+        """
 
         def checked(line: AnyDict) -> AnyDict:
             if unique in line and table._db(table[unique] == line[unique]).count():
@@ -1021,16 +1023,16 @@ class TableMeta(type):
         fn: t.Callable[P, R],
         register: t.Callable[[t.Callable[P, R | None]], None] | None = None,
     ) -> t.Type[T_MetaInstance]:
-        """Add a hook to the table's list for `event` (e.g. `_after_insert`) that runs for the first call only."""
+        """Add a one-time hook to the table's list for `event` (e.g. `_after_insert`)."""
         pending = [fn]
 
         @functools.wraps(fn)
         def wraps(*a: P.args, **kw: P.kwargs) -> R | None:
             try:
                 once = pending.pop()
-            except IndexError:  # a bulk insert or another thread is still going through the old list
+            except IndexError:  # a bulk insert or another thread is still iterating over the old hook list
                 return None
-            # a new list: whoever is going through the current one would skip the hook after this one
+            # replace the list because removing this hook in place would make active iterators skip the next hook
             table = cls._ensure_table_defined()
             setattr(table, event, [hook for hook in getattr(table, event) if hook is not wraps])
             return once(*a, **kw)
@@ -1348,13 +1350,13 @@ class _TypedTable(metaclass=TableMeta):
     @classmethod
     def _is_readable(cls, field_name: str) -> bool:
         """
-        Whether a field can be shown in dumps and schemas.
+        Check whether a field can be shown in dumps and schemas.
 
-        The setting of the database field counts, which can be changed at any time.
+        Use the database field's current readability setting, which can change at any time.
         """
         defined = next((vars(klass)[field_name] for klass in cls.__mro__ if field_name in vars(klass)), None)
         if isinstance(defined, TypedField) and defined._field is None and not defined.kwargs.get("readable", True):
-            # not bound itself, for example on the target of a collect_into()
+            # the field itself is unbound, as it can be on a collect_into() target
             return False
 
         field = getattr(cls._table, to_snake(field_name), None) if cls._table is not None else defined
@@ -1839,8 +1841,8 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         if not fields:
             _store_changed_lists(self, row, joined)
         new_row = row.update_record(**fields)
-        # only the data: the row also holds PyDAL's own update_record and delete_record, which would replace this
-        # instance's methods and so skip its permissions
+        # copy only row data so PyDAL's update_record and delete_record don't replace the instance methods that enforce
+        # permissions
         data = dict(new_row).items()
         data = [(key, val) for key, val in data if not (callable(val) or isinstance(val, LazySet))]
         # joined records stay on the instance, unless this update replaced them
@@ -1887,7 +1889,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         return await run_async(cls._ensure_db(), update, query, **fields)
 
     def _own_db(self) -> TypeDAL:
-        """The database this row came from; the model can be bound to another one by now."""
+        """Return the database this row came from. The model may now be bound to a different database."""
         updater = self._row.get("update_record") if self._row else None
         return updater.db if isinstance(updater, RecordUpdater) else type(self)._ensure_db()
 
@@ -2083,10 +2085,10 @@ _BACK_REFERENCES: "weakref.WeakKeyDictionary[type, tuple[t.Any, tuple[str, ...]]
 
 def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:
     """
-    The relationships of a model that pydal's back-references would hide.
+    Return the names of model relationships that pydal's back-references would hide.
 
-    pydal adds a LazySet to every row for each table that references it, under the name of that table. A relationship
-    of that name (`sidekick` for the table `sidekick`) has to win from it, so its lazy policy applies.
+    pydal adds a LazySet to each row under the name of each table that references it. A relationship with the same name
+    (`sidekick` for the table `sidekick`) takes precedence so its lazy policy applies.
     """
     table = _type_getattribute(cls, "_table")
     relationships = _type_getattribute(cls, "_relationships")
@@ -2104,7 +2106,9 @@ def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:
 
 
 def drop_back_references(own: dict[str, t.Any], names: tuple[str, ...]) -> None:
-    """Take pydal's sets (see back_reference_names) from an instance's __dict__; its row keeps them."""
+    """
+    Remove pydal's back-reference sets from the instance's __dict__ (see back_reference_names). The row keeps them.
+    """
     for name in names:
         if type(own.get(name)) is LazySet:
             del own[name]

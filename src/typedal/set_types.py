@@ -77,15 +77,15 @@ def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
 
 
 def is_raw_condition(condition: object) -> t.TypeIs[Expression | str]:
-    """Whether this is a condition PyDAL doesn't treat as a Query: `sql_expression()` or a string with SQL."""
+    """Check for a condition PyDAL doesn't treat as a Query, such as `sql_expression()` or a SQL string."""
     return isinstance(condition, (PydalExpression, str)) and not isinstance(condition, PydalField) and bool(condition)
 
 
 def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool | None = None) -> Query:
     """
-    Turn a raw condition into a Query, because PyDAL applies common and tenant filters to a Query only.
+    Convert a raw condition to a Query because PyDAL applies common and tenant filters only to a Query.
 
-    It is put between parentheses, since those filters are added with AND and the condition can contain an OR.
+    Wrap the condition in parentheses because the filters are added with AND and the condition can contain OR.
     """
 
     def grouped(raw: Expression | str, query_env: dict[str, t.Any] | None = None) -> str:
@@ -97,7 +97,7 @@ def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool |
 
 
 def _contains_raw_sql(node: object) -> bool:
-    """Whether there is raw SQL anywhere in this query, which can use tables that PyDAL doesn't know about."""
+    """Check for raw SQL anywhere in the query. Raw SQL can reference tables PyDAL doesn't know about."""
     if not isinstance(node, (PydalQuery, PydalExpression)) or isinstance(node, PydalField):
         return False
     if isinstance(node.op, str) or getattr(node.op, "__name__", None) == "raw":
@@ -106,14 +106,14 @@ def _contains_raw_sql(node: object) -> bool:
 
 
 def set_for(db: DAL, query: t.Any, ignore_common_filters: bool | None = None) -> UpdateSet:
-    """The Set for a query or raw condition."""
+    """Return the Set for a query or raw condition."""
     if is_raw_condition(query):
         query = as_query(db, query, ignore_common_filters)
     return RawSet(db, query) if _contains_raw_sql(query) else UpdateSet(db, query)
 
 
 def is_raw_sql(condition: object) -> bool:
-    """Whether this is an expression with SQL as text, which PyDAL doesn't put between parentheses."""
+    """Check for an expression containing raw SQL text. PyDAL leaves that text unparenthesized."""
     return (
         isinstance(condition, PydalExpression)
         and not isinstance(condition, PydalQuery)
@@ -131,7 +131,7 @@ class UpdateSet(Set):
         if is_raw_condition(query):
             query = as_query(self.db, query, ignore_common_filters)
         rows = super().where(query, ignore_common_filters=ignore_common_filters)
-        # never an AffectedSet: a narrowed one no longer matches its affected_ids
+        # narrowing an AffectedSet can change which rows match its affected_ids, so rebuild the set from the query
         return set_for(self.db, rows.query)
 
     def _update_row(self, fields: dict[str, t.Any]) -> tuple[Table, OpRow]:
@@ -180,10 +180,10 @@ class UpdateSet(Set):
 
 class RawSet(UpdateSet):
     """
-    A Set whose query contains raw SQL, so it doesn't say (all of) the tables it is about.
+    Represent a Set whose raw SQL query may reference tables PyDAL can't identify.
 
-    PyDAL applies the common and tenant filters of the tables in the query. Here those of the selected tables are used
-    as well.
+    PyDAL applies common and tenant filters for the tables it finds in the query. This Set also applies those filters
+    for the selected tables.
     """
 
     def _filtered(self, fields: tuple[t.Any, ...], attributes: dict[str, t.Any]) -> UpdateSet:
@@ -199,7 +199,7 @@ class RawSet(UpdateSet):
         related = adapter.tables(*joins, attributes.get("orderby"), attributes.get("groupby"))
         tables = adapter.tables(*adapter.expand_all(fields, related)) | related
         for join in joins:
-            # the filters of a joined table belong in its ON clause, where PyDAL puts them itself
+            # PyDAL applies a joined table's filters in its ON clause
             if isinstance(join, PydalExpression):
                 tables.pop(join.first._tablename, None)
 

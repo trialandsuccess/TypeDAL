@@ -440,7 +440,7 @@ def current_session(db: "TypeDAL") -> "AsyncSession | None":
         return None
     try:
         task = asyncio.current_task()
-    except RuntimeError:  # no event loop: a worker thread, which sees the context of its caller
+    except RuntimeError:  # no event loop: this is a worker thread, which runs with the context of its caller
         return None
 
     return binding.session if binding.task is task else None
@@ -459,7 +459,7 @@ class AsyncSession:
         self._db = db
         self._worker: ConnectionWorker | None = None
         self._token: contextvars.Token[dict[int, SessionBinding]] | None = None
-        # one entry per `async with`: the session of the outer block it joined (possibly this same one), if any
+        # each `async with` records the outer block's session it joined, if any, which may be this same session
         self._joined: list[AsyncSession | None] = []
 
     async def __aenter__(self) -> "AsyncSession":
@@ -470,7 +470,7 @@ class AsyncSession:
             return outer
 
         if self._joined:
-            raise RuntimeError("This session is in use by another task; open one with db.session() in every task")
+            raise RuntimeError("This session is in use by another task. Open a session with db.session() in each task")
 
         sessions = dict(ACTIVE_SESSIONS.get({}))
         sessions[id(self._db)] = SessionBinding(self, asyncio.current_task())
@@ -503,7 +503,7 @@ class AsyncSession:
             if self._token is not None:  # pragma: no branch - defensive, exit always follows enter
                 ACTIVE_SESSIONS.reset(self._token)
                 self._token = None
-            # only now, so no other task can enter this session while it is being settled:
+            # pop the entry after settling the session so another task can't enter during settlement
             self._joined.pop()
 
     async def run_sync[**P, T](self, fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -521,7 +521,7 @@ class AsyncSession:
 
     @property
     def _outer(self) -> "AsyncSession | None":
-        """Another session this one has joined, which then has the connection and the transaction."""
+        """Return the other session this one joined. That session holds the connection and transaction."""
         outer = self._joined[-1] if self._joined else None
         return None if outer is self else outer
 
@@ -600,7 +600,7 @@ class AsyncSession:
 
 
 def _in_context[T](call: t.Callable[[], T]) -> t.Callable[[], T]:
-    """Let `call` see the caller's context variables on the worker thread, as `asyncio.to_thread` does."""
+    """Run `call` on the worker thread with the caller's context variables, as `asyncio.to_thread` does."""
     return functools.partial(contextvars.copy_context().run, call)
 
 

@@ -197,20 +197,20 @@ unit in one `run_sync` callback.
 Nesting `db.session()` inside an existing session in the same task joins the outer one: one
 transaction, not two. There are no savepoints.
 
-Entering the same session object again, for example in a helper that gets the session as an argument, joins the outer
-block in the same way. A session object can only be used by one task at a time: entering it in another task raises a
-`RuntimeError`.
+Entering the same session object again joins the outer block in the same way. This also applies if you pass the session
+as an argument to a helper that enters it. Only one task can use a session object at a time. Entering it in another task
+raises a `RuntimeError`.
 
-> **BREAKING after 6.1.4:** nesting one session object used to lose its writes without an error. They are now committed at the
-> end of the outer block.
+> **BREAKING after 6.1.4:** entering the same session object in a nested block used to discard its writes without an
+> error. Those writes now commit at the end of the outer block.
 
 ### Context variables
 
-> **BREAKING after 6.1.4:** code that runs on a worker thread sees the caller's `ContextVar`s, as with `asyncio.to_thread()`.
-> This goes for hooks, common filters, `where()` lambdas and `run_sync()` callbacks. They used to see the default value (or
-> get a `LookupError`), so a filter on the current user or tenant can now select other rows. A value that is set on the
-> worker thread is gone after that call, also for the next call in the same session: `await db.run_sync(user.set, "alice")`
-> no longer has an effect. Set it in the task itself.
+> **BREAKING after 6.1.4:** code that runs on a worker thread sees the caller's `ContextVar`s, as with
+> `asyncio.to_thread()`. This applies to hooks, common filters, `where()` lambdas and `run_sync()` callbacks. They used
+> to see the default value or get a `LookupError`. A filter on the current user or tenant can now select different rows.
+> Values set on the worker thread are discarded after the call, even if the next call uses the same session.
+> `await db.run_sync(user.set, "alice")` no longer affects later calls. Set the value in the task itself.
 
 ## Concurrency and connections
 

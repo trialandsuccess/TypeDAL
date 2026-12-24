@@ -33,7 +33,7 @@ def build_stock_instance[T_Table: _TypedTable](
     storage: dict[str, t.Any],
     hidden: tuple[str, ...] = (),
 ) -> T_Table:
-    """Construct a stock TypedTable instance from a plain Row dict; `hidden` comes from back_reference_names."""
+    """Construct a stock TypedTable instance from a plain Row dict. `hidden` is the result of back_reference_names."""
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
     own["_row"] = inner_row
@@ -158,7 +158,11 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
 
 
 def _set_value(record: _TypedTable | Row, is_stock: bool, name: str, value: t.Any) -> None:
-    """`attach_joined(record, name, value)`, only faster for a stock instance where `name` is no reference column."""
+    """
+    Set the value as `attach_joined(record, name, value)` does.
+
+    Use a faster path for a stock instance when `name` isn't a reference column.
+    """
     if is_stock and name not in record.__dict__["_row"].__dict__:
         record.__dict__[name] = value
     else:

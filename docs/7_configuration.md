@@ -181,8 +181,8 @@ database = "psql://user:${DB_PASSWORD:defaultpass}@host:5432/database"
 DB_PASSWORD="secretpassword"
 ```
 
-Use `${VAR:default}` syntax. If `VAR` is not set, `default` is used.
-This only applies to `pyproject.toml`: a `$` in the value of an environment variable is used as it is.
+Use `${VAR:default}` syntax. If `VAR` is not set, TypeDAL uses `default`. This syntax applies only in `pyproject.toml`.
+A `$` in an environment variable's value stays literal.
 
 ## TypeDAL() Constructor Options
 
