@@ -25,7 +25,6 @@ from .rows import PaginatedRows, TypedRows
 from .tables import TableMeta, TypedTable, _TypedTable
 from .types import Field, OpRow, Reference, Row, Rows, Set, T_MetaInstance, Table
 
-
 _DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
 _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
     weakref.WeakKeyDictionary()
