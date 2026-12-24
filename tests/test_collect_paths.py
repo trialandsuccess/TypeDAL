@@ -15,7 +15,7 @@ from src.typedal.helpers import prepare_select
 from src.typedal.pydal_compat import SQLite
 from src.typedal.set_types import UpdateSet
 
-from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db, norm  # noqa: F401 - fixture
+from .compat_support import adapters, is_postgres, make_db, norm
 
 
 class PathOwner(TypedTable):
@@ -29,18 +29,16 @@ class PathPet(TypedTable):
 
 
 @pytest.fixture
-def pdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:  # noqa: F811
-    db = make_db(compat_uri, tmp_path)
-    db.define(PathOwner)
-    db.define(PathPet)
+def pdb(db_cached: TypeDAL, statements: list[str]) -> t.Any:
+    db_cached.define(PathOwner)
+    db_cached.define(PathPet)
     for index in range(5):
         owner = PathOwner.insert(name=f"owner {index}")
         PathPet.insert(owner=owner, name=f"pet {index}a")
         PathPet.insert(owner=owner, name=f"pet {index}b")
-    db.commit()
+    db_cached.commit()
     statements.clear()
-    yield db
-    drop_all(db)
+    return db_cached
 
 
 def counts(statements: list[str]) -> list[str]:

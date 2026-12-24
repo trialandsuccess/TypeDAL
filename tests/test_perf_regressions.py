@@ -10,7 +10,7 @@ import pytest
 from pydal import Field
 from pydal.objects import Row, Rows
 
-from src.typedal import TypedField, TypedTable, _hydration, parsing, relationship
+from src.typedal import TypeDAL, TypedField, TypedTable, _hydration, parsing, relationship
 from src.typedal.caching import clear_cache
 from src.typedal.mixins import PydanticMixin, dump_pydantic
 from src.typedal.pydal_compat import SQLite, SQLiteDialect
@@ -19,9 +19,7 @@ from src.typedal.serializers import as_json
 from src.typedal.set_types import ids_query
 from src.typedal.tables import row_as_dict
 
-from .compat_support import SQLiteRepresenter, adapters, compat_uri, dialects, drop_all, make_db, representers
-
-__all__ = ["compat_uri"]
+from .compat_support import SQLiteRepresenter, adapters, dialects, make_db, representers
 
 
 set_items: list[str] = []
@@ -60,17 +58,15 @@ class RegSecret(TypedTable, PydanticMixin):
 
 
 @pytest.fixture
-def db(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path)
+def db(db_cached: TypeDAL) -> t.Any:
     for model in (RegAuthor, RegPost, RegOwnRows, RegSecret):
-        db.define(model)
+        db_cached.define(model)
     for name in ("a", "b"):
         author = RegAuthor.insert(name=name)
         for index in range(3):
             RegPost.insert(title=f"{name}{index}", author=author)
-    db.commit()
-    yield db
-    drop_all(db)
+    db_cached.commit()
+    return db_cached
 
 
 def test_a_reference_to_an_undefined_table_can_be_selected(db: t.Any) -> None:
@@ -370,14 +366,10 @@ def test_no_ids_match_nothing(db: t.Any) -> None:
     assert db(ids_query(db.reg_post, [])).count() == 0
 
 
-def test_no_composite_keys_match_nothing(tmp_path: Path) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'keyed.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        keyed = db.define_table("reg_keyed", Field("a", "integer"), Field("b", "integer"), primarykey=["a", "b"])
-        keyed.insert(a=1, b=2)
-        assert db(ids_query(keyed, [])).count() == 0
-    finally:
-        db.close()
+def test_no_composite_keys_match_nothing(dal_sqlite: TypeDAL) -> None:
+    keyed = dal_sqlite.define_table("reg_keyed", Field("a", "integer"), Field("b", "integer"), primarykey=["a", "b"])
+    keyed.insert(a=1, b=2)
+    assert dal_sqlite(ids_query(keyed, [])).count() == 0
 
 
 def test_encode_with_an_encoder_class() -> None:

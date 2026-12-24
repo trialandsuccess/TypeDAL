@@ -16,9 +16,7 @@ from src.typedal.caching import cache_models
 from src.typedal.fields import TimestampField
 from src.typedal.pydal_compat import DebugHandler, SQLite
 
-from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db, norm
-
-__all__ = ["compat_uri"]
+from .compat_support import adapters, drop_all, is_postgres, make_db, norm
 
 
 ITEMS: list[dict[str, t.Any]] = [
@@ -94,18 +92,14 @@ class BulkBare(TypedTable):
 
 
 @pytest.fixture
-def bdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
-    try:
-        db.define(BulkOwner)
-        db.define(BulkThing)
-        db.define(BulkBare)
-        BulkOwner.insert(name="o")
-        db.commit()
-        statements.clear()
-        yield db
-    finally:
-        drop_all(db)
+def bdb(db_cached: TypeDAL, statements: list[str]) -> t.Any:
+    db_cached.define(BulkOwner)
+    db_cached.define(BulkThing)
+    db_cached.define(BulkBare)
+    BulkOwner.insert(name="o")
+    db_cached.commit()
+    statements.clear()
+    return db_cached
 
 
 def inserts(statements: list[str]) -> list[str]:
@@ -343,8 +337,8 @@ class RegisteringDAL(TypeDAL):
     execution_handlers = [*TypeDAL.execution_handlers, Registering]
 
 
-def test_after_insert_hooks_added_while_inserting_get_every_row(compat_uri: str, tmp_path: Path) -> None:
-    db = make_db(compat_uri, tmp_path, cls=RegisteringDAL, enable_typedal_caching=True)
+def test_after_insert_hooks_added_while_inserting_get_every_row(db_uri: str, tmp_path: Path) -> None:
+    db = make_db(db_uri, tmp_path, cls=RegisteringDAL, enable_typedal_caching=True)
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
@@ -407,23 +401,19 @@ def test_callable_values_from_a_before_insert_hook_run_per_row(bdb: t.Any) -> No
     assert sorted(r.i for r in rows) == [0, 1]  # each row's callable counts the rows already inserted
 
 
-def test_autocommit_switched_on_by_a_before_insert_hook(tmp_path: Path) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'late-auto.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkOwner)
-        db.define(BulkThing)
-        db.define(BulkCustomTable)
-        db.commit()
-        connection = db._adapter.connection
-        assert _can_batch(db.bulk_custom_table)
-        BulkCustomTable.before_insert(lambda row: setattr(connection, "isolation_level", None))
-        with pytest.raises(sqlite3.IntegrityError):
-            BulkCustomTable.bulk_insert([{"s": "a"}, {"s": None}])
-        connection.isolation_level = ""
-        db.rollback()
-        assert [r.s for r in db(db.bulk_custom_table).select()] == ["a"]
-    finally:
-        db.close()
+def test_autocommit_switched_on_by_a_before_insert_hook(dal_sqlite: TypeDAL) -> None:
+    dal_sqlite.define(BulkOwner)
+    dal_sqlite.define(BulkThing)
+    dal_sqlite.define(BulkCustomTable)
+    dal_sqlite.commit()
+    connection = dal_sqlite._adapter.connection
+    assert _can_batch(dal_sqlite.bulk_custom_table)
+    BulkCustomTable.before_insert(lambda row: setattr(connection, "isolation_level", None))
+    with pytest.raises(sqlite3.IntegrityError):
+        BulkCustomTable.bulk_insert([{"s": "a"}, {"s": None}])
+    connection.isolation_level = ""
+    dal_sqlite.rollback()
+    assert [r.s for r in dal_sqlite(dal_sqlite.bulk_custom_table).select()] == ["a"]
 
 
 class Committing(ExecutionHandler):
@@ -448,19 +438,15 @@ def test_sqlite_execution_handlers_keep_the_row_by_row_loop(tmp_path: Path, stat
         db.close()
 
 
-def test_statements_stay_below_the_sqlite_length_limit(tmp_path: Path, statements: list[str]) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'limit.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkOwner)
-        db.define(BulkThing)
-        db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024)
-        statements.clear()
-        rows = BulkThing.bulk_insert([{"s": "x" * 120} for _ in range(5)])
-        assert len(rows) == 5
-        assert 1 < len(inserts(statements)) < 5
-        assert all(len(s.encode()) <= 1024 for s in inserts(statements))
-    finally:
-        db.close()
+def test_statements_stay_below_the_sqlite_length_limit(dal_sqlite: TypeDAL, statements: list[str]) -> None:
+    dal_sqlite.define(BulkOwner)
+    dal_sqlite.define(BulkThing)
+    dal_sqlite._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024)
+    statements.clear()
+    rows = BulkThing.bulk_insert([{"s": "x" * 120} for _ in range(5)])
+    assert len(rows) == 5
+    assert 1 < len(inserts(statements)) < 5
+    assert all(len(s.encode()) <= 1024 for s in inserts(statements))
 
 
 def test_sql_expression_values_are_inserted_row_by_row(bdb: t.Any) -> None:
@@ -479,8 +465,8 @@ class CountingDAL(TypeDAL):
     execution_handlers = [*TypeDAL.execution_handlers, Counting]
 
 
-def test_execution_handlers_keep_the_row_by_row_loop(compat_uri: str, tmp_path: Path) -> None:
-    db = make_db(compat_uri, tmp_path, cls=CountingDAL, enable_typedal_caching=False)
+def test_execution_handlers_keep_the_row_by_row_loop(db_uri: str, tmp_path: Path) -> None:
+    db = make_db(db_uri, tmp_path, cls=CountingDAL, enable_typedal_caching=False)
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
@@ -606,18 +592,14 @@ def test_a_handler_added_by_a_before_insert_hook_keeps_the_row_by_row_loop(bdb: 
     assert len(inserts(statements)) == 2
 
 
-def test_a_row_too_long_for_a_statement_with_returning_uses_pydals_insert(tmp_path: Path) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'long.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkBare)
-        text = "x" * 1000
-        # set a limit that allows PyDAL's insert but rejects the statement with `RETURNING`
-        limit = len(db.bulk_bare._insert(s=text).encode()) + 3
-        db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, limit)
-        rows = BulkBare.bulk_insert([{"s": text}, {"s": text}])
-        assert [r.s for r in rows] == [text, text]
-    finally:
-        db.close()
+def test_a_row_too_long_for_a_statement_with_returning_uses_pydals_insert(dal_sqlite: TypeDAL) -> None:
+    dal_sqlite.define(BulkBare)
+    text = "x" * 1000
+    # set a limit that allows PyDAL's insert but rejects the statement with `RETURNING`
+    limit = len(dal_sqlite.bulk_bare._insert(s=text).encode()) + 3
+    dal_sqlite._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, limit)
+    rows = BulkBare.bulk_insert([{"s": text}, {"s": text}])
+    assert [r.s for r in rows] == [text, text]
 
 
 class BulkIgnoring(TypedTable):
@@ -641,58 +623,42 @@ class BulkQuoted(TypedTable):
     s: str
 
 
-def test_sqlite_quoted_table_names_keep_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'quoted.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkQuoted, rname='"bulk quoted"')
-        statements.clear()
-        BulkQuoted.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len([s for s in statements if s.startswith("INSERT")]) == 2
-    finally:
-        db.close()
+def test_sqlite_quoted_table_names_keep_the_row_by_row_loop(dal_sqlite: TypeDAL, statements: list[str]) -> None:
+    dal_sqlite.define(BulkQuoted, rname='"bulk quoted"')
+    statements.clear()
+    BulkQuoted.bulk_insert([{"s": "a"}, {"s": "b"}])
+    assert len([s for s in statements if s.startswith("INSERT")]) == 2
 
 
 def test_a_sqlite_limit_below_the_catalog_query_keeps_the_row_by_row_loop(
-    tmp_path: Path, statements: list[str]
+    dal_sqlite: TypeDAL, statements: list[str]
 ) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'tiny.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkBare)
-        db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 200)
-        statements.clear()
-        assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
-        assert len([s for s in statements if s.startswith("INSERT")]) == 2
-    finally:
-        db.close()
+    dal_sqlite.define(BulkBare)
+    dal_sqlite._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 200)
+    statements.clear()
+    assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
+    assert len([s for s in statements if s.startswith("INSERT")]) == 2
 
 
-def test_sqlite_variable_limit_keeps_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'vars.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkBare)
-        db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
-        statements.clear()
-        assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
-        assert len([s for s in statements if s.startswith("INSERT")]) == 2
-    finally:
-        db.close()
+def test_sqlite_variable_limit_keeps_the_row_by_row_loop(dal_sqlite: TypeDAL, statements: list[str]) -> None:
+    dal_sqlite.define(BulkBare)
+    dal_sqlite._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+    statements.clear()
+    assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
+    assert len([s for s in statements if s.startswith("INSERT")]) == 2
 
 
 @pytest.mark.parametrize("temp", [False, True])
 def test_sqlite_lowercase_on_conflict_with_case_sensitive_like_keeps_row_by_row_loop(
-    tmp_path: Path, temp: bool, statements: list[str]
+    dal_sqlite: TypeDAL, temp: bool, statements: list[str]
 ) -> None:
-    db = make_db(f"sqlite://{tmp_path / f'ci_{temp}.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.executesql("PRAGMA case_sensitive_like = ON;")
-        prefix = "CREATE TEMP TABLE" if temp else "CREATE TABLE"
-        db.executesql(f"{prefix} bulk_ignoring (id INTEGER PRIMARY KEY, s TEXT UNIQUE on conflict ignore);")
-        db.define(BulkIgnoring, migrate=False)
-        statements.clear()
-        BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])
-        assert len([s for s in statements if s.startswith("INSERT")]) == 2
-    finally:
-        db.close()
+    dal_sqlite.executesql("PRAGMA case_sensitive_like = ON;")
+    prefix = "CREATE TEMP TABLE" if temp else "CREATE TABLE"
+    dal_sqlite.executesql(f"{prefix} bulk_ignoring (id INTEGER PRIMARY KEY, s TEXT UNIQUE on conflict ignore);")
+    dal_sqlite.define(BulkIgnoring, migrate=False)
+    statements.clear()
+    BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])
+    assert len([s for s in statements if s.startswith("INSERT")]) == 2
 
 
 def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:

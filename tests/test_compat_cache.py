@@ -10,9 +10,7 @@ import pytest
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 from src.typedal.caching import cache_models
 
-from .compat_support import compat_uri, drop_all, is_postgres, make_db
-
-__all__ = ["compat_uri"]
+from .compat_support import is_postgres
 
 
 WRITES: dict[str, t.Callable[[TypeDAL], t.Any]] = {
@@ -100,25 +98,26 @@ CACHE_MODELS = (CacheOwner, CachePet, CacheOther)
 
 
 @pytest.fixture
-def cdb(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
-    # restore the model classes after each test because cache hits set instance methods on the classes
+def restored_models() -> t.Iterator[None]:
+    # cache hits set instance methods on the classes
     snapshot = {model: set(model.__dict__) for model in CACHE_MODELS}
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
-    try:
-        db.define(CacheOwner)
-        db.define(CachePet)
-        db.define(CacheOther)
-        for i in range(70):
-            CachePet.insert(name=f"p{i:02d}", code=f"c{i:02d}", owner=1 + i % 2, tenant=i % 2)
-        CacheOwner.insert(name="o1")
-        CacheOwner.insert(name="o2")
-        db.commit()
-        yield db
-    finally:
-        drop_all(db)
-        for model, keys in snapshot.items():
-            for name in set(model.__dict__) - keys:
-                type.__delattr__(model, name)
+    yield
+    for model, keys in snapshot.items():
+        for name in set(model.__dict__) - keys:
+            type.__delattr__(model, name)
+
+
+@pytest.fixture
+def cdb(restored_models: None, db_cached: TypeDAL) -> TypeDAL:
+    db_cached.define(CacheOwner)
+    db_cached.define(CachePet)
+    db_cached.define(CacheOther)
+    for i in range(70):
+        CachePet.insert(name=f"p{i:02d}", code=f"c{i:02d}", owner=1 + i % 2, tenant=i % 2)
+    CacheOwner.insert(name="o1")
+    CacheOwner.insert(name="o2")
+    db_cached.commit()
+    return db_cached
 
 
 def cached_names() -> list[str]:
@@ -275,14 +274,14 @@ def test_cache_entries_are_removed_by_writes(cdb: TypeDAL) -> None:
     assert dependency.count() == 0
 
 
-def test_writes_on_another_connection_invalidate(compat_uri: str, tmp_path: Path, cdb: TypeDAL) -> None:
+def test_writes_on_another_connection_invalidate(db_uri: str, tmp_path: Path, cdb: TypeDAL) -> None:
     if not is_postgres(cdb):
         pytest.skip("needs a second connection to the same database")
     other_folder = tmp_path / "other"
     other_folder.mkdir()
     root = Path(__file__).parent.parent
     writer = subprocess.Popen(
-        [sys.executable, "-c", WRITER, compat_uri, str(other_folder)],
+        [sys.executable, "-c", WRITER, db_uri, str(other_folder)],
         cwd=root,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

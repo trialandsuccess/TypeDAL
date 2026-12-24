@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,8 @@ from pydal.helpers.classes import TimingHandler
 from testcontainers.postgres import PostgresContainer
 
 from src.typedal import TypeDAL
+
+from .compat_support import drop_all, make_db
 
 # pytest-typing runs pyright as a subprocess from a bare temporary directory, so
 # pyright resolves its Python environment from PATH instead of from the
@@ -70,6 +73,51 @@ def dal_sqlite():
 def dal_sql(request: pytest.FixtureRequest) -> TypeDAL:
     """Runs a test once per SQL backend."""
     return request.getfixturevalue(request.param)
+
+
+def database_uri(request: pytest.FixtureRequest, folder: Path) -> str:
+    if request.param == "postgres":
+        return request.getfixturevalue("dal_psql_uri")
+    return "sqlite:memory" if request.param == "sqlite:memory" else f"sqlite://{folder / 'test.db'}"
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def db_uri(request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    return database_uri(request, tmp_path)
+
+
+@pytest.fixture
+def async_workers() -> int | None:
+    """
+    The number of async workers of `db_concurrent` and `db_async`.
+
+    Change it for one test with `@pytest.mark.parametrize("async_workers", [1])`, or for a file with its own fixture.
+    """
+    return None
+
+
+@pytest.fixture
+def db_concurrent(db_uri: str, tmp_path: Path, async_workers: int | None) -> Iterator[TypeDAL]:
+    """A SQLite file or PostgreSQL, where one connection can read while another one writes."""
+    db = make_db(db_uri, tmp_path, enable_typedal_caching=False, async_workers=async_workers)
+    yield db
+    drop_all(db)
+
+
+@pytest.fixture
+def db_cached(db_uri: str, tmp_path: Path) -> Iterator[TypeDAL]:
+    """The same databases as `db_concurrent`, with caching."""
+    db = make_db(db_uri, tmp_path, enable_typedal_caching=True)
+    yield db
+    drop_all(db)
+
+
+@pytest.fixture(params=["sqlite:memory", "sqlite", "postgres"])
+def db_async(request: pytest.FixtureRequest, tmp_path: Path, async_workers: int | None) -> Iterator[TypeDAL]:
+    """The databases of `db_concurrent`, and SQLite in memory."""
+    db = make_db(database_uri(request, tmp_path), tmp_path, enable_typedal_caching=False, async_workers=async_workers)
+    yield db
+    drop_all(db)
 
 
 class Statement(str):

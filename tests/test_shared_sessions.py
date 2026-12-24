@@ -3,10 +3,8 @@ import contextlib
 import functools
 import threading
 import typing as t
-from pathlib import Path
 
 import pytest
-import pytest_asyncio
 
 from src.typedal import TypeDAL, TypedTable
 
@@ -17,18 +15,16 @@ class SharedNote(TypedTable):
     text: str
 
 
-@pytest_asyncio.fixture(params=["sqlite", "postgres"])
-async def db(request: pytest.FixtureRequest, tmp_path: Path) -> t.AsyncIterator[TypeDAL]:
-    uri = "sqlite://shared.db" if request.param == "sqlite" else request.getfixturevalue("dal_psql_uri")
-    db = TypeDAL(uri, folder=str(tmp_path), enable_typedal_caching=False, async_workers=1)
-    db.define(SharedNote)
-    db.commit()
-    yield db
-    await db.close_async()
-    db.rollback()
-    SharedNote.drop()
-    db.commit()
-    db.close()
+@pytest.fixture
+def async_workers() -> int:
+    return 1
+
+
+@pytest.fixture
+def db(db_concurrent: TypeDAL) -> TypeDAL:
+    db_concurrent.define(SharedNote)
+    db_concurrent.commit()
+    return db_concurrent
 
 
 @pytest.fixture
@@ -116,9 +112,9 @@ async def test_a_write_while_the_session_ends_is_refused(db: TypeDAL, gate: thre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [2])
 @pytest.mark.parametrize("fails", [False, True])
 async def test_tasks_can_share_one_transaction(db: TypeDAL, gate: threading.Event, fails: bool) -> None:
-    db._async_workers._max_workers = 2
     texts = ["a", "b", "c", "d"]
 
     async with asyncio.timeout(TIMEOUT):
@@ -174,11 +170,11 @@ async def test_a_waiting_write_does_not_reach_a_later_use_of_the_session(db: Typ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [2])
 @pytest.mark.parametrize("action", ["commit", "rollback"])
 async def test_a_waiting_settle_does_not_reach_a_later_use_of_the_session(
     db: TypeDAL, gate: threading.Event, action: str
 ) -> None:
-    db._async_workers._max_workers = 2
     session = db.session()
 
     async with asyncio.timeout(TIMEOUT):

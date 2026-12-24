@@ -13,9 +13,7 @@ a worker thread that owns its connection. So the tests come in three groups:
 """
 
 import asyncio
-import contextlib
 import itertools
-import tempfile
 import threading
 import time
 import typing as t
@@ -24,7 +22,6 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
 
 from src.typedal import TypeDAL, TypedField, TypedTable
 from src.typedal.asynchronous import BlockingDatabaseAccessWarning, ConnectionWorker, run_async
@@ -42,80 +39,6 @@ class AsyncThingCached(TypedTable):
     """
 
     qty: TypedField[int]
-
-
-@contextlib.asynccontextmanager
-async def _postgres_db(dal_psql: TypeDAL) -> t.AsyncIterator[TypeDAL]:
-    yield dal_psql
-
-
-@contextlib.asynccontextmanager
-async def _sqlite_db(_: TypeDAL | None = None) -> t.AsyncIterator[TypeDAL]:
-    with tempfile.TemporaryDirectory() as d:
-        db = TypeDAL("sqlite:memory", enable_typedal_caching=False, folder=d)
-        try:
-            yield db
-        finally:
-            db.close()
-
-
-@contextlib.asynccontextmanager
-async def _sqlite_file_db(_: TypeDAL | None = None) -> t.AsyncIterator[TypeDAL]:
-    """
-    File-backed SQLite, which is not a redundant copy of `sqlite:memory`.
-
-    `sqlite:memory` reaches a second connection only through shared-cache mode, whose table locks
-    refuse a concurrent writer outright instead of waiting; a file has a path that every worker
-    thread can open for real, with the usual busy timeout. The two behave differently under
-    exactly the concurrency this module is about.
-    """
-    with tempfile.TemporaryDirectory() as d:
-        db = TypeDAL(f"sqlite://{Path(d) / 'async.db'}", enable_typedal_caching=False, folder=d)
-        try:
-            yield db
-        finally:
-            db.close()
-
-
-_DB_FACTORIES: dict[str, t.Callable[[TypeDAL], t.AsyncContextManager[TypeDAL]]] = {
-    "postgres": _postgres_db,
-    "sqlite": _sqlite_db,
-    "sqlite-file": _sqlite_file_db,
-}
-
-# backends where a second connection can read during an open write; shared-cache
-# `sqlite:memory` cannot, so those tests skip it.
-_CONCURRENT_DB_FACTORIES = ["postgres", "sqlite-file"]
-
-
-@pytest_asyncio.fixture(params=list(_DB_FACTORIES))
-async def db_async(request: pytest.FixtureRequest, dal_psql: TypeDAL) -> t.AsyncIterator[TypeDAL]:
-    """A `TypeDAL` per backend, with its worker threads stopped afterwards."""
-    async with _DB_FACTORIES[request.param](dal_psql) as db:
-        yield db
-
-
-@pytest_asyncio.fixture(params=_CONCURRENT_DB_FACTORIES)
-async def db_concurrent(request: pytest.FixtureRequest, dal_psql: TypeDAL) -> t.AsyncIterator[TypeDAL]:
-    """Same, restricted to the backends where a second connection can read during a write."""
-    async with _DB_FACTORIES[request.param](dal_psql) as db:
-        yield db
-
-
-@pytest_asyncio.fixture
-async def db_cached() -> t.AsyncIterator[TypeDAL]:
-    """
-    A database with TypeDAL's own caching layer left *on*, which every other fixture here disables.
-
-    File-backed, because the point of these tests is what the cache does to a real open
-    transaction, and `sqlite:memory` cannot hold one across two connections.
-    """
-    with tempfile.TemporaryDirectory() as d:
-        db = TypeDAL(f"sqlite://{Path(d) / 'async-cached.db'}", enable_typedal_caching=True, folder=d)
-        try:
-            yield db
-        finally:
-            db.close()
 
 
 async def _wait_until(predicate: t.Callable[[], bool], timeout: float = 5.0) -> None:
@@ -1122,6 +1045,7 @@ async def test_worker_pool_is_bounded_and_reused(db_async: TypeDAL):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_saturated_pool_queues_instead_of_growing(db_async: TypeDAL):
     """
     With every worker busy, the next caller waits and is handed the first one released.
@@ -1130,7 +1054,6 @@ async def test_a_saturated_pool_queues_instead_of_growing(db_async: TypeDAL):
     """
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     @db.define()
     class AsyncThingQueue(TypedTable):
@@ -1162,6 +1085,7 @@ async def test_a_saturated_pool_queues_instead_of_growing(db_async: TypeDAL):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_cancelled_waiter_does_not_leak_its_worker(db_async: TypeDAL):
     """
     Cancellation while queued for a worker must not strand it.
@@ -1170,7 +1094,6 @@ async def test_a_cancelled_waiter_does_not_leak_its_worker(db_async: TypeDAL):
     in that same instant, the worker has to find its way back to the pool anyway.
     """
     db = db_async
-    db._async_workers._max_workers = 1
     pool = db._async_workers
 
     @db.define()
@@ -1208,6 +1131,7 @@ async def test_a_cancelled_waiter_does_not_leak_its_worker(db_async: TypeDAL):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_session_cancelled_during_its_commit_returns_its_worker(db_async: TypeDAL):
     """
     A worker must come back even when the settle itself is cancelled - twice.
@@ -1222,7 +1146,6 @@ async def test_a_session_cancelled_during_its_commit_returns_its_worker(db_async
     """
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     @db.define()
     class AsyncThingCancelSettle(TypedTable):
@@ -1267,11 +1190,11 @@ async def test_a_session_cancelled_during_its_commit_returns_its_worker(db_async
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_worker_abandoned_with_an_unsettleable_connection_is_discarded(db_async: TypeDAL):
     """A worker whose abandon rollback fails too is discarded, slot and all."""
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     @db.define()
     class AsyncThingAbandonUnsettleable(TypedTable):
@@ -1321,30 +1244,30 @@ async def test_a_worker_abandoned_with_an_unsettleable_connection_is_discarded(d
 
 
 @pytest.mark.asyncio
-async def test_abandoning_a_worker_whose_thread_is_already_gone_does_not_raise():
+async def test_abandoning_a_worker_whose_thread_is_already_gone_does_not_raise(dal_sqlite: TypeDAL):
     """Abandoning must not raise, even when the worker's thread is already gone."""
     # own database: the dropped worker's slot stays counted, and `db_async` postgres is shared.
-    async with _sqlite_db() as db:
-        pool = db._async_workers
+    db = dal_sqlite
+    pool = db._async_workers
 
-        async with db.session() as session:
-            await session.run_sync(lambda: None)
-            session._worker.shutdown()  # the thread disappears underneath the session
+    async with db.session() as session:
+        await session.run_sync(lambda: None)
+        session._worker.shutdown()  # the thread disappears underneath the session
 
-            session._abandon_worker()  # must not raise
+        session._abandon_worker()  # must not raise
 
-            assert session._worker is None
+        assert session._worker is None
 
-        assert pool._created == 1
-        assert pool._idle == []
+    assert pool._created == 1
+    assert pool._idle == []
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_discarding_a_worker_frees_its_slot_for_a_queued_caller(db_async: TypeDAL):
     """`discard()` frees a slot, so whoever is queued for one is served."""
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     @db.define()
     class AsyncThingDiscard(TypedTable):
@@ -1365,6 +1288,7 @@ async def test_discarding_a_worker_frees_its_slot_for_a_queued_caller(db_async: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_pool_shutdown_does_not_strand_queued_callers(db_async: TypeDAL):
     """
     A pool that is shutting down must settle its queue instead of abandoning it.
@@ -1376,7 +1300,6 @@ async def test_pool_shutdown_does_not_strand_queued_callers(db_async: TypeDAL):
     """
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     worker = await pool.acquire_async()  # saturates the pool
     await worker.run(lambda: None)
@@ -1395,11 +1318,11 @@ async def test_pool_shutdown_does_not_strand_queued_callers(db_async: TypeDAL):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_pool_shutdown_tells_queued_callers_why_they_are_not_getting_a_worker(db_async: TypeDAL):
     """Queued callers get a `RuntimeError` naming the shutdown, not a bare cancellation."""
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     worker = await pool.acquire_async()  # saturates the pool
     await worker.run(lambda: None)
@@ -1831,19 +1754,12 @@ async def test_shutting_down_a_worker_that_never_ran_a_statement_is_safe(db_asyn
     worker.shutdown()
 
 
-@pytest_asyncio.fixture
-async def db_guard() -> t.AsyncIterator[TypeDAL]:
-    """One in-memory database for the guard tests; the guard is backend-independent."""
-    async with _sqlite_db() as db:
-        yield db
-
-
 def _blocking(records: list[warnings.WarningMessage]) -> list[warnings.WarningMessage]:
     return [r for r in records if issubclass(r.category, BlockingDatabaseAccessWarning)]
 
 
 @pytest.mark.asyncio
-async def test_blocking_database_access_on_the_event_loop_warns(db_guard: TypeDAL):
+async def test_blocking_database_access_on_the_event_loop_warns(dal_sqlite: TypeDAL):
     """
     Both ways to block the loop, at the one place every statement passes through.
 
@@ -1851,7 +1767,7 @@ async def test_blocking_database_access_on_the_event_loop_warns(db_guard: TypeDA
     `pydal.helpers.classes.Reference`, and touching an attribute on it runs a `SELECT` without
     ever reaching `Relationship.__get__`.
     """
-    db = db_guard
+    db = dal_sqlite
 
     @db.define()
     class AsyncGuardAuthor(TypedTable):
@@ -1878,14 +1794,14 @@ async def test_blocking_database_access_on_the_event_loop_warns(db_guard: TypeDA
 
 
 @pytest.mark.asyncio
-async def test_offloaded_database_access_does_not_warn(db_guard: TypeDAL):
+async def test_offloaded_database_access_does_not_warn(dal_sqlite: TypeDAL):
     """
     Every sanctioned path is silent by construction: none of these threads runs an event loop.
 
     So there is no flag and no contextvar to keep in sync - `run_in_executor` covers the py4web
     shape (sync handlers on threads next to a loop) and plain sync code by the same mechanism.
     """
-    db = db_guard
+    db = dal_sqlite
 
     @db.define()
     class AsyncGuardQuiet(TypedTable):
@@ -1907,13 +1823,13 @@ async def test_offloaded_database_access_does_not_warn(db_guard: TypeDAL):
 
 
 @pytest.mark.asyncio
-async def test_the_blocking_warning_is_configurable_through_the_warnings_module(db_guard: TypeDAL):
+async def test_the_blocking_warning_is_configurable_through_the_warnings_module(dal_sqlite: TypeDAL):
     """
     Forbid/warn/allow comes for free, globally or per scope - hence no `blocking_policy` knob.
 
     Subclassing `RuntimeWarning` also means an existing `-W error::RuntimeWarning` covers it.
     """
-    db = db_guard
+    db = dal_sqlite
 
     assert issubclass(BlockingDatabaseAccessWarning, RuntimeWarning)
 
@@ -1972,10 +1888,10 @@ async def test_a_flat_call_gives_its_worker_back_before_the_caller_resumes(db_as
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: TypeDAL):
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
     order: list[str] = []
 
     worker = await pool.acquire_async()  # saturates the pool
@@ -2002,10 +1918,10 @@ async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: T
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_flat_call_cancelled_while_queued_never_runs(db_async: TypeDAL):
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
     ran: list[str] = []
 
     worker = await pool.acquire_async()
@@ -2056,10 +1972,10 @@ async def test_a_flat_call_cancelled_while_running_still_settles(db_async: TypeD
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
 
     worker = await pool.acquire_async()
     await worker.run(lambda: None)
@@ -2077,9 +1993,9 @@ async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_a_cancelled_claim_leaves_the_queue(db_async: TypeDAL):
     pool = db_async._async_workers
-    pool._max_workers = 1
     worker = await pool.acquire_async()
 
     waiting = asyncio.create_task(pool.acquire_async())
@@ -2127,10 +2043,10 @@ async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_workers", [1])
 async def test_calls_queued_behind_a_held_worker_survive_close_async(db_async: TypeDAL):
     db = db_async
     pool = db._async_workers
-    pool._max_workers = 1
     worker = await pool.acquire_async()
     await worker.run(lambda: None)
     await db.close_async()

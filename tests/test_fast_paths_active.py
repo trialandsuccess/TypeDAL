@@ -7,17 +7,15 @@ pyproject.toml).
 """
 
 import typing as t
-from pathlib import Path
 
 import pytest
 
 from pydal.objects import Row
 
-from src.typedal import TypedTable, parsing, tables
+from src.typedal import TypeDAL, TypedTable, parsing, tables
 from src.typedal.caching import _dependency_probe_sql
 from src.typedal.helpers import _stock_select, plain_rows
 
-from .compat_support import compat_uri, drop_all, make_db  # noqa: F401 - fixture
 
 
 class CanaryThing(TypedTable):
@@ -26,12 +24,10 @@ class CanaryThing(TypedTable):
 
 
 @pytest.fixture
-def cdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:  # noqa: F811
-    db = make_db(compat_uri, tmp_path)
-    db.define(CanaryThing)
-    db.commit()
-    yield db
-    drop_all(db)
+def cdb(db_cached: TypeDAL) -> t.Any:
+    db_cached.define(CanaryThing)
+    db_cached.commit()
+    return db_cached
 
 
 def test_fast_paths_are_active_on_stock_adapters(

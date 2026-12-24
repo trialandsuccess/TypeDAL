@@ -19,10 +19,7 @@ from src.typedal.caching import (
 )
 from src.typedal.pydal_compat import SQLite
 
-from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db
-
-__all__ = ["compat_uri"]
-
+from .compat_support import adapters, drop_all, is_postgres, make_db
 
 WRITER = """
 import sys
@@ -51,17 +48,13 @@ class ProbePet(TypedTable):
 
 
 @pytest.fixture
-def pdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
-    try:
-        db.define(ProbePet)
-        for name in ("a", "b", "c"):
-            ProbePet.insert(name=name)
-        db.commit()
-        statements.clear()
-        yield db
-    finally:
-        drop_all(db)
+def pdb(db_cached: TypeDAL, statements: list[str]) -> t.Any:
+    db_cached.define(ProbePet)
+    for name in ("a", "b", "c"):
+        ProbePet.insert(name=name)
+    db_cached.commit()
+    statements.clear()
+    return db_cached
 
 
 def cache_statements(statements: list[str]) -> list[str]:
@@ -135,8 +128,8 @@ class OwnWhereDAL(TypeDAL):
         return super().where(found.query & (self.typedal_cache.id > self.lowest_id))
 
 
-def test_a_probe_with_an_own_where_is_built_per_call(compat_uri: str, tmp_path: Path) -> None:
-    db = make_db(compat_uri, tmp_path, cls=OwnWhereDAL, enable_typedal_caching=True)
+def test_a_probe_with_an_own_where_is_built_per_call(db_uri: str, tmp_path: Path) -> None:
+    db = make_db(db_uri, tmp_path, cls=OwnWhereDAL, enable_typedal_caching=True)
     try:
         assert "> 0" in str(_dependency_probe_sql(db, "probe_pet"))
         db.lowest_id = 7
@@ -226,10 +219,10 @@ class Writer:
 
 
 @pytest.fixture
-def writer(compat_uri: str, tmp_path: Path, pdb: t.Any) -> t.Iterator[Writer]:
+def writer(db_uri: str, tmp_path: Path, pdb: t.Any) -> t.Iterator[Writer]:
     if not is_postgres(pdb):
         pytest.skip("needs two PostgreSQL connections (READ COMMITTED, table locks)")
-    w = Writer(compat_uri, tmp_path / "writer")
+    w = Writer(db_uri, tmp_path / "writer")
     try:
         yield w
     finally:

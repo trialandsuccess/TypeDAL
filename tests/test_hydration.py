@@ -1,5 +1,4 @@
 import typing as t
-from pathlib import Path
 
 import pytest
 from pydal.objects import Row
@@ -7,7 +6,6 @@ from pydal.objects import Row
 from src.typedal import TypeDAL, TypedRows, TypedTable
 from src.typedal import tables
 
-from .compat_support import make_db
 
 METHODS = ["as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record"]
 mixin_log: list[str] = []
@@ -73,19 +71,15 @@ class HydMovesId(TypedTable):
 
 
 @pytest.fixture
-def hdb(tmp_path: Path) -> t.Iterator[TypeDAL]:
-    db = make_db(f"sqlite://{tmp_path / 'hyd.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        for model in (HydMixedIn, HydDescriptor, HydPlain, HydOther, HydOwnTable, HydMovesId):
-            db.define(model)
-        for model in (HydMixedIn, HydDescriptor, HydPlain, HydMovesId):
-            model.insert(name="x")
-        HydOther.insert(name="other")
-        HydPlain.insert(name="y")
-        mixin_log.clear()
-        yield db
-    finally:
-        db.close()
+def hdb(dal_sqlite: TypeDAL) -> TypeDAL:
+    for model in (HydMixedIn, HydDescriptor, HydPlain, HydOther, HydOwnTable, HydMovesId):
+        dal_sqlite.define(model)
+    for model in (HydMixedIn, HydDescriptor, HydPlain, HydMovesId):
+        model.insert(name="x")
+    HydOther.insert(name="other")
+    HydPlain.insert(name="y")
+    mixin_log.clear()
+    return dal_sqlite
 
 
 def describe(inst: t.Any) -> list[t.Any]:

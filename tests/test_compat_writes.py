@@ -2,7 +2,6 @@ import datetime as dt
 import itertools
 import sqlite3
 import typing as t
-from pathlib import Path
 
 import psycopg2.errors
 import psycopg2.extensions
@@ -10,9 +9,7 @@ import pytest
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 
-from .compat_support import compat_uri, drop_all, is_postgres, make_db
-
-__all__ = ["compat_uri"]
+from .compat_support import is_postgres
 
 _counter = itertools.count(1)
 
@@ -48,25 +45,17 @@ def seed(db: TypeDAL) -> None:
 
 
 @pytest.fixture
-def wdb(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=False)
-    try:
-        seed(db)
-        yield db
-    finally:
-        WriteItem._permissions = None
-        drop_all(db)
+def wdb(db_concurrent: TypeDAL) -> t.Iterator[TypeDAL]:
+    seed(db_concurrent)
+    yield db_concurrent
+    WriteItem._permissions = None
 
 
 @pytest.fixture
-def rdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
-    try:
-        seed(db)
-        yield db
-    finally:
-        WriteItem._permissions = None
-        drop_all(db)
+def rdb(db_cached: TypeDAL) -> t.Iterator[t.Any]:
+    seed(db_cached)
+    yield db_cached
+    WriteItem._permissions = None
 
 
 def names(db: TypeDAL) -> list[str]:

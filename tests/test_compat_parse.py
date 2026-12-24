@@ -8,9 +8,7 @@ from pydal import DAL, Field, SQLCustomType
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 
-from .compat_support import compat_uri, drop_all, make_db, norm
-
-__all__ = ["compat_uri"]
+from .compat_support import norm
 
 
 SELECTS: dict[str, t.Callable[[t.Any], t.Any]] = {
@@ -157,30 +155,24 @@ def define_pydal_tables(db: DAL, log: list[t.Any]) -> None:
 
 
 @pytest.fixture
-def dbs(compat_uri: str, tmp_path: Path) -> t.Iterator[tuple[TypeDAL, DAL, list[t.Any], list[t.Any]]]:
+def dbs(
+    db_concurrent: TypeDAL, db_uri: str, tmp_path: Path
+) -> t.Iterator[tuple[TypeDAL, DAL, list[t.Any], list[t.Any]]]:
     db_log: list[t.Any] = []
     ref_log: list[t.Any] = []
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=False)
-    ref = None
-    try:
-        ref = DAL(compat_uri, folder=str(tmp_path), migrate=False, attempts=1)
-        define_pydal_tables(db, db_log)
-        db.define(CompatOwner)
-        db.define(CompatItem)
-        define_pydal_tables(ref, ref_log)
-        for name in ("compat_owner", "compat_item"):
-            table = db[name]
-            ref.define_table(name, *[f.clone() for f in table if f.type != "id"], migrate=False)
-        fill(db)
-        db.commit()
-        db_log.clear()
-        yield db, ref, db_log, ref_log
-    finally:
-        try:
-            if ref is not None:
-                ref.close()
-        finally:
-            drop_all(db)
+    define_pydal_tables(db_concurrent, db_log)
+    db_concurrent.define(CompatOwner)
+    db_concurrent.define(CompatItem)
+    ref = DAL(db_uri, folder=str(tmp_path), migrate=False, attempts=1)
+    define_pydal_tables(ref, ref_log)
+    for name in ("compat_owner", "compat_item"):
+        table = db_concurrent[name]
+        ref.define_table(name, *[f.clone() for f in table if f.type != "id"], migrate=False)
+    fill(db_concurrent)
+    db_concurrent.commit()
+    db_log.clear()
+    yield db_concurrent, ref, db_log, ref_log
+    ref.close()
 
 
 def fill(db: TypeDAL) -> None:

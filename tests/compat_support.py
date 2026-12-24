@@ -1,7 +1,6 @@
 import typing as t
 from pathlib import Path
 
-import pytest
 from pydal.objects import Row, Rows
 
 from src.typedal import TypeDAL
@@ -20,13 +19,6 @@ else:
 __all__ = ["SQLiteRepresenter", "adapters", "dialects", "for_type", "parsers", "representers"]
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def compat_uri(request: pytest.FixtureRequest, tmp_path: Path) -> str:
-    if request.param == "sqlite":
-        return f"sqlite://{tmp_path / 'compat.db'}"
-    return t.cast(str, request.getfixturevalue("dal_psql_uri"))
-
-
 def is_postgres(db: t.Any) -> bool:
     return db._dbname == "postgres"
 
@@ -38,8 +30,10 @@ def make_db(uri: str, folder: Path, cls: type[TypeDAL] = TypeDAL, **kwargs: t.An
 
 def drop_all(db: t.Any) -> None:
     try:
+        db._shutdown_async_workers()
         db.rollback()
         if is_postgres(db):
+            db.executesql("SET lock_timeout = '5s';")  # a connection that a test left open would block this forever
             for name in reversed(list(db.tables)):
                 db[name].drop("cascade")
             db.commit()

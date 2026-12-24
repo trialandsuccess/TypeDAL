@@ -385,12 +385,15 @@ class CtxEvent(TypedTable):
 
 
 @pytest.fixture
-def events(tmp_path: Path) -> Iterator[type[CtxEvent]]:
-    db = TypeDAL("sqlite://events.db", folder=str(tmp_path), enable_typedal_caching=False, async_workers=1)
-    db.define(CtxEvent)
-    db.commit()
-    yield CtxEvent
-    db.close()
+def async_workers() -> int:
+    return 1
+
+
+@pytest.fixture
+def events(db_concurrent: TypeDAL) -> type[CtxEvent]:
+    db_concurrent.define(CtxEvent)
+    db_concurrent.commit()
+    return CtxEvent
 
 
 def test_worker_threads_see_context_variables(events: t.Any) -> None:

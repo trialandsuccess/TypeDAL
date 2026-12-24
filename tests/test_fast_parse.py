@@ -14,18 +14,12 @@ from src.typedal.fields import TextField
 from src.typedal.parsing import fast_parse, install_parse
 from src.typedal.pydal_compat import BaseAdapter, SQLAdapter, SQLite, SQLiteParser
 
-from .compat_support import adapters, compat_uri, drop_all, for_type, make_db, parsers
-
-__all__ = ["compat_uri"]
+from .compat_support import adapters, drop_all, for_type, make_db, parsers
 
 
 @pytest.fixture
-def db(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=False)
-    try:
-        yield db
-    finally:
-        drop_all(db)
+def db(db_concurrent: TypeDAL) -> TypeDAL:
+    return db_concurrent
 
 
 def describe(value: t.Any) -> t.Any:
@@ -273,8 +267,8 @@ def test_exception_groups_from_virtual_fields_propagate(db: TypeDAL) -> None:
         db(db.other).select()
 
 
-def test_lazy_tables(compat_uri: str, tmp_path: Path) -> None:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=False, lazy_tables=True)
+def test_lazy_tables(db_uri: str, tmp_path: Path) -> None:
+    db = make_db(db_uri, tmp_path, enable_typedal_caching=False, lazy_tables=True)
     try:
         define_everything(db)
         assert_same_parse(db, db(db.thing).select())

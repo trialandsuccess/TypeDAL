@@ -1,7 +1,6 @@
 import json
 import pickle
 import typing as t
-from pathlib import Path
 
 import dill
 import pytest
@@ -9,7 +8,6 @@ from pydal.objects import Row
 
 from src.typedal import TypeDAL, TypedRows, TypedTable, relationship
 
-from .compat_support import make_db
 
 
 setattr_log: list[str] = []
@@ -64,27 +62,17 @@ class MyRow(Row):
 
 
 @pytest.fixture
-def idb(tmp_path: Path) -> t.Iterator[TypeDAL]:
-    db = make_db(f"sqlite://{tmp_path / 'inst.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        for model in (
-            InstOwner,
-            InstThing,
-            InstWithSetup,
-            InstWithoutSuper,
-            InstOwnSetattr,
-            InstPublicOverride,
-        ):
-            db.define(model)
-        InstOwner.insert(name="o")
-        InstThing.insert(name="a", n=1, owner=1)
-        InstThing.insert(name="b", n=None, owner=None)
-        for model in (InstWithSetup, InstWithoutSuper, InstOwnSetattr, InstPublicOverride):
-            model.insert(name="x")
-        setattr_log.clear()
-        yield db
-    finally:
-        db.close()
+def idb(dal_sqlite: TypeDAL) -> TypeDAL:
+    with_own_setup = (InstWithSetup, InstWithoutSuper, InstOwnSetattr, InstPublicOverride)
+    for model in (InstOwner, InstThing, *with_own_setup):
+        dal_sqlite.define(model)
+    InstOwner.insert(name="o")
+    InstThing.insert(name="a", n=1, owner=1)
+    InstThing.insert(name="b", n=None, owner=None)
+    for model in with_own_setup:
+        model.insert(name="x")
+    setattr_log.clear()
+    return dal_sqlite
 
 
 def first(model: type[TypedTable]) -> t.Any:
