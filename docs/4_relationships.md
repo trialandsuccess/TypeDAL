@@ -170,11 +170,14 @@ class Tagged(TypedTable):
     post: Post
 ```
 
-Instead of a `condition`, it is recommended to define an `on`. Using a condition is possible, but could lead to pydal
-generating a `CROSS JOIN` instead of a `LEFT JOIN`, which is bad for performance.
-In this example, `Tag` is connected to `Post` and vice versa via the `Tagged` table.
-It is recommended to use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly),
-since these use aliases under the hood, which prevents conflicts when joining the same table multiple times.
+Instead of a `condition`, it is recommended to define an `on`. A `condition` works too, such as
+`condition=lambda tag, post: (Tagged.tag == tag.id) & (Tagged.post == post.id)`. In this example, `Tag` is connected to
+`Post` and vice versa via the `Tagged` table. It is recommended to use the tables received as arguments from the lambda
+(e.g. `tag.on` instead of `Tag.on` directly), since these use aliases under the hood, which prevents conflicts when
+joining the same table multiple times.
+
+A relationship with `on` uses a left join by default. Since 7.0, `join="inner"` or `.join("tags", method="inner")`
+makes every join in the list an inner join.
 
 ## Lazy Loading and Explicit Relationships
 
@@ -201,6 +204,9 @@ Available policies:
 If `lazy=None` (the default), the relationship uses the database's default lazy policy. You can set this globally via
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
+
+When a relationship shares a name with PyDAL's reverse reference (like `hero.sidekick` above), the relationship and its
+lazy policy take priority. Use `hero._row.sidekick` to access PyDAL's `Set` directly.
 
 ### Explicit Relationships
 
