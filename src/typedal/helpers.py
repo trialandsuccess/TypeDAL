@@ -65,30 +65,47 @@ def _cls_annotations(c: type) -> dict[str, type]:  # pragma: no cover
         return getattr(c, "__annotations__", {})
 
 
-def _all_annotations(cls: type) -> ChainMap[str, type]:
+def _merge_mro(cls: type, contents: t.Callable[[type], t.Mapping[str, t.Any]]) -> AnyDict:
+    """
+    What a class has and inherits; for a name that several classes have, the one closest to `cls` counts.
+
+    The names are in the order of a ChainMap over the reversed MRO, since that decides the order of the columns.
+    """
+    per_class = [contents(c) for c in reversed_mro(cls)]
+    nearest: AnyDict = {}
+    for found in per_class:
+        nearest.update(found)
+    return {name: nearest[name] for name in ChainMap(*per_class)}  # type: ignore
+
+
+def _all_annotations(cls: type) -> dict[str, type]:
     """
     Collect the annotations of cls and its superclasses.
-
-    Returns a dictionary-like ChainMap that includes annotations for all
-    attributes defined in cls or inherited from superclasses.
     """
-    # chainmap reverses the iterable, so reverse again beforehand to keep order normally:
+    return _merge_mro(cls, _cls_annotations)
 
-    return ChainMap(*(_cls_annotations(c) for c in reversed_mro(cls)))
+
+def annotated_later(cls: type, name: str) -> bool:
+    """Whether a subclass replaced an inherited `name = TypedField(...)` by a plain annotation."""
+    for klass in cls.__mro__:  # pragma: no branch - the caller found the name in one of these
+        if name in vars(klass):
+            return False
+        if name in _cls_annotations(klass):
+            return True
+    return False  # pragma: no cover
 
 
 def all_dict(cls: type) -> AnyDict:
     """
     Get the internal data of a class and all it's parents.
     """
-    return dict(ChainMap(*(c.__dict__ for c in reversed_mro(cls))))  # type: ignore
+    return _merge_mro(cls, lambda c: c.__dict__)
 
 
 def all_annotations(cls: type, _except: t.Optional[t.Iterable[str]] = None) -> dict[str, type]:
     """
     Wrapper around `_all_annotations` that filters away t.Any keys in _except.
 
-    It also flattens the ChainMap to a regular dict.
     """
     if _except is None:
         _except = set()

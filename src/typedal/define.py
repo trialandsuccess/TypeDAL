@@ -21,6 +21,7 @@ from .fields import TypedField, is_typed_field
 from .helpers import (
     all_annotations,
     all_dict,
+    annotated_later,
     filter_out,
     instanciate,
     is_union,
@@ -75,7 +76,9 @@ class TableDefinitionBuilder:
         full_dict = all_dict(cls)
         tablename = to_snake(cls.__name__)
         annotations = all_annotations(cls)
-        annotations |= {k: t.cast(type, v) for k, v in full_dict.items() if is_typed_field(v)}
+        annotations |= {
+            k: t.cast(type, v) for k, v in full_dict.items() if is_typed_field(v) and not annotated_later(cls, k)
+        }
         annotations = {k: v for k, v in annotations.items() if not k.startswith("_")}
 
         typedfields: dict[str, TypedField[t.Any]] = {
@@ -94,7 +97,13 @@ class TableDefinitionBuilder:
             setattr(cls, key, clone)
             typedfields[key] = clone
 
-        relationships = filter_out(full_dict, Relationship) | relationships | filter_out(other_kwargs, Relationship)  # type: ignore
+        inherited = {
+            # a subclass can have a field of that name instead
+            k: v
+            for k, v in filter_out(full_dict, Relationship).items()
+            if not (k in fields and annotated_later(cls, k))
+        }
+        relationships = inherited | relationships | filter_out(other_kwargs, Relationship)  # type: ignore
 
         reference_field_keys = [
             k for k, v in fields.items() if str(v.type).split(" ")[0] in ("list:reference", "reference")

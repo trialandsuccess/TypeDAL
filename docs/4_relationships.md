@@ -214,6 +214,10 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
+> **BREAKING after 6.1.4:** the policy also applies to a relationship with the name of a table that references this one, such
+> as `sidekick` in the example above. Without a join, `hero.sidekick` used to be PyDAL's `Set` of referencing rows. That set
+> is still available as `hero._row.sidekick`, or as `hero.sidekick` when there is no relationship of that name.
+
 ### Explicit Relationships
 
 Use `explicit=True` for relationships that are expensive to join or rarely needed:

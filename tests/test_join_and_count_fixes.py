@@ -1,17 +1,24 @@
 """Joins, counts, rows, inheritance and hooks; the docs mark what existing code can notice as BREAKING."""
 
+import copy
 import functools
 import typing as t
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
+import dill
 import pytest
+import tomli
+from pydal.objects import LazySet
 from testcontainers.community.mysql import MySqlContainer
+from typer.testing import CliRunner
 
-from src.typedal import Relationship, TypeDAL, TypedField, TypedTable, relationship
+from src.typedal import Relationship, TypeDAL, TypedField, TypedTable, cli, relationship
+from src.typedal.bulk_insert import _only_cache_hooks
 from src.typedal.exceptions import AliasedTableMismatchError, ImplicitCrossJoinError
 from src.typedal.query_builder import _in_order
+from src.typedal.rows import TypedRows
 
 
 @pytest.fixture(scope="module")
@@ -507,3 +514,197 @@ def test_counts_of_distinct_rows(db: TypeDAL) -> None:
         assert total(Article.select(text, Article.id, join=Comment.on(Comment.article == Article.id))) == 3
     assert Article.select(distinct=True, limitby=(0, 1), orderby=Article.id).count() == 3
     assert Article.join("comments").select(distinct=True).count() == 3
+
+
+# --- rows, records and models ---
+
+
+def test_find_and_exclude_without_a_match(db: TypeDAL) -> None:
+    rows = Article.collect()
+    assert len(rows.find(lambda row: row.id > 5)) == len(rows.exclude(lambda row: row.id > 5)) == 0
+    assert len(rows) == 3
+    assert names(rows.find(lambda row: row.id == 1)) == ["one"]
+    assert names(rows.exclude(lambda row: row.id == 1)) == ["one"] and len(rows) == 2
+    assert names(TypedRows(db(Article.id < 3).select(), Article)) == ["one", "two"]
+    nothing = Article.where(id=9).collect()
+    assert len(nothing.find(lambda row: True)) == len(nothing.exclude(lambda row: True)) == 0
+
+
+def test_nested_relationships_in_the_cache(db: TypeDAL) -> None:
+    if db._adapter.dbengine != "sqlite":
+        pytest.skip("one database is enough: this is about the stored records")
+    builder = Tag.join("articles.comments").orderby(Tag.id).cache()
+    fresh = builder.collect()
+    assert fresh.metadata["cache"]["status"] == "fresh"
+    cached = builder.collect()
+    assert cached.metadata["cache"]["status"] == "cached"
+    assert [related_names(tag) for tag in cached] == [related_names(tag) for tag in fresh]
+    article = cached.first().articles[0]
+    assert isinstance(article.comments[0], Comment)
+    again = dill.loads(dill.dumps(article))  # what was loaded can be stored again
+    assert names(again.__dict__["comments"]) == names(article.comments)
+    # what can't be seen in the record itself stays out of it
+    assert fresh.first().articles[0].as_dict().keys() == Article(1).as_dict().keys()
+
+
+def test_relationship_with_the_name_of_a_table(dal_sql: TypeDAL) -> None:
+    class Hero(TypedTable):
+        name: str
+        sidekick = relationship("Sidekick", lambda hero, sidekick: hero.id == sidekick.hero, lazy="allow")
+        partner = relationship("Sidekick", lambda hero, sidekick: hero.id == sidekick.hero, lazy="allow")
+
+    class Team(TypedTable):
+        hero: Hero
+
+    dal_sql.define(Hero)
+    hero_without = Hero.insert(name="alone")
+    assert hero_without.name == "alone"
+
+    class Sidekick(TypedTable):
+        name: str
+        hero: Hero
+
+    dal_sql.define(Sidekick)
+    dal_sql.define(Team)
+    try:
+        hero = Hero.insert(name="hero")
+        Sidekick.insert(name="helper", hero=hero.id)
+        Team.insert(hero=hero.id)
+        for found in (Hero(hero.id), Hero.where(id=hero.id).first(), Team.join("hero").first().hero):
+            assert isinstance(found.sidekick, Sidekick) and found.sidekick.name == found.partner.name == "helper"
+            # other tables are still there as pydal adds them, and this one is in the row
+            assert isinstance(found.team, LazySet) and isinstance(found._row.sidekick, LazySet)
+        assert Hero(hero_without.id).sidekick is None
+        assert Hero.select(Hero.name).where(id=hero.id).execute().first().name == "hero"
+        named = dal_sql(Hero.id == hero.id).select().first()
+        named["sidekick"] = "other"  # only pydal's own set is left out
+        assert Hero(named).sidekick == "other"
+        assert Hero.join("sidekick").where(id=hero.id).first().sidekick.name == "helper"
+    finally:
+        dal_sql.rollback()
+        for model in (Team, Sidekick, Hero):
+            model.drop()
+        dal_sql.commit()
+
+
+def test_names_that_a_model_does_not_have(dal_sqlite: TypeDAL) -> None:
+    class Typo(TypedTable):
+        title: str
+
+    for prepare in (lambda model: None, dal_sqlite.define):
+        prepare(Typo)
+        assert not hasattr(Typo, "titel") and getattr(Typo, "titel", 1) == 1
+        with pytest.raises(AttributeError, match="titel"):
+            Typo.titel
+
+    assert Typo.title is dal_sqlite.typo.title and Typo._tablename == "typo"
+    with pytest.raises(AttributeError):
+        Typo.where(lambda row: row.titel != "a")
+
+
+def test_redeclared_fields(dal_sqlite: TypeDAL) -> None:
+    class Base(TypedTable):
+        name: str
+        score = TypedField(int, default=1)
+        note: str
+        internal = TypedField(str, readable=False, notnull=False)
+        plain = TypedField(str, default="base")
+        own = relationship(list["Base"], lambda a, b: a.id == b.id)
+
+    class Middle(Base):
+        name: str | None
+        own = relationship(list["Base"], lambda a, b: a.id != b.id)
+
+    class Child(Middle):
+        extra: str | None
+        score = TypedField(int, default=2)
+        note: int
+        plain: int | None
+
+    dal_sqlite.define(Base)
+    dal_sqlite.define(Middle)
+    dal_sqlite.define(Child)
+    child = dal_sqlite.child
+    assert (child.name.notnull, child.score.default, child.note.type) == (False, 2, "integer")
+    assert (child.plain.type, child.plain.default, child.internal.readable) == ("integer", None, False)
+    assert Child.score.default == 2 and Base.score.default == 1
+    assert Child._relationships["own"].condition is vars(Middle)["own"].condition
+    row = Child.insert(note=3)
+    assert (row.score, row.note, row.plain) == (2, 3, None)
+    assert copy.copy(Child.score).default == 2
+
+
+def test_redeclared_relationships(dal_sqlite: TypeDAL) -> None:
+    class Owner(TypedTable):
+        name: str
+
+    class Shared:
+        owner = relationship(Owner, lambda row, owner: owner.id == 1, join="left")
+        label = relationship(Owner, lambda row, owner: owner.id == 1, join="left")
+        main = relationship(Owner, lambda row, owner: owner.id == 1, join="left")
+
+    class Owned(TypedTable, Shared):
+        owner: Owner
+        label: str
+
+    dal_sqlite.define(Owner)
+    dal_sqlite.define(Owned)
+    Owner.bulk_insert([{"name": "first"}, {"name": "second"}])
+    Owned.insert(owner=2, label="text")
+    assert Owned._relationships.keys() == {"owner", "main"}
+    row = Owned.join().first()
+    assert (row.owner.name, row.main.name, row.label) == ("second", "first", "text")
+
+
+def test_once_hooks(dal_sql: TypeDAL) -> None:
+    class Hooked(TypedTable):
+        name: str
+
+    dal_sql.define(Hooked)
+    try:
+        calls: list[str] = []
+        Hooked.before_insert_once(lambda row: calls.append("once before"))
+        Hooked.before_insert(lambda row: calls.append("before"))
+        Hooked.after_insert_once(lambda row, row_id: calls.append("once after"))
+        Hooked.after_insert(lambda row, row_id: calls.append("after"))
+        waiting = list(dal_sql.hooked._after_insert)
+
+        Hooked.bulk_insert([{"name": "a"}, {"name": "b"}])
+        assert sorted(calls) == ["after", "after", "before", "before", "once after", "once before"]
+        # one that already ran does nothing for whoever still has the old list, and isn't in the way of the fast path
+        assert waiting[0](None, None) is None
+        del dal_sql.hooked._after_insert[:]
+        Hooked.after_insert_once(lambda row, row_id: calls.append("last"))
+        assert not _only_cache_hooks(dal_sql.hooked)
+        Hooked.insert(name="c")
+        assert calls[-1] == "last" and _only_cache_hooks(dal_sql.hooked)
+
+        Hooked.before_update_once(lambda rows, row: calls.append("once update"))
+        Hooked.before_update(lambda rows, row: calls.append("update"))
+        for _ in range(2):
+            Hooked.where(name="c").update(name="c")
+        assert calls[-3:] == ["once update", "update", "update"]
+    finally:
+        dal_sql.rollback()
+        Hooked.drop()
+        dal_sql.commit()
+
+
+def test_setup_leaves_settings_of_the_environment_alone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("TYPEDAL_DATABASE=postgres://user:from-env@host/name\n")
+    toml = tmp_path / "pyproject.toml"
+    toml.write_text(
+        '[tool.typedal]\nfolder = "databases"\ninput = "models.py"\noutput = "migrations.py"\n'
+        'typescript_output = "types.ts"\n'
+    )
+    result = CliRunner().invoke(cli.app, ["setup", "--minimal"])
+    assert result.exit_code == 0, result.output
+    written = tomli.loads(toml.read_text())["tool"]["typedal"]
+    assert "from-env" not in toml.read_text() and "database" not in written and "dialect" not in written
+    assert (written["folder"], written["input"]) == ("databases", "models.py")
+
+    # what the file says itself stays
+    toml.write_text(toml.read_text().replace("[tool.typedal]", '[tool.typedal]\ndatabase = "sqlite://own.db"'))
+    assert CliRunner().invoke(cli.app, ["setup", "--minimal"]).exit_code == 0
+    assert tomli.loads(toml.read_text())["tool"]["typedal"]["database"] == "sqlite://own.db"

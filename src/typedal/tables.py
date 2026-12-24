@@ -195,18 +195,20 @@ class TableMeta(type):
 
         return type.__getattribute__(self, col)
 
-    def __getattr__(self, col: str) -> t.Optional[Field]:
+    def __getattr__(self, col: str) -> t.Any:
         """
         Magic method used by TypedTableMeta to get a database field with dot notation on a class.
 
         Example:
             SomeTypedTable.col -> db.table.col (via TypedTableMeta.__getattr__)
 
+        A name that the table doesn't have either raises an AttributeError, like on any other class.
         """
-        if self._table:
-            return getattr(self._table, col, None)
+        missing = object()
+        if self._table and (found := getattr(self._table, col, missing)) is not missing:
+            return found
 
-        return None
+        raise AttributeError(f"{self.__name__!r} has no field or attribute {col!r}", name=col, obj=self)
 
     def __setattr__(self, name: str, value: t.Any) -> None:
         """Keep PyDAL's table label metadata in sync with its model class."""
@@ -895,18 +897,25 @@ class TableMeta(type):
     # hooks:
     def _hook_once[**P, R, T_MetaInstance: _TypedTable](
         cls: t.Type[T_MetaInstance],
-        hooks: list[t.Callable[P, R]],
+        event: str,
         fn: t.Callable[P, R],
-        register: t.Callable[[t.Callable[P, R]], None] | None = None,
+        register: t.Callable[[t.Callable[P, R | None]], None] | None = None,
     ) -> t.Type[T_MetaInstance]:
-        @functools.wraps(fn)
-        def wraps(*a: P.args, **kw: P.kwargs) -> R:
-            try:
-                return fn(*a, **kw)
-            finally:
-                hooks.remove(wraps)
+        """Add a hook to the table's list for `event` (e.g. `_after_insert`) that runs for the first call only."""
+        pending = [fn]
 
-        (register or hooks.append)(wraps)
+        @functools.wraps(fn)
+        def wraps(*a: P.args, **kw: P.kwargs) -> R | None:
+            try:
+                once = pending.pop()
+            except IndexError:  # a bulk insert or another thread is still going through the old list
+                return None
+            # a new list: whoever is going through the current one would skip the hook after this one
+            table = cls._ensure_table_defined()
+            setattr(table, event, [hook for hook in getattr(table, event) if hook is not wraps])
+            return once(*a, **kw)
+
+        (register or getattr(cls, event).append)(wraps)
         return cls
 
     def _register_before(
@@ -936,7 +945,7 @@ class TableMeta(type):
         Add a before insert hook that only fires once and then removes itself (see before_insert for `upsert`).
         """
         register = functools.partial(cls._register_before, "insert", upsert=upsert)
-        return cls._hook_once(cls._before_insert, fn, register)  # type: ignore
+        return cls._hook_once("_before_insert", fn, register)  # type: ignore
 
     def after_insert(
         cls: t.Type[T_MetaInstance],
@@ -960,7 +969,7 @@ class TableMeta(type):
         """
         Add an after insert hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_insert, fn)  # type: ignore
+        return cls._hook_once("_after_insert", fn)  # type: ignore
 
     def before_update(
         cls: t.Type[T_MetaInstance],
@@ -982,7 +991,7 @@ class TableMeta(type):
         Add a before update hook that only fires once and then removes itself (see before_update for `upsert`).
         """
         register = functools.partial(cls._register_before, "update", upsert=upsert)
-        return cls._hook_once(cls._before_update, fn, register)  # type: ignore
+        return cls._hook_once("_before_update", fn, register)  # type: ignore
 
     def after_update(
         cls: t.Type[T_MetaInstance],
@@ -1004,7 +1013,7 @@ class TableMeta(type):
         """
         Add an after update hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_update, fn)  # type: ignore
+        return cls._hook_once("_after_update", fn)  # type: ignore
 
     def before_delete(cls: t.Type[T_MetaInstance], fn: t.Callable[[Set], t.Optional[bool]]) -> t.Type[T_MetaInstance]:
         """
@@ -1021,7 +1030,7 @@ class TableMeta(type):
         """
         Add a before delete hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._before_delete, fn)
+        return cls._hook_once("_before_delete", fn)
 
     def after_delete(cls: t.Type[T_MetaInstance], fn: t.Callable[[Set], t.Optional[bool]]) -> t.Type[T_MetaInstance]:
         """
@@ -1038,7 +1047,7 @@ class TableMeta(type):
         """
         Add an after delete hook that only fires once and then removes itself.
         """
-        return cls._hook_once(cls._after_delete, fn)
+        return cls._hook_once("_after_delete", fn)
 
     def reorder_fields(cls, *fields: str | Field | TypedField[t.Any], keep_others: bool = True) -> None:
         """
@@ -1354,6 +1363,8 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             # Row <{actual: {}, _extra: ...}>
             own.update(row[str(cls)])
 
+        if hidden := back_reference_names(cls):
+            drop_back_references(own, hidden)
         if direct:
             store_instance_methods(inst, own)
         else:
@@ -1766,12 +1777,12 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         row = self._ensure_matching_row()
         result: AnyDict = row_as_dict(row)
 
-        if _with := getattr(self, "_with", None):
-            result["_with"] = _with
-            for relationship in _with:
-                data = self.get(relationship)
-
-                result[relationship] = data
+        own = self.__dict__
+        for marker in ("_with", "_nested"):
+            if relationships := own.get(marker):
+                result[marker] = relationships
+                for relationship in relationships:
+                    result[relationship] = self.get(relationship)
 
         result["_row"] = self._row.as_json() if self._row else ""
         return result
@@ -1927,6 +1938,38 @@ def row_as_dict(row: Row) -> AnyDict:
     return result
 
 
+_BACK_REFERENCES: "weakref.WeakKeyDictionary[type, tuple[t.Any, tuple[str, ...]]]" = weakref.WeakKeyDictionary()
+
+
+def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:
+    """
+    The relationships of a model that pydal's back-references would hide.
+
+    pydal adds a LazySet to every row for each table that references it, under the name of that table. A relationship
+    of that name (`sidekick` for the table `sidekick`) has to win from it, so its lazy policy applies.
+    """
+    table = _type_getattribute(cls, "_table")
+    relationships = _type_getattribute(cls, "_relationships")
+    if table is None or not relationships:
+        return ()
+
+    # tables and relationships that are defined later can add names
+    state = (id(table), len(table._referenced_by), len(relationships))
+    known = _BACK_REFERENCES.get(cls)
+    if known is None or known[0] != state:
+        link = table._db._referee_name
+        added = {link % {"table": field.tablename, "field": field.name} for field in table._referenced_by if link}
+        known = _BACK_REFERENCES[cls] = state, tuple(name for name in relationships if name in added)
+    return known[1]
+
+
+def drop_back_references(own: dict[str, t.Any], names: tuple[str, ...]) -> None:
+    """Take pydal's sets (see back_reference_names) from an instance's __dict__; its row keeps them."""
+    for name in names:
+        if type(own.get(name)) is LazySet:
+            del own[name]
+
+
 # plain class attribute lookup, without TableMeta.__getattribute__'s check for a column of that name
 _type_getattribute = type.__getattribute__
 _STR_ONLY = {str}
@@ -1935,7 +1978,7 @@ _SETATTR = TypedTable.__setattr__
 _SETUP_INSTANCE_METHODS = TypedTable._setup_instance_methods
 # the names _setup_instance_methods sets on every instance
 _INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
-_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", *_INSTANCE_METHODS)
+_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", "_nested", *_INSTANCE_METHODS)
 _PLAIN_INSTANCE_METHODS: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
 
 

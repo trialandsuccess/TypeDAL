@@ -394,6 +394,8 @@ Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first(
 > **BREAKING after 6.1.4:** `count()`, `exists()` and the totals of `paginate()` take `groupby`, `having`, `distinct` and the
 > joins of `select(join=..., left=...)` into account. They used to count as if those weren't there. `count(distinct=<field>)`
 > together with `groupby` or `having` raises a `ValueError`.
+>
+> `rows.find()` and `rows.exclude()` return no rows when nothing matches. They used to return all of them.
 
 #### Chunking and windowed iteration
 

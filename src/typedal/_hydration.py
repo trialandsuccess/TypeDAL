@@ -8,7 +8,14 @@ from dataclasses import dataclass
 
 from ._gc import paused_gc
 from .helpers import looks_like, normalize_table_key_name, normalize_table_keys
-from .tables import TypedTable, _plain_storage, _TypedTable, stock_hydration
+from .tables import (
+    TypedTable,
+    _plain_storage,
+    _TypedTable,
+    back_reference_names,
+    drop_back_references,
+    stock_hydration,
+)
 from .types import Row, Rows, T_MetaInstance, Table
 
 if t.TYPE_CHECKING:
@@ -22,12 +29,15 @@ def build_stock_instance[T_Table: _TypedTable](
     model_cls: type[T_Table],
     inner_row: Row,
     storage: dict[str, t.Any],
+    hidden: tuple[str, ...] = (),
 ) -> T_Table:
-    """Construct a stock TypedTable instance directly from a plain Row dict."""
+    """Construct a stock TypedTable instance from a plain Row dict; `hidden` comes from back_reference_names."""
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
     own["_row"] = inner_row
     own.update(storage)
+    if hidden:
+        drop_back_references(own, hidden)
     # store_instance_methods, written out: this runs once per row, and the call alone is a tenth of the hydration time
     own["as_dict"] = instance._as_dict
     own["__json__"] = own["as_json"] = instance._as_json
@@ -70,13 +80,14 @@ def hydrate_plain_rows(
     target_model._ensure_table_defined()
     raw_records = rows.records
     records: dict[int, T_MetaInstance] = {}
+    hidden = back_reference_names(target_model)
 
     with paused_gc(len(raw_records)):
         for row_idx, raw_row in enumerate(raw_records):
             unwrapped = unwrap_plain_row(raw_row)
             if unwrapped is not None:
                 inner_row, storage, row_id = unwrapped
-                records[row_id] = t.cast(T_MetaInstance, build_stock_instance(target_model, inner_row, storage))
+                records[row_id] = t.cast(T_MetaInstance, build_stock_instance(target_model, inner_row, storage, hidden))
             else:
                 row = rows[row_idx]
                 row_id = get_id(row, model)
@@ -94,6 +105,7 @@ class _RelationPlan:
     fallback_name: str
     model: type[_TypedTable] | None  # None: a plain pydal table, whose Rows are used as they are
     is_stock: bool
+    hidden: tuple[str, ...]  # see back_reference_names
     multiple: bool
     nested: tuple[_RelationPlan, ...]
     # id(parent record): {relation id: instance}. By object, not by row id: the same row (e.g. an author) reached
@@ -120,6 +132,7 @@ def _compile_relation_plan(
                 fallback_name=relation.get_table_name(),
                 model=model,
                 is_stock=is_stock,
+                hidden=back_reference_names(model) if model is not None and is_stock else (),
                 multiple=relation.multiple,
                 nested=_compile_relation_plan(relation.nested, db, join_alias),
                 seen_by_parent=defaultdict(dict),
@@ -132,11 +145,12 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
     model_cls: type[T_Table],
     inner_row: Row,
     is_stock: bool,
+    hidden: tuple[str, ...] = (),
 ) -> T_Table:
     if is_stock and type(inner_row) is Row:
         storage = inner_row.__dict__
         if type(storage) is dict and "id" in storage and _plain_storage(storage):
-            return build_stock_instance(model_cls, inner_row, storage)
+            return build_stock_instance(model_cls, inner_row, storage, hidden)
     return model_cls(inner_row)
 
 
@@ -170,13 +184,14 @@ def _attach_relations(
             if node.model is None:
                 instance = relation_data
             else:
-                instance = _hydrate_maybe_stock(node.model, relation_data, node.is_stock)
+                instance = _hydrate_maybe_stock(node.model, relation_data, node.is_stock, node.hidden)
             seen[relation_id] = instance
 
         if node.nested:
             # also for a known instance: this row can hold new data for its relationships (e.g. a second article)
             if is_new:
                 own = instance.__dict__  # not setattr or getattr, which would trigger the relationship descriptors
+                own["_nested"] = [child.column for child in node.nested]  # for __getstate__
                 for child in node.nested:
                     own.setdefault(child.column, [] if child.multiple else None)
             _attach_relations(source, instance, node.is_stock, node.nested)
@@ -204,6 +219,7 @@ def collect_joined_records[T_Table: _TypedTable](
     into_stock = stock_hydration(into)
     if into_stock:
         into._ensure_table_defined()
+    hidden = back_reference_names(into) if into_stock else ()
     plan = _compile_relation_plan(relationships, db, join_alias)
 
     # `init` is the caller's own code, which could take any time: no pause around that
@@ -225,7 +241,7 @@ def collect_joined_records[T_Table: _TypedTable](
 
             record = records.get(main_id)
             if record is None:
-                record = records[main_id] = _hydrate_maybe_stock(into, main, into_stock)
+                record = records[main_id] = _hydrate_maybe_stock(into, main, into_stock, hidden)
                 if init:
                     init(record, row)
                 if into_stock:

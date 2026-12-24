@@ -63,7 +63,8 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         `metadata` can be t.Any (un)structured data
         `model` is a Typed Table class
         """
-        records = records or {self._get_id(row, model): model(row) for row in rows}
+        if records is None:  # an empty dict means that nothing matched
+            records = {self._get_id(row, model): model(row) for row in rows}
         stock = {model_cls: stock_hydration(model_cls) for model_cls in set(map(type, records.values()))}
         for idx, entity in records.items():
             raw_rows = tuple(raw.get(idx, ())) if raw else ()

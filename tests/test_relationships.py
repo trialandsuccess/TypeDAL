@@ -146,6 +146,7 @@ class TaggableMixin:
 
 @db.define()
 class Role(TypedTable, TaggableMixin):
+    gid = TypedField(str, default=uuid4)
     name: str
     users = relationship(list["User"], lambda self, other: other.roles.contains(self.id))
 

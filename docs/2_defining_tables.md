@@ -110,6 +110,35 @@ Permissions are currently available for:
 Any permission you do not specify is treated as allowed by default.
 Use this when a table should exist in the schema but should not be writable, or when you want to prevent reads from a given model entirely.
 
+### Inheritance
+
+A model or mixin can redeclare a field that it inherits. As with any Python class, the declaration closest to the model
+counts, and it replaces the inherited one completely, including options such as `readable=False`:
+
+```python
+class Base(TypedTable):
+    name: str
+    score = TypedField(int, default=1)
+
+
+@db.define()
+class Child(Base):
+    name: str | None  # can be empty here
+    score = TypedField(int, default=2)
+```
+
+> **BREAKING after 6.1.4:** the inherited declaration used to win, so redeclaring a field had no effect. If your models do
+> this, their columns can change (type, `notnull`, `length`, ...): check what `typedal migrations.generate` makes of it before
+> you deploy. A field that is hidden or protected in the parent needs its `readable=False` or `writable=False` again.
+
+### Unknown names
+
+`MyTable.no_such_field` raises an `AttributeError`, so `hasattr(MyTable, name)` and `getattr(MyTable, name, default)` work as
+for any class.
+
+> **BREAKING after 6.1.4:** an unknown name used to be `None`. Code that relies on that, such as `if MyTable.deleted_at:` in a
+> shared mixin, has to use `getattr(MyTable, "deleted_at", None)`.
+
 ### One model on several databases
 
 A model class belongs to the database that defined it last. Of an earlier database, the table (`db1.person`), queries
