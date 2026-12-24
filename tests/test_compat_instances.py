@@ -55,10 +55,6 @@ class InstOwnSetattr(TypedTable):
         super().__setattr__(key, value)
 
 
-class InstPatchedLater(TypedTable):
-    name: str
-
-
 override_log: list[str] = []
 
 
@@ -84,14 +80,13 @@ def idb(tmp_path: Path) -> t.Iterator[TypeDAL]:
             InstWithSetup,
             InstWithoutSuper,
             InstOwnSetattr,
-            InstPatchedLater,
             InstPublicOverride,
         ):
             db.define(model)
         InstOwner.insert(name="o")
         InstThing.insert(name="a", n=1, owner=1)
         InstThing.insert(name="b", n=None, owner=None)
-        for model in (InstWithSetup, InstWithoutSuper, InstOwnSetattr, InstPatchedLater, InstPublicOverride):
+        for model in (InstWithSetup, InstWithoutSuper, InstOwnSetattr, InstPublicOverride):
             model.insert(name="x")
         setattr_log.clear()
         yield db
@@ -232,28 +227,6 @@ def test_own_setattr_sees_every_assignment(idb: TypeDAL) -> None:
     assert built == ["_row", *METHODS, "delete_record", "update_record", "_rows"]
     assert setattr_log[len(built) :] == ["name"]
     assert inst._row.name == "y"
-
-
-def test_setattr_patched_after_define(idb: TypeDAL) -> None:
-    log: list[str] = []
-    original = InstPatchedLater.__dict__.get("__setattr__")
-
-    def patched(self: t.Any, key: str, value: t.Any) -> None:
-        log.append(key)
-        TypedTable.__setattr__(self, key, value)
-
-    InstPatchedLater.__setattr__ = patched  # type: ignore[method-assign]
-    try:
-        inst = InstPatchedLater(1)
-        inst.name = "z"
-    finally:
-        if original is None:
-            del InstPatchedLater.__setattr__
-        else:  # pragma: no cover
-            InstPatchedLater.__setattr__ = original  # type: ignore[method-assign]
-
-    assert log == ["_row", *METHODS, "delete_record", "update_record", "name"]
-    assert inst._row.name == "z"
 
 
 def test_rows_with_extra_columns(idb: TypeDAL) -> None:

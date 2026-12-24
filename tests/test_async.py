@@ -369,7 +369,6 @@ async def test_collect_async_with_relationships_matches_sync(db_async: TypeDAL):
     assert paginated.first().other.name == "parent"
 
 
-
 @pytest.mark.asyncio
 async def test_all_async_and_collect_async_match_sync(db_async: TypeDAL):
     """The model-level all_async/collect_async must return the same rows as their sync twins."""
@@ -2134,7 +2133,7 @@ async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, m
     def broken() -> None:
         raise RuntimeError("connection is broken")
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch:  # the connection works again for the call after this
         patch.setattr(db, "rollback", broken)
         patch.setattr(db, "commit", broken)
         with pytest.raises(RuntimeError, match="broken"):

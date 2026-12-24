@@ -7,7 +7,6 @@ import decimal
 import re
 import types
 import typing as t
-from collections import defaultdict
 
 from pydal.objects import Row
 
@@ -20,6 +19,7 @@ from .pydal_compat import (
     ParserMethodWrapper,
     SQLAdapter,
     SQLiteParser,
+    from_pydal,
 )
 from .types import Reference, Rows, Table
 
@@ -33,11 +33,7 @@ _PLAN_MIN_ROWS = 3
 
 type Convert = t.Callable[[t.Any], t.Any]
 
-# save pydal's parser methods at import time to detect later patches
-_PARSER_PARSE = Parser.parse
-_PARSER_DEFAULT = Parser._default
-_WRAPPER_CALL = ParserMethodWrapper._call
-_WRAPPER_CALL_WITH_EXTRAS = ParserMethodWrapper._call_with_extras
+# pydal's own parser functions
 _BASIC_ID = BasicParser._id.f
 _BASIC_INT = BasicParser._integer.f
 _BASIC_BIGINT = BasicParser._bigint.f
@@ -49,51 +45,15 @@ _DT_DATETIME = DateTimeParser._datetime.f
 _SQLITE_DATETIME = SQLiteParser._datetime.f
 _OBJECT_NEW = object.__new__
 
-# methods fast_parse replaces or relies on. If any are overridden, keep pydal's own parse.
-_STOCK_METHODS: dict[str, t.Any] = {
-    "parse": SQLAdapter.parse,
-    "_parse": BaseAdapter._parse,
-    "parse_value": BaseAdapter.parse_value,
-    "_parse_expand_colnames": BaseAdapter._parse_expand_colnames,
-    "_add_operators_to_parsed_row": BaseAdapter._add_operators_to_parsed_row,
-    "_add_reference_sets_to_parsed_row": BaseAdapter._add_reference_sets_to_parsed_row,
-}
-_STOCK_PARSE = _STOCK_METHODS["parse"]
 
-
-def _stock(adapter: SQLAdapter) -> bool:
-    """
-    Check whether the adapter uses pydal's own parsing code, parser and Row class.
-
-    Check on every call because any of these can change.
-    """
-    cls = type(adapter)
-    own = vars(adapter)
-    parser = getattr(adapter, "parser", None)
-    return (
-        adapter.db.Row is Row  # pydal's _parse builds an extra Row per row, which a custom class may notice
-        and all(getattr(cls, name, None) is stock for name, stock in _STOCK_METHODS.items())
-        and not any(name in own for name in _STOCK_METHODS if name != "parse")
-        and isinstance(parser, Parser)
-        and type(parser).parse is _PARSER_PARSE
-        and "parse" not in vars(parser)
-        # in pydal's own registry, .get and [] find the same registered parsers
-        and type(getattr(parser, "registered", None)) is defaultdict
-    )
-
-
-def _class_attribute(adapter: SQLAdapter, name: str) -> t.Any:
-    """Look up the attribute on the adapter's class, skipping the instance. Bind it as normal attribute lookup would."""
-    found = next(vars(klass)[name] for klass in type(adapter).__mro__ if name in vars(klass))
-    get = getattr(type(found), "__get__", None)
-    return get(found, adapter, type(adapter)) if get else found
-
-
-def _stock_method(registered: t.Any) -> t.Callable[..., t.Any] | None:
+def _parser_function(registered: t.Any) -> t.Callable[..., t.Any] | None:
     """
     Return the parser function from a pydal `ParserMethodWrapper` that takes no extra arguments. Otherwise, return None.
     """
-    if type(registered) is ParserMethodWrapper and getattr(registered.call, "__func__", None) is _WRAPPER_CALL:
+    if (
+        type(registered) is ParserMethodWrapper
+        and getattr(registered.call, "__func__", None) is ParserMethodWrapper._call
+    ):
         return t.cast(t.Callable[..., t.Any], registered.f)
     return None
 
@@ -143,7 +103,7 @@ def _convert_with_type(
     """Return the `_conversion` result for a parser that also takes the field type."""
     if (
         type(registered) is ParserMethodWrapper
-        and getattr(registered.call, "__func__", None) is _WRAPPER_CALL_WITH_EXTRAS
+        and getattr(registered.call, "__func__", None) is ParserMethodWrapper._call_with_extras
         and registered.f is _BASIC_REFERENCE
     ):
         referee = registered.extra(registered.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
@@ -198,17 +158,17 @@ def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tup
     registered = registry.get(field_itype)
     if registered is None:  # let pydal handle the missing entry in its defaultdict
         return _NOTHING, None
-    if getattr(registered, "__func__", None) is _PARSER_DEFAULT:
+    if getattr(registered, "__func__", None) is Parser._default:
         return _PLAIN_OR_NONE, None
 
-    method = _stock_method(registered)
+    method = _parser_function(registered)
     if method is None:
         return _convert_with_type(adapter, registered, field_type)
 
     convert = types.MethodType(method, registered.parser)  # bind the method as __call__ does through _call
     if method in _DELEGATES:
         other_type, other_method = _DELEGATES[method]
-        if _stock_method(registry.get(other_type)) is other_method:
+        if _parser_function(registry.get(other_type)) is other_method:
             method = other_method
     unchanged, faster = _SHORTCUTS.get(method, (_ONLY_NONE, None))
     return unchanged, faster(adapter, convert) if faster else convert
@@ -253,25 +213,7 @@ def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -
     )
 
 
-def fast_parse(adapter: SQLAdapter, *args: t.Any, **kwargs: t.Any) -> Rows:
-    """
-    Implement `SQLAdapter.parse` by making the column-level decisions of `_parse` and `parse_value` once per column.
-    """
-    try:
-        small = len(args[0]) < _PLAN_MIN_ROWS
-    except (IndexError, TypeError):  # _fast_parse handles rows passed by keyword or as an iterator
-        small = False
-    if small and type(adapter).parse is _STOCK_PARSE:
-        # use pydal's own parse for small results (e.g. a select by id) to skip planning and the checks below
-        return t.cast(Rows, _STOCK_PARSE(adapter, *args, **kwargs))
-    if not _stock(adapter):
-        # if parsing was customised after fast_parse was installed, call the parser that would normally run with the
-        # same arguments
-        return t.cast(Rows, _class_attribute(adapter, "parse")(*args, **kwargs))
-    return _fast_parse(adapter, *args, **kwargs)
-
-
-def _fast_parse(
+def fast_parse(
     adapter: SQLAdapter,
     rows: t.Sequence[t.Sequence[t.Any]],
     fields: list[t.Any],
@@ -279,22 +221,27 @@ def _fast_parse(
     blob_decode: bool = True,
     cacheable: bool = False,
 ) -> Rows:
-    """Run `fast_parse` for an adapter that uses pydal's parsing behaviour."""
-    fields_virtual, fields_lazy, tmps = adapter._parse_expand_colnames(fields)
-    try:
-        row_count = len(rows)
-    except TypeError:  # the iterator has no known size
-        row_count = _PLAN_MIN_ROWS
+    """
+    Implement `SQLAdapter.parse` by making the column-level decisions of `_parse` and `parse_value` once per column.
+    """
+    if (
+        not isinstance(rows, (list, tuple))
+        or len(rows) < _PLAN_MIN_ROWS
+        # pydal's _parse builds an extra Row per row, which a custom class may notice
+        or adapter.db.Row is not Row
+        or not from_pydal(type(adapter.parser))
+    ):
+        return t.cast(Rows, BaseAdapter.parse(adapter, rows, fields, colnames, blob_decode, cacheable))
 
-    if row_count < _PLAN_MIN_ROWS or len(tmps) != len(colnames) or not all(tmps):
-        # use pydal's own loop when there are too few rows to benefit from planning or some columns aren't plain fields
+    fields_virtual, fields_lazy, tmps = adapter._parse_expand_colnames(fields)
+    if len(tmps) == len(colnames) and all(tmps):
+        with paused_gc(len(rows)):
+            new_rows = _parse_field_rows(adapter, rows, tmps, blob_decode, cacheable, fields_virtual, fields_lazy)
+    else:  # some columns aren't plain fields
         new_rows = [
             adapter._parse(row, tmps, fields, colnames, blob_decode, cacheable, fields_virtual, fields_lazy)
             for row in rows
         ]
-    else:
-        with paused_gc(row_count):
-            new_rows = _parse_field_rows(adapter, rows, tmps, blob_decode, cacheable, fields_virtual, fields_lazy)
 
     db = adapter.db
     rowsobj = db.Rows(db, new_rows, colnames, rawrows=rows, fields=fields)
@@ -384,10 +331,7 @@ def _parse_field_rows(
 
 
 def install_parse(adapter: BaseAdapter) -> None:
-    """Use `fast_parse` on this adapter, unless its class customises any part of pydal's parsing."""
+    """Use `fast_parse` on this adapter, if it is one of pydal's own that parses like most of them."""
     cls = type(adapter)
-    if not isinstance(adapter, SQLAdapter) or "parse" in vars(adapter):
-        return
-    if any(getattr(cls, name, None) is not stock for name, stock in _STOCK_METHODS.items()):
-        return
-    adapter.parse = types.MethodType(fast_parse, adapter)  # ty: ignore[invalid-assignment]
+    if isinstance(adapter, SQLAdapter) and from_pydal(cls) and cls.parse is BaseAdapter.parse:
+        adapter.parse = types.MethodType(fast_parse, adapter)  # ty: ignore[invalid-assignment]

@@ -12,11 +12,16 @@ from src.typedal import TypeDAL
 from src.typedal.pydal_compat import PYDAL_BACKENDS_LAYOUT
 
 if PYDAL_BACKENDS_LAYOUT:
-    from pydal.backend_base import adapters
+    from pydal.backend_base import adapters, dialects, for_type, parsers, representers
+    from pydal.backends.sqlite import SQLiteRepresenter
 else:
     from pydal.adapters import adapters
+    from pydal.dialects import dialects
+    from pydal.parsers import for_type, parsers
+    from pydal.representers import representers
+    from pydal.representers.sqlite import SQLiteRepresenter
 
-__all__ = ["adapters"]
+__all__ = ["SQLiteRepresenter", "adapters", "dialects", "for_type", "parsers", "representers"]
 
 
 @pytest.fixture(params=["sqlite", "postgres"])

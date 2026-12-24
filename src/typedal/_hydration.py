@@ -56,16 +56,10 @@ def unwrap_plain_row(raw_row: object) -> tuple[Row, dict[str, t.Any], int] | Non
     if type(raw_row) is not Row:
         return None
     raw_dict = raw_row.__dict__
-    if type(raw_dict) is not dict:
-        return None
-
     inner_row = next(iter(raw_dict.values())) if len(raw_dict) == 1 and "_extra" not in raw_dict else raw_row
     if type(inner_row) is not Row:
         return None
     storage = inner_row.__dict__
-    if type(storage) is not dict:
-        return None
-
     row_id = storage.get("id")
     if not row_id or not _plain_storage(storage):
         return None
@@ -152,7 +146,7 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
 ) -> T_Table:
     if is_stock and type(inner_row) is Row:
         storage = inner_row.__dict__
-        if type(storage) is dict and "id" in storage and _plain_storage(storage):
+        if "id" in storage and _plain_storage(storage):
             return build_stock_instance(model_cls, inner_row, storage, hidden)
     return model_cls(inner_row)
 

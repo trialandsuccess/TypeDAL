@@ -57,9 +57,14 @@ else:  # pragma: no cover
     from pydal.representers import Representer
 
 
-def is_pydal_adapter(cls: type) -> bool:
-    """Check whether the adapter class comes from PyDAL itself."""
-    return cls.__module__.startswith(("pydal.adapters.", "pydal.backends."))
+def from_pydal(cls: type) -> bool:
+    """
+    Check whether the class of an adapter, dialect, parser or representer is PyDAL's own.
+
+    The fast paths leave any class that an application registered to PyDAL. They don't look for methods of PyDAL's own
+    classes and objects that were replaced at runtime.
+    """
+    return cls.__module__.startswith("pydal.")
 
 
 def binds_values(adapter: BaseAdapter) -> bool:
@@ -116,6 +121,6 @@ __all__ = [
     "SQLiteParser",
     "binds_values",
     "bound_parameters",
+    "from_pydal",
     "inline_sql",
-    "is_pydal_adapter",
 ]

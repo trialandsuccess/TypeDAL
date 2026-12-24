@@ -1,4 +1,4 @@
-"""Tests that first() and chunk() skip the count and that collect() builds SQL once and pauses garbage collection."""
+"""Tests that first() and chunk() skip the count, and that collect() pauses garbage collection."""
 
 import asyncio
 import gc
@@ -8,13 +8,16 @@ import typing as t
 from pathlib import Path
 
 import pytest
+from pydal.helpers.classes import ExecutionHandler
+from pydal.objects import Rows
 
-from src.typedal import TypedTable, _gc, _hydration, relationship
+from src.typedal import TypeDAL, TypedTable, _gc, relationship
 from src.typedal._gc import GC_PAUSE_MIN_ROWS, paused_gc
 from src.typedal.helpers import prepare_select
-from src.typedal.pydal_compat import SQLAdapter
+from src.typedal.pydal_compat import SQLite
+from src.typedal.set_types import UpdateSet
 
-from .compat_support import compat_uri, drop_all, is_postgres, make_db, norm  # noqa: F401 - fixture
+from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db, norm  # noqa: F401 - fixture
 
 
 class PathOwner(TypedTable):
@@ -28,7 +31,7 @@ class PathPet(TypedTable):
 
 
 @pytest.fixture
-def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:  # noqa: F811
+def pdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:  # noqa: F811
     db = make_db(compat_uri, tmp_path)
     db.define(PathOwner)
     db.define(PathPet)
@@ -37,30 +40,9 @@ def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:  # noqa: F811
         PathPet.insert(owner=owner, name=f"pet {index}a")
         PathPet.insert(owner=owner, name=f"pet {index}b")
     db.commit()
+    statements.clear()
     yield db
     drop_all(db)
-
-
-@pytest.fixture
-def statements(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record every statement sent to the database from this point on."""
-    sent: list[str] = []
-    execute = type(pdb._adapter).execute
-    monkeypatch.setattr(
-        type(pdb._adapter), "execute", lambda self, *a, **k: sent.append(a[0]) or execute(self, *a, **k)
-    )
-    return sent
-
-
-@pytest.fixture
-def sql_builds(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Record one entry per SELECT statement pydal builds."""
-    built: list[int] = []
-    build = type(pdb._adapter)._select_wcols
-    monkeypatch.setattr(
-        type(pdb._adapter), "_select_wcols", lambda self, *a, **k: built.append(1) or build(self, *a, **k)
-    )
-    return built
 
 
 def counts(statements: list[str]) -> list[str]:
@@ -136,17 +118,6 @@ def test_paginate_still_counts(pdb: t.Any, statements: list[str]) -> None:
 # --- collect() builds its SQL once -----------------------------------------------------------------------------------
 
 
-def test_collect_builds_its_sql_once(pdb: t.Any, sql_builds: list[int]) -> None:
-    rows = PathOwner.where(PathOwner.id > 0).collect()
-    assert len(rows) == 5
-    assert len(sql_builds) == 1
-
-    sql_builds.clear()
-    joined = PathOwner.join("pets").collect()
-    assert len(joined) == 5 and len(joined.first().pets) == 2  # type: ignore[union-attr]
-    assert len(sql_builds) == 1
-
-
 def test_prepare_select_gives_pydals_sql_and_rows(pdb: t.Any) -> None:
     table = pdb.path_pet
     cases: list[tuple[t.Any, list[t.Any], dict[str, t.Any]]] = [
@@ -176,40 +147,63 @@ def test_metadata_sql_is_the_statement_that_ran(pdb: t.Any, statements: list[str
     assert rows.metadata["sql"] == PathOwner.where(PathOwner.id > 1).orderby(PathOwner.name).to_sql(add_id=True)
 
 
-@pytest.mark.parametrize("override", ["set", "adapter", "adapter class", "cache", "patched pydal"])
-def test_custom_selects_are_asked_as_before(pdb: t.Any, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
-    table = pdb.path_owner
-    selection = pdb(table.id > 0)
-    attributes: dict[str, t.Any] = {}
-    calls: list[str] = []
-    select = SQLAdapter.select
+class OwnSelectSet(UpdateSet):
+    """Gives other rows."""
 
-    def custom(self: t.Any, *a: t.Any, **k: t.Any) -> t.Any:
-        calls.append(override)
-        return select(self, *a, **k)
+    def select(self, *a: t.Any, **k: t.Any) -> t.Any:
+        rows = super().select(*a, **k)
+        rows.records.reverse()
+        return rows
 
-    if override == "set":
-        selection.select = lambda *a, **k: calls.append(override) or type(selection).select(selection, *a, **k)
-    elif override == "adapter":
-        monkeypatch.setattr(pdb._adapter, "select", lambda *a, **k: custom(pdb._adapter, *a, **k), raising=False)
-    elif override == "adapter class":
-        monkeypatch.setattr(type(pdb._adapter), "select", custom)
-    elif override == "patched pydal":
-        monkeypatch.setattr(SQLAdapter, "select", custom)
-    else:
-        cached: dict[str, t.Any] = {}
 
-        def cache_model(key: str, fn: t.Callable[[], t.Any], time_expire: int) -> t.Any:
-            calls.append(override)
-            return cached.setdefault(key, fn())
+class OwnSqlSet(UpdateSet):
+    """Gives other SQL."""
 
-        attributes = {"cache": (cache_model, 60), "cacheable": True}
+    def _select(self, *a: t.Any, **k: t.Any) -> str:
+        return "/* own */ " + super()._select(*a, **k)
 
-    sql, run = prepare_select(selection, [table.ALL], attributes)
-    assert sql == selection._select(table.ALL)
-    assert not calls  # nothing ran yet
+
+class OwnSelect(SQLite):
+    calls: t.ClassVar[list[str]] = []
+
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.select = self.counted_select
+
+    def counted_select(self, query: t.Any, fields: t.Any, attributes: t.Any) -> t.Any:
+        self.calls.append("select")
+        return super().select(query, fields, attributes)
+
+
+def test_a_set_with_its_own_select_is_used(pdb: t.Any) -> None:
+    query = pdb.path_owner.id > 0
+    _, run = prepare_select(OwnSelectSet(pdb, query), [pdb.path_owner.ALL], {"orderby": pdb.path_owner.id})
+    assert [row.id for row in run()] == [5, 4, 3, 2, 1]
+    sql, _ = prepare_select(OwnSqlSet(pdb, query), [pdb.path_owner.ALL], {})
+    assert sql.startswith("/* own */ SELECT")
+
+
+def test_an_adapter_with_its_own_select_is_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(adapters._registry_, "sqlite", OwnSelect)
+    db = make_db(f"sqlite://{tmp_path / 'select.db'}", tmp_path, enable_typedal_caching=False)
+    db.define(PathOwner)
+    PathOwner.insert(name="x")
+    OwnSelect.calls.clear()
+    assert len(PathOwner.collect()) == 1 and OwnSelect.calls == ["select"]
+    db.close()
+
+
+def test_pydals_cache_option_is_used(pdb: t.Any) -> None:
+    cached: dict[str, t.Any] = {}
+
+    def cache_model(key: str, fn: t.Callable[[], t.Any], time_expire: int) -> t.Any:
+        return cached.setdefault(key, fn())
+
+    attributes = {"cache": (cache_model, 60), "cacheable": True}
+    sql, run = prepare_select(pdb(pdb.path_owner.id > 0), [pdb.path_owner.ALL], attributes)
+    assert not cached
     assert len(run()) == 5
-    assert calls == [override]
+    assert [type(value) for value in cached.values()] == [Rows]  # parsed, because of `cacheable`
 
 
 def test_sqlite_for_update_is_left_to_pydal(pdb: t.Any, statements: list[str]) -> None:
@@ -236,25 +230,18 @@ def gc_state() -> t.Iterator[None]:
     gc.enable() if was_enabled else gc.disable()
 
 
-@pytest.mark.parametrize("builder", [lambda: PathOwner.where(PathOwner.id > 0), lambda: PathOwner.join("pets")])
-def test_collect_hydrates_with_the_collector_paused(
-    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch, builder: t.Callable[[], t.Any]
-) -> None:
+def test_rows_are_built_with_the_collector_paused(pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch) -> None:
     gc.enable()
     monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 5)
     during: list[bool] = []
-    build = _hydration.build_stock_instance
-    monkeypatch.setattr(
-        _hydration, "build_stock_instance", lambda *a, **k: during.append(gc.isenabled()) or build(*a, **k)
-    )
-    assert len(builder().collect()) == 5
+    pdb.path_owner.name.filter_out = lambda value: during.append(gc.isenabled()) or value  # called for every parsed row
+    for builder in (PathOwner.where(PathOwner.id > 0), PathOwner.join("pets")):
+        assert len(builder.collect()) == 5
     assert during and not any(during)
     assert gc.isenabled()
 
 
-def test_init_callbacks_run_with_the_collector_on(
-    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_init_callbacks_run_with_the_collector_on(pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """Application code can take any amount of time to run."""
     gc.enable()
     monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 1)
@@ -264,18 +251,29 @@ def test_init_callbacks_run_with_the_collector_on(
     assert during == [True] * 10
 
 
+class CollectorHandler(ExecutionHandler):
+    during: t.ClassVar[list[bool]] = []
+
+    def before_execute(self, command: str) -> None:
+        self.during.append(gc.isenabled())
+
+
+class CollectorDAL(TypeDAL):
+    execution_handlers = [*TypeDAL.execution_handlers, CollectorHandler]
+
+
 def test_the_collector_runs_while_waiting_for_the_database(
-    pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, gc_state: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gc.enable()
-    during: list[bool] = []
-    execute = type(pdb._adapter).execute
-    monkeypatch.setattr(
-        type(pdb._adapter), "execute", lambda self, *a, **k: during.append(gc.isenabled()) or execute(self, *a, **k)
-    )
-    PathOwner.where(PathOwner.id > 0).execute()
+    monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 1)
+    db = make_db(f"sqlite://{tmp_path / 'gc.db'}", tmp_path, cls=CollectorDAL, enable_typedal_caching=False)
+    db.define(PathOwner)
+    PathOwner.insert(name="x")
+    CollectorHandler.during.clear()
     PathOwner.where(PathOwner.id > 0).collect()
-    assert during == [True, True]
+    assert CollectorHandler.during == [True]
+    db.close()
 
 
 def test_a_collector_that_was_off_stays_off(pdb: t.Any, gc_state: None) -> None:
@@ -349,20 +347,3 @@ def test_a_pause_is_not_extended_by_other_threads(gc_state: None) -> None:
     for thread in threads:
         thread.join(timeout=5)
     assert seen_by_second == [False, True]
-
-
-def test_prepare_select_respects_custom_under_select(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    table = pdb.path_owner
-    selection = pdb(table.id > 0)
-    seen: list[str] = []
-    orig = type(selection)._select
-
-    def custom_under_select(*a: t.Any, **k: t.Any) -> str:
-        seen.append("called")
-        return orig(selection, *a, **k)
-
-    selection._select = custom_under_select
-    sql, run = prepare_select(selection, [table.ALL], {})
-    assert seen == ["called"]
-    assert len(run()) == 5
-    assert sql == orig(selection, table.ALL)

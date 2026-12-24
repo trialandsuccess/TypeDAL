@@ -17,8 +17,7 @@ from collections import ChainMap
 from pydal import DAL
 from pydal.objects import Set as PydalSet
 
-from .parsing import fast_parse
-from .pydal_compat import BaseAdapter, SQLAdapter, SQLite, binds_values, is_pydal_adapter
+from .pydal_compat import BaseAdapter, SQLAdapter, SQLite, binds_values, from_pydal
 from .types import AnyDict, Expression, Field, Row, Rows, Table, Template
 
 try:
@@ -322,33 +321,19 @@ def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) ->
     return [row[0] for row in rows]
 
 
-# these methods run before the select processor. Any instance-level override makes the select custom.
-_SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all", "rowslice")
-# save pydal's original BaseAdapter.parse at import to detect later patches
-_STOCK_BASE_PARSE = BaseAdapter.parse
-# save pydal's stock select methods at import. prepare_select separates SQL construction from execution.
-_SET_SELECT = PydalSet.select
-_SET_UNDER_SELECT = PydalSet._select
-_ADAPTER_SELECT = SQLAdapter.select
-_ADAPTER_UNDER_SELECT = SQLAdapter._select
-# SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling SQLAdapter.select
-_SQLITE_SELECT = SQLite.select
-
-
 def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t.Any]) -> bool:
     """Check whether `selection.select` runs exactly the same steps as `prepare_select`."""
     set_class, adapter_class = type(selection), type(adapter)
-    adapter_select = adapter_class.select
     return (
-        set_class.select is _SET_SELECT
-        and set_class._select is _SET_UNDER_SELECT
-        and adapter_class._select is _ADAPTER_UNDER_SELECT
-        and SQLAdapter.select is _ADAPTER_SELECT  # SQLite's select calls it
+        set_class.select is PydalSet.select
+        and set_class._select is PydalSet._select
+        and from_pydal(adapter_class)
+        and adapter_class._select is SQLAdapter._select
         and (
-            adapter_select is _ADAPTER_SELECT or (adapter_select is _SQLITE_SELECT and not attributes.get("for_update"))
+            adapter_class.select is SQLAdapter.select
+            # SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling SQLAdapter.select
+            or (adapter_class.select is SQLite.select and not attributes.get("for_update"))
         )
-        and vars(selection).keys().isdisjoint(("select", "_select"))
-        and vars(adapter).keys().isdisjoint(_SELECT_PATH)
         and not attributes.get("cache")
         # with bound values, the SQL to run has placeholders and the SQL to show has the values
         and not binds_values(adapter)
@@ -391,15 +376,8 @@ def plain_rows(selection: t.Any) -> bool:
         db.Row is Row
         and db.Rows is Rows
         and type(selection).select is PydalSet.select
-        and "select" not in vars(selection)
-        and is_pydal_adapter(type(adapter))
-        and type(adapter).parse is _STOCK_BASE_PARSE
-        and getattr(adapter.parse, "__func__", None) in (_STOCK_BASE_PARSE, fast_parse)  # fast_parse: TypeDAL's own
-        and all(
-            getattr(getattr(adapter, name), "__func__", None) is getattr(BaseAdapter, name)
-            for name in ("_parse", "parse_value", "_parse_expand_colnames")
-        )
-        and not any(name in vars(adapter) for name in _SELECT_PATH)
+        and from_pydal(type(adapter))
+        and type(adapter).parse is BaseAdapter.parse
     )
 
 

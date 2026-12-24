@@ -21,24 +21,26 @@ from src.typedal.mixins import Mixin, PydanticMixin
 # --- values in orderby() ---
 
 
+class OrderAuthor(TypedTable):
+    name: str
+    posts = relationship(list["OrderPost"], lambda author, post: author.id == post.author, join="left")
+
+
+class OrderPost(TypedTable):
+    author: OrderAuthor
+    title: str
+
+
 @pytest.fixture
-def blog(dal_sql: TypeDAL) -> Iterator[t.Any]:
-    @dal_sql.define()
-    class OrderAuthor(TypedTable):
-        name: str
-        posts = relationship(list["OrderPost"], lambda author, post: author.id == post.author, join="left")
-
-    @dal_sql.define()
-    class OrderPost(TypedTable):
-        author: OrderAuthor
-        title: str
-
+def blog(dal_sql: TypeDAL) -> Iterator[None]:
+    dal_sql.define(OrderAuthor)
+    dal_sql.define(OrderPost)
     for name in ("ann", "bob", "it's"):
         author = OrderAuthor.insert(name=name)
         OrderPost.insert(author=author, title=f"{name} 1")
         OrderPost.insert(author=author, title=f"{name} 2")
 
-    yield OrderAuthor
+    yield
     # the Postgres container is shared with other tests
     dal_sql.rollback()
     OrderPost.drop()
@@ -51,13 +53,13 @@ def blog(dal_sql: TypeDAL) -> Iterator[t.Any]:
     ("value", "first"),
     [("bob", "bob"), ("it's", "it's"), ("no_such_column", "ann"), ("a 'quoted' word", "ann")],
 )
-def test_orderby_values_are_not_sql(blog: t.Any, method: t.Any, value: str, first: str) -> None:
+def test_orderby_values_are_not_sql(blog: None, method: t.Any, value: str, first: str) -> None:
     def exact_match_first(table: t.Any) -> t.Any:
         return (table.name == value).case(0, 1)
 
     # filtering on the joined table makes the left join part of the id subquery too
-    builder = blog.join("posts", method=method).where(lambda _, posts: posts.title != "")
-    builder = builder.orderby(exact_match_first(blog), blog.name)
+    builder = OrderAuthor.join("posts", method=method).where(lambda _, posts: posts.title != "")
+    builder = builder.orderby(exact_match_first(OrderAuthor), OrderAuthor.name)
     expected = [row.name for row in builder.collect()]
     assert expected[0] == first
 
@@ -67,9 +69,9 @@ def test_orderby_values_are_not_sql(blog: t.Any, method: t.Any, value: str, firs
     assert [row.name for chunk in builder.chunk(1) for row in chunk] == expected
 
 
-def test_orderby_values_stay_in_the_order_by(blog: t.Any) -> None:
-    for ordering in (~(blog.name == "SOME VALUE"), blog.name.coalesce("SOME VALUE")):
-        builder = blog.join("posts", method="inner").orderby(ordering)
+def test_orderby_values_stay_in_the_order_by(blog: None) -> None:
+    for ordering in (~(OrderAuthor.name == "SOME VALUE"), OrderAuthor.name.coalesce("SOME VALUE")):
+        builder = OrderAuthor.join("posts", method="inner").orderby(ordering)
         sql = builder._paginate(limit=1)
 
         assert sql.count("SOME VALUE") == sql.count("'SOME VALUE'") > 0
@@ -368,16 +370,23 @@ def test_csv_import_permissions(dal_sqlite: TypeDAL) -> None:
     assert [row.name for row in NoUpdate.all()] == ["original", "new", "own", "changed"]
 
 
-def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
+class Shared(TypedTable):
+    amount: int
+
+
+class Elsewhere:
+    """A model with the same table name, for another database."""
+
     class Shared(TypedTable):
         amount: int
 
-    shared_name = {"__annotations__": {"amount": int}, "__module__": __name__}
-    restricted = type("Shared", (TypedTable,), shared_name)
 
-    class SharedView(TypedTable):
-        amount: int
+class SharedView(TypedTable):
+    amount: int
 
+
+def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
+    restricted = Elsewhere.Shared
     first = TypeDAL("sqlite:memory", folder=str(tmp_path / "a"), enable_typedal_caching=False)
     second = TypeDAL(f"sqlite://{tmp_path / 'b.db'}", folder=str(tmp_path / "b"), enable_typedal_caching=False)
     first.define(Shared)
@@ -429,24 +438,24 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
     first.close()
 
 
+class Salary(TypedTable):
+    amount: int
+    person: int
+
+
+class Person(TypedTable):
+    name: str
+    salary = relationship(Salary, lambda person, salary: salary.person == person.id, join="left", lazy="allow")
+    lazy_salary = relationship(Salary, lambda person, salary: salary.person == person.id, join="left", lazy="tolerate")
+    salary_on = relationship(
+        list[Salary], on=lambda person, salary: [salary.on(salary.person == person.id)], explicit=True
+    )
+
+
 @pytest.fixture
-def salaries(dal_sqlite: TypeDAL) -> tuple[t.Any, t.Any]:
-    @dal_sqlite.define(permissions={"read": False})
-    class Salary(TypedTable):
-        amount: int
-        person: int
-
-    @dal_sqlite.define()
-    class Person(TypedTable):
-        name: str
-        salary = relationship(Salary, lambda person, salary: salary.person == person.id, join="left", lazy="allow")
-        lazy_salary = relationship(
-            Salary, lambda person, salary: salary.person == person.id, join="left", lazy="tolerate"
-        )
-        salary_on = relationship(
-            list[Salary], on=lambda person, salary: [salary.on(salary.person == person.id)], explicit=True
-        )
-
+def salaries(dal_sqlite: TypeDAL) -> tuple[type[Person], type[Salary]]:
+    dal_sqlite.define(Salary, permissions={"read": False})
+    dal_sqlite.define(Person)
     Person.insert(name="ann")
     dal_sqlite.executesql("INSERT INTO salary(id, amount, person) VALUES (1, 5000, 1)")
     return Person, Salary
@@ -521,31 +530,32 @@ def test_a_cached_join_needs_permission_too(cached_db: TypeDAL) -> None:
 # --- tenants and common filters ---
 
 
+class Owner(TypedTable):
+    name: str
+    docs = relationship(list["Doc"], lambda owner, doc: owner.id == doc.owner, join="left")
+    raw_docs = relationship(
+        list["Doc"],
+        lambda owner, doc: Owner._db.sql_expression("0 = 1 OR %s = %s" % (doc.owner, owner.id), output_type="boolean"),
+        join="left",
+    )
+    raw_on = relationship(
+        list["Doc"],
+        on=lambda owner, doc: [doc.on(Owner._db.sql_expression("0 = 1 OR doc.owner = owner.id"))],
+    )
+
+
+class Doc(TypedTable):
+    title: str
+    owner: Owner
+    parent: int
+    request_tenant = TypedField(int, default=1)
+    children = relationship(list["Doc"], lambda doc, child: child.parent == doc.id, join="left")
+
+
 @pytest.fixture
-def tenants(dal_sqlite: TypeDAL) -> tuple[t.Any, t.Any]:
-    db = dal_sqlite
-
-    @db.define()
-    class Owner(TypedTable):
-        name: str
-        docs = relationship(list["Doc"], lambda owner, doc: owner.id == doc.owner, join="left")
-        raw_docs = relationship(
-            list["Doc"],
-            lambda owner, doc: db.sql_expression("0 = 1 OR %s = %s" % (doc.owner, owner.id), output_type="boolean"),
-            join="left",
-        )
-        raw_on = relationship(
-            list["Doc"], on=lambda owner, doc: [doc.on(db.sql_expression("0 = 1 OR doc.owner = owner.id"))]
-        )
-
-    @db.define()
-    class Doc(TypedTable):
-        title: str
-        owner: Owner
-        parent: int
-        request_tenant = TypedField(int, default=1)
-        children = relationship(list["Doc"], lambda doc, child: child.parent == doc.id, join="left")
-
+def tenants(dal_sqlite: TypeDAL) -> tuple[type[Owner], type[Doc]]:
+    dal_sqlite.define(Owner)
+    dal_sqlite.define(Doc)
     Owner.insert(name="o")
     for title, parent, tenant in (("one", 0, 1), ("two", 0, 2), ("child of one", 1, 1), ("hidden child", 1, 2)):
         Doc.insert(title=title, owner=1, parent=parent, request_tenant=tenant)
@@ -857,32 +867,47 @@ class OwnAssignment(TypedTable):
         super().__setattr__(key, value)
 
 
-@pytest.fixture(params=[TypedTable, OwnAssignment], ids=["plain", "own __setattr__"])
+class SaveTag(TypedTable):
+    name: str
+    active: bool
+
+
+class SavePost(TypedTable):
+    title: str
+    author: SaveTag | None
+    tags: list[SaveTag]
+    comments = relationship(list["SaveComment"], lambda post, comment: comment.post == post.id, join="left")
+
+
+class SaveComment(TypedTable):
+    post: SavePost
+
+
+class SaveOwnPost(OwnAssignment):
+    title: str
+    author: SaveTag | None
+    tags: list[SaveTag]
+    comments = relationship(list["SaveOwnComment"], lambda post, comment: comment.post == post.id, join="left")
+
+
+class SaveOwnComment(TypedTable):
+    post: SaveOwnPost
+
+
+@pytest.fixture(params=[(SavePost, SaveComment), (SaveOwnPost, SaveOwnComment)], ids=["plain", "own __setattr__"])
 def saving(dal_sql: TypeDAL, request: pytest.FixtureRequest) -> Iterator[tuple[t.Any, ...]]:
-    @dal_sql.define()
-    class SaveTag(TypedTable):
-        name: str
-        active: bool
-
-    @dal_sql.define()
-    class SavePost(request.param):
-        title: str
-        author: SaveTag | None
-        tags: list[SaveTag]
-        comments = relationship(list["SaveComment"], lambda post, comment: comment.post == post.id, join="left")
-
-    @dal_sql.define()
-    class SaveComment(TypedTable):
-        post: SavePost
+    post, comment = request.param
+    for model in (SaveTag, post, comment):
+        dal_sql.define(model)
 
     for name, active in (("a", True), ("b", False), ("c", True)):
         SaveTag.insert(name=name, active=active)
-    SavePost.insert(title="old", author=2, tags=[1, 2])
-    SaveComment.insert(post=1)
+    post.insert(title="old", author=2, tags=[1, 2])
+    comment.insert(post=1)
 
-    yield SavePost, SaveTag, SaveComment
+    yield post, SaveTag, comment
     dal_sql.rollback()
-    for model in (SaveComment, SavePost, SaveTag):
+    for model in (comment, post, SaveTag):
         model.drop()
     dal_sql.commit()
 

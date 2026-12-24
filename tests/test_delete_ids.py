@@ -9,52 +9,19 @@ from pydal.objects import Row, Rows
 
 from src.typedal import TypeDAL, TypedTable
 from src.typedal.set_types import UpdateSet
-from src.typedal.helpers import first_column, plain_rows
+from src.typedal.helpers import first_column
 from src.typedal.pydal_compat import SQLite
 
-from .compat_support import adapters, compat_uri, drop_all, make_db
-
-__all__ = ["compat_uri"]
+from .compat_support import adapters, make_db
 
 
 class DeleteItem(TypedTable):
     name: str
 
 
-@pytest.fixture
-def ddb(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
-    try:
-        db.define(DeleteItem)
-        for name in "abcde":
-            DeleteItem.insert(name=name)
-        db.commit()
-        yield db
-    finally:
-        drop_all(db)
-
-
 def test_first_column() -> None:
     assert first_column([(1, "x"), (2, "y")], [], ["a", "b"], blob_decode=True, cacheable=False) == [1, 2]
     assert first_column([]) == []
-
-
-@pytest.mark.parametrize("cached", [False, True])
-def test_deletes_do_not_parse_rows(ddb: TypeDAL, monkeypatch: pytest.MonkeyPatch, cached: bool) -> None:
-    if cached:
-        DeleteItem.where(DeleteItem.id > 0).cache().collect()  # so the cache hook looks up the ids as well
-    built: list[set[str]] = []
-    init = Row.__init__
-    monkeypatch.setattr(Row, "__init__", lambda self, *a, **kw: built.append(set(kw)) or init(self, *a, **kw))
-
-    ids = DeleteItem.where(DeleteItem.name.belongs(["b", "d"])).delete()
-    ddb(ddb.delete_item.name == "e").delete()
-
-    assert sorted(ids) == [2, 4]
-    assert all(type(i) is int for i in ids)
-    # TypeDAL's own `select("id")` (delete, cache hook, cache model delete) builds no Row(_extra=...)
-    assert {"_extra"} not in built
-    assert sorted(r.name for r in ddb(ddb.delete_item).select()) == ["a", "c"]
 
 
 class NormalizedRow(Row):
@@ -126,24 +93,6 @@ def test_custom_rows_keep_their_order(tmp_path: Path) -> None:
         db.close()
 
 
-def test_plain_rows_only_for_pydals_own_adapters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'plain.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(DeleteItem)
-        assert plain_rows(db(db.delete_item))
-        monkeypatch.setattr(db._adapter, "rowslice", lambda rows, *a: rows)  # an instance-level override
-        assert not plain_rows(db(db.delete_item))
-    finally:
-        db.close()
-    monkeypatch.setitem(adapters._registry_, "sqlite", type("PlainSubclass", (SQLite,), {}))
-    db = make_db(f"sqlite://{tmp_path / 'sub.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(DeleteItem)
-        assert not plain_rows(db(db.delete_item))  # a subclass outside pydal may change any step of row processing
-    finally:
-        db.close()
-
-
 class ReversedSet(UpdateSet):
     def select(self, *fields: t.Any, **attributes: t.Any) -> t.Any:
         rows = super().select(*fields, **attributes)
@@ -171,40 +120,5 @@ def test_custom_set_select_still_builds_the_ids(tmp_path: Path, cached: bool) ->
             assert len(query.collect()) == 0
         else:
             assert DeleteItem.where(DeleteItem.id > 0).delete() == [2, 1]
-    finally:
-        db.close()
-
-
-def test_instance_column_parser_still_builds_the_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db = make_db(f"sqlite://{tmp_path / 'cols.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(DeleteItem)
-        DeleteItem.insert(name="one")
-        db.delete_item.id.filter_out = lambda value: value * 10
-        expand = db._adapter._parse_expand_colnames
-
-        def resolve_bare_id(fields: list[t.Any]) -> t.Any:
-            if len(fields) == 1 and not isinstance(fields[0], type(db.delete_item.id)):
-                return expand([db.delete_item.id])
-            return expand(fields)
-
-        monkeypatch.setattr(db._adapter, "_parse_expand_colnames", resolve_bare_id)
-        assert DeleteItem.where(DeleteItem.name == "one").delete() == [10]
-    finally:
-        db.close()
-
-
-def test_plain_rows_detects_monkeypatched_base_adapter_parse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from src.typedal.pydal_compat import BaseAdapter
-
-    db = make_db(f"sqlite://{tmp_path / 'patched.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(DeleteItem)
-        assert plain_rows(db(db.delete_item))
-        original = BaseAdapter.parse
-        monkeypatch.setattr(BaseAdapter, "parse", lambda self, *a, **kw: original(self, *a, **kw))
-        assert not plain_rows(db(db.delete_item))
     finally:
         db.close()

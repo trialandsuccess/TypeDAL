@@ -107,28 +107,34 @@ def test_own_ensure_table_defined(hdb: TypeDAL) -> None:
     assert HydOwnTable(1).name == "other"  # its own table (hyd_own_table) is empty
 
 
+class OwnRow(Row):
+    """Its values are looked up with row[key], since a subclass can change that."""
+
+
 ROWS = [
     {"id": 1, "name": "plain"},
     {"id": 1, "name": "a", "keys": lambda: ("id",)},  # dict.update calls the row's own keys()
     {"id": 1, 2: "int key"},  # row[2] looks up "2"
-    {"id": 1, "__class__": "dunder"},  # row["__class__"] finds Row's attribute first
     {"id": 1, "_extra": {"name": "extra"}, "name": "own"},  # row[key] looks in _extra first
 ]
 
 
 @pytest.mark.parametrize("data", ROWS)
-def test_rows_hydrate_as_before(hdb: TypeDAL, monkeypatch: pytest.MonkeyPatch, data: dict[t.Any, t.Any]) -> None:
-    def build() -> t.Any:
-        row = Row()
+def test_rows_hydrate_as_before(hdb: TypeDAL, data: dict[t.Any, t.Any]) -> None:
+    def build(row: Row) -> t.Any:
         row.__dict__.update(data)
         try:
             return describe(HydPlain(row))
         except Exception as error:  # noqa: BLE001
             return type(error)
 
-    fast = build()
-    monkeypatch.setattr(tables, "_plain_storage", lambda storage: False)  # the row[key] route
-    assert fast == build()
+    assert build(Row()) == build(OwnRow())
+
+
+def test_a_column_named_like_an_attribute_of_every_object(hdb: TypeDAL) -> None:
+    row = Row()
+    row.__dict__.update({"id": 1, "__class__": "value"})
+    assert HydPlain(row).__dict__["__class__"] is Row  # what row["__class__"] finds
 
 
 def test_from_rows_reads_the_id_first(hdb: TypeDAL) -> None:
@@ -151,14 +157,6 @@ def test_from_rows_checks_init_per_row(hdb: TypeDAL) -> None:
     assert seen == [1]
 
 
-def test_plain_rows_store_the_same(hdb: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
-    fast = HydPlain.first()
-    with monkeypatch.context() as patch:
-        patch.setattr(tables, "_plain_storage", lambda storage: False)
-        slow = HydPlain.first()
-    assert describe(fast) == describe(slow)  # same keys, order and values
-
-
 class RedirectMeta(tables.TableMeta):
     def __getattribute__(self, col: str) -> t.Any:
         if col == "_table" and type.__getattribute__(self, "_table") is not None:
@@ -170,77 +168,17 @@ class HydRedirected(TypedTable, metaclass=RedirectMeta):
     name: str
 
 
-class HydBorrowed(TypedTable):
-    name: str
-
-
-def test_table_lookups_that_lead_elsewhere(hdb: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_metaclass_with_its_own_lookup(hdb: TypeDAL) -> None:
     hdb.define(HydRedirected)
-    hdb.define(HydBorrowed)
     assert HydRedirected(1).name == "other"  # its own table is empty
-    monkeypatch.setattr(HydBorrowed, "_ensure_table_defined", HydOther._ensure_table_defined)
-    assert HydBorrowed(1).name == "other"  # another model's bound method
 
 
-class SwapRow(Row):
-    """
-    Checking this row's truth value swaps the model's backing row.
-
-    Assignment must read the backing row again after the check.
-    """
-
-    holder: t.ClassVar[list[t.Any]] = []
-
-    def __bool__(self) -> bool:
-        if self.holder:
-            inst, replacement = self.holder.pop()
-            object.__setattr__(inst, "_row", replacement)
-        return True
+class ShiftedRows(TypedRows):  # type: ignore[type-arg]
+    @staticmethod
+    def _get_id(row: Row, model: t.Any) -> int:
+        return t.cast(int, row.id) + 100
 
 
-def test_assignment_reads_the_row_after_its_truth_check(hdb: TypeDAL) -> None:
-    row = SwapRow(id=1, name="x")
-    inst = HydPlain(row)
-    replacement = Row(id=1, name="x")
-    SwapRow.holder.append((inst, replacement))
-    inst.name = "z"
-    assert replacement.name == "z"
-    assert row.name == "x"
-
-
-class KeysDict(dict):  # type: ignore[type-arg]
-    def keys(self) -> t.Any:
-        return ["id"]
-
-
-def test_row_storage_that_is_not_a_plain_dict(hdb: TypeDAL) -> None:
-    row = Row()
-    row.__dict__ = KeysDict(id=1, name="a")
-    assert "name" not in HydPlain(row).__dict__  # dict.update(row) used the row's keys(), as before
-
-
-def test_from_rows_looks_up_get_id_per_row(hdb: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
-    class OwnRows(TypedRows):  # type: ignore[type-arg]
-        pass
-
-    def init(instance: t.Any, row: Row) -> None:
-        monkeypatch.setattr(OwnRows, "_get_id", staticmethod(lambda row, model: row.id + 100))
-
+def test_rows_with_their_own_ids(hdb: TypeDAL) -> None:
     rows = hdb(hdb.hyd_plain).select(orderby=hdb.hyd_plain.id)
-    assert list(OwnRows.from_rows(rows, HydPlain, init=init).records) == [1, 102]
-
-
-class LendingMeta(tables.TableMeta):
-    def __getattribute__(self, col: str) -> t.Any:
-        if col == "_ensure_table_defined" and type.__getattribute__(self, "_table") is not None:
-            return HydOther._ensure_table_defined  # another model's bound method, from the metaclass
-        return super().__getattribute__(col)
-
-
-class HydLent(TypedTable, metaclass=LendingMeta):
-    name: str
-
-
-def test_a_metaclass_lookup_is_used_for_the_table(hdb: TypeDAL) -> None:
-    hdb.define(HydLent)
-    assert HydLent(1).name == "other"  # its own table is empty
+    assert list(ShiftedRows.from_rows(rows, HydPlain).records) == [101, 102]

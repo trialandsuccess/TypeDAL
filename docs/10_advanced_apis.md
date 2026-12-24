@@ -234,6 +234,10 @@ Configuration details for `typescript.generate` (including `typescript_output`) 
 
 ## Performance and fast paths
 
+The fast paths below only run on PyDAL's own classes. You can still customise PyDAL by registering your own adapter,
+dialect, parser or representer class, or with your own `Row`, `Rows` or `Set` class: TypeDAL then uses the regular path.
+Replacing methods of PyDAL's own classes or objects at runtime (monkeypatching) isn't supported: the fast paths can skip them.
+
 TypeDAL speeds up several common PyDAL paths automatically and falls back to PyDAL's default implementation whenever a table, adapter, parser, or model is customized.
 
 ### Batched `bulk_insert`

@@ -373,8 +373,8 @@ from typedal.types import Field
 
 db = TypeDAL()
 
-reveal_type(db) # revealed: TypeDAL
-reveal_type(db.some_table) # revealed: Table
+reveal_type(db)  # revealed: TypeDAL
+reveal_type(db.some_table)  # revealed: Table
 reveal_type(db.some_table.some_field)  # revealed: Field
 field: Field = db.some_table.some_field
 ```
@@ -385,7 +385,9 @@ field: Field = db.some_table.some_field
 from pydal import DAL
 from typedal.core import TypeDAL
 
+
 def accepts_pydal_dal(database: DAL) -> None: ...
+
 
 typedal = TypeDAL()
 accepts_pydal_dal(typedal)

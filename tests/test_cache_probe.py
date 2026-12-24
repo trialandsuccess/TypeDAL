@@ -8,10 +8,9 @@ import sys
 import time
 import typing as t
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from pydal.helpers.classes import TimingHandler
-from pydal.objects import Set as PydalSet
 
 from src.typedal import TypeDAL, TypedTable
 from src.typedal.caching import (
@@ -20,11 +19,11 @@ from src.typedal.caching import (
     BeforeDeleteCacheHook,
     cache_models,
     _dependency_probe_sql,
-    _stock_query_building,
     has_cache_dependencies,
 )
+from src.typedal.pydal_compat import SQLite
 
-from .compat_support import compat_uri, drop_all, is_postgres, make_db
+from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db
 
 __all__ = ["compat_uri"]
 
@@ -33,35 +32,23 @@ class ProbePet(TypedTable):
     name: str
 
 
-@pytest.fixture(autouse=True)
-def recording(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record statements in `db.statements` using TypeDAL's own timing handler (an extra handler stops batching)."""
-    original = TimingHandler.before_execute
-
-    def before_execute(self: t.Any, command: str) -> None:
-        getattr(self.adapter.db, "statements", []).append(command)
-        original(self, command)
-
-    monkeypatch.setattr(TimingHandler, "before_execute", before_execute)
-
-
 @pytest.fixture
-def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
+def pdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:
     db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
     try:
         db.define(ProbePet)
         for name in ("a", "b", "c"):
             ProbePet.insert(name=name)
         db.commit()
-        db.statements = []
+        statements.clear()
         yield db
     finally:
         drop_all(db)
 
 
-def cache_statements(db: t.Any) -> list[str]:
+def cache_statements(statements: list[str]) -> list[str]:
     """Return statements that read or change the cache tables, excluding the probe."""
-    return [s for s in db.statements if "typedal_cache" in s and "LIMIT 1" not in s]
+    return [s for s in statements if "typedal_cache" in s and "LIMIT 1" not in s]
 
 
 def names() -> list[str]:
@@ -78,7 +65,7 @@ def test_hooks_are_objects(pdb: t.Any) -> None:
     assert table._after_insert[0].db is pdb
 
 
-def test_writes_without_cache_entries_only_probe(pdb: t.Any) -> None:
+def test_writes_without_cache_entries_only_probe(pdb: t.Any, statements: list[str]) -> None:
     assert not has_cache_dependencies(pdb, "probe_pet")
 
     ProbePet.insert(name="d")
@@ -87,58 +74,29 @@ def test_writes_without_cache_entries_only_probe(pdb: t.Any) -> None:
     ProbePet.where(name="b").delete()
     pdb(pdb.probe_pet.name == "c").delete()
 
-    assert cache_statements(pdb) == []
-    probes = [s for s in pdb.statements if "typedal_cache_dependency" in s]
+    assert cache_statements(statements) == []
+    probes = [s for s in statements if "typedal_cache_dependency" in s]
     assert (
         len(probes) == 6
     )  # counts the check above, one probe per insert call (including one for the bulk insert), 1 update and 2 deletes
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == ["a2", "d", "e", "f"]
 
 
-def test_writes_with_cache_entries_invalidate(pdb: t.Any) -> None:
+def test_writes_with_cache_entries_invalidate(pdb: t.Any, statements: list[str]) -> None:
     assert names() == ["a", "b", "c"]
     assert has_cache_dependencies(pdb, "probe_pet")
     assert not has_cache_dependencies(pdb, "other_table")
 
     ProbePet.insert(name="d")
-    assert cache_statements(pdb)
+    assert cache_statements(statements)
     assert not has_cache_dependencies(pdb, "probe_pet")
     assert names() == ["a", "b", "c", "d"]
 
 
-def test_probe_is_built_per_call_through_db_where(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[int] = []
-    original = TypeDAL.where
-
-    def where(self: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
-        calls.append(1)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(TypeDAL, "where", where)
-    has_cache_dependencies(pdb, "probe_pet")
-    first = len(calls)
-    has_cache_dependencies(pdb, "probe_pet")
-    assert first and len(calls) == 2 * first  # a `where` override sees every probe, as on the regular path
-
-
-def count_selects_built(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    built: list[int] = []
-    original = PydalSet._select
-    monkeypatch.setattr(PydalSet, "_select", lambda self, *a, **k: built.append(1) or original(self, *a, **k))
-    return built
-
-
-def test_probe_sql_is_built_once_with_stock_query_building(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _stock_query_building(pdb)
-    built = count_selects_built(monkeypatch)
-    vars(pdb)["_typedal_dependency_probes"].clear()  # the fixture's inserts already built the probe SQL
+def test_every_table_has_its_own_probe(pdb: t.Any) -> None:
     first = _dependency_probe_sql(pdb, "probe_pet")
-    assert built
-    built.clear()
     assert _dependency_probe_sql(pdb, "probe_pet") == first
-    assert not built  # remembered
-    assert _dependency_probe_sql(pdb, "other_table") != first  # per table
-    assert built
+    assert _dependency_probe_sql(pdb, "other_table") != first
 
     # once the query is cached, the probe finds the dependency
     assert not has_cache_dependencies(pdb, "probe_pet")
@@ -146,7 +104,7 @@ def test_probe_sql_is_built_once_with_stock_query_building(pdb: t.Any, monkeypat
     assert has_cache_dependencies(pdb, "probe_pet")
 
 
-def test_probe_sql_is_rebuilt_for_other_cache_tables(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_sql_is_rebuilt_for_other_cache_tables(pdb: t.Any) -> None:
     first = _dependency_probe_sql(pdb, "probe_pet")
     known = vars(pdb)["_typedal_dependency_probes"]
     _, dep_table, _ = known["probe_pet"]
@@ -155,34 +113,28 @@ def test_probe_sql_is_rebuilt_for_other_cache_tables(pdb: t.Any, monkeypatch: py
     assert known["probe_pet"][2] == first
 
 
-@pytest.mark.parametrize("custom", ["subclass", "instance", "adapter"])
-def test_custom_query_building_builds_the_probe_per_call(
-    compat_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: str
-) -> None:
-    class OwnWhere(TypeDAL):
-        def where(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
-            return super().where(*args, **kwargs)
+class OwnWhereDAL(TypeDAL):
+    """Queries depend on something that changes, like the current user."""
 
-    db = make_db(compat_uri, tmp_path, cls=OwnWhere if custom == "subclass" else TypeDAL, enable_typedal_caching=True)
+    lowest_id = 0
+
+    def where(self, query: t.Any = None, ignore_common_filters: bool | None = None) -> t.Any:
+        found = super().where(query, ignore_common_filters)
+        return super().where(found.query & (self.typedal_cache.id > self.lowest_id))
+
+
+def test_a_probe_with_an_own_where_is_built_per_call(compat_uri: str, tmp_path: Path) -> None:
+    db = make_db(compat_uri, tmp_path, cls=OwnWhereDAL, enable_typedal_caching=True)
     try:
-        db.define(ProbePet)
-        if custom == "instance":
-            vars(db)["where"] = db.where
-        elif custom == "adapter":
-            db._adapter._select = db._adapter._select
-        assert not _stock_query_building(db)
-        built = count_selects_built(monkeypatch)
-        first = _dependency_probe_sql(db, "probe_pet")
-        built.clear()
-        assert _dependency_probe_sql(db, "probe_pet") == first
-        assert built  # built again
-        assert "probe_pet" not in vars(db)["_typedal_dependency_probes"]
+        assert "> 0" in str(_dependency_probe_sql(db, "probe_pet"))
+        db.lowest_id = 7
+        assert "> 7" in str(_dependency_probe_sql(db, "probe_pet"))
     finally:
         drop_all(db)
 
 
 @pytest.mark.parametrize("which", ["cache", "dependency"])
-def test_common_filters_on_the_cache_tables_disable_the_probe(pdb: t.Any, which: str) -> None:
+def test_common_filters_on_the_cache_tables_disable_the_probe(pdb: t.Any, which: str, statements: list[str]) -> None:
     cache, dependency = cache_models(pdb)
     table = (cache if which == "cache" else dependency)._table
     calls: list[str] = []
@@ -190,13 +142,13 @@ def test_common_filters_on_the_cache_tables_disable_the_probe(pdb: t.Any, which:
     try:
         # the probe can't determine dependencies here. Regular invalidation passes its own query to the filter.
         assert has_cache_dependencies(pdb, "probe_pet")
-        pdb.statements.clear()
+        statements.clear()
         ProbePet.insert(name="d")
     finally:
         table._common_filter = None
 
     assert calls  # regular invalidation ran with the filter
-    assert not any("LIMIT 1" in s and "typedal_cache_dependency" in s for s in pdb.statements)
+    assert not any("LIMIT 1" in s and "typedal_cache_dependency" in s for s in statements)
 
 
 def test_hooks_on_the_cache_table_disable_the_probe(pdb: t.Any) -> None:
@@ -353,39 +305,27 @@ def test_an_after_delete_hook_on_the_cache_table_disables_the_probe(pdb: t.Any) 
         cache_table._after_delete.pop()
 
 
-def test_shadowed_db_where_table_still_builds_probe_sql(pdb: t.Any) -> None:
-    vars(pdb)["where"] = pdb.probe_pet
-    try:
-        sql = _dependency_probe_sql(pdb, "probe_pet")
-        assert sql is not None and "typedal_cache_dependency" in sql
-        assert not has_cache_dependencies(pdb, "probe_pet")
-    finally:
-        del vars(pdb)["where"]
+class OwnDelete(SQLite):
+    deleted: t.ClassVar[list[str]] = []
+
+    def delete(self, table: t.Any, query: t.Any) -> t.Any:
+        self.deleted.append(table._tablename)
+        return super().delete(table, query)
 
 
-@pytest.mark.parametrize("kind", ["non_sql", "instance_delete", "class_delete"])
-def test_non_sql_or_custom_delete_adapter_disables_the_probe(
-    pdb: t.Any, monkeypatch: pytest.MonkeyPatch, kind: str
+def test_an_adapter_with_its_own_delete_sees_every_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    adapter = pdb._adapter
-    if kind == "non_sql":
+    monkeypatch.setitem(adapters._registry_, "sqlite", OwnDelete)
+    db = make_db(f"sqlite://{tmp_path / 'delete.db'}", tmp_path, enable_typedal_caching=True)
+    db.define(ProbePet)
+    OwnDelete.deleted.clear()
+    ProbePet.insert(name="d")
+    assert OwnDelete.deleted == ["typedal_cache"]
+    db.close()
 
-        class FakeNoSQLAdapter:
-            pass
 
-        pdb._adapter = FakeNoSQLAdapter()
-        try:
-            assert _dependency_probe_sql(pdb, "probe_pet") is None
-            assert has_cache_dependencies(pdb, "probe_pet")
-        finally:
-            pdb._adapter = adapter
-        return
-    if kind == "instance_delete":
-        original = adapter.delete
-        monkeypatch.setattr(adapter, "delete", lambda *a, **k: original(*a, **k))
-    else:
-        original = type(adapter).delete
-        monkeypatch.setattr(type(adapter), "delete", lambda self, *a, **k: original(self, *a, **k))
-
-    assert _dependency_probe_sql(pdb, "probe_pet") is None
-    assert has_cache_dependencies(pdb, "probe_pet")
+def test_other_than_sql_databases_are_not_probed() -> None:
+    db = t.cast(t.Any, SimpleNamespace(_adapter=object()))
+    assert _dependency_probe_sql(db, "probe_pet") is None
+    assert has_cache_dependencies(db, "probe_pet")

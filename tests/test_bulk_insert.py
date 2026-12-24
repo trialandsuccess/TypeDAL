@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 from pydal import Field, SQLCustomType
-from pydal.helpers.classes import ExecutionHandler, TimingHandler
+from pydal.helpers.classes import ExecutionHandler
 from pydal.objects import Expression
 from pydal.objects import Table as PydalTable
 
-from src.typedal import TypeDAL, TypedField, TypedTable, bulk_insert
-from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, _needs_binding, _statements, bulk_insert_rows
+from src.typedal import TypeDAL, TypedField, TypedTable
+from src.typedal.bulk_insert import BATCH_SIZE, _can_batch, _needs_binding, bulk_insert_rows
 from src.typedal.caching import cache_models
 from src.typedal.fields import TimestampField
 from src.typedal.pydal_compat import DebugHandler, SQLite
@@ -49,20 +49,8 @@ class BulkBare(TypedTable):
     s: str | None
 
 
-@pytest.fixture(autouse=True)
-def recording(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record statements in `db.statements` using TypeDAL's own timing handler, without adding another handler."""
-    original = TimingHandler.after_execute
-
-    def after_execute(self: t.Any, command: str) -> None:
-        getattr(self.adapter.db, "statements", []).append(command)
-        original(self, command)
-
-    monkeypatch.setattr(TimingHandler, "after_execute", after_execute)
-
-
 @pytest.fixture
-def bdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
+def bdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.Any]:
     db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
     try:
         db.define(BulkOwner)
@@ -70,7 +58,7 @@ def bdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
         db.define(BulkBare)
         BulkOwner.insert(name="o")
         db.commit()
-        db.statements = []
+        statements.clear()
         yield db
     finally:
         drop_all(db)
@@ -99,18 +87,18 @@ ITEMS: list[dict[str, t.Any]] = [
 ]
 
 
-def inserts(db: t.Any) -> list[str]:
-    return [s for s in db.statements if s.startswith('INSERT INTO "bulk_thing"')]
+def inserts(statements: list[str]) -> list[str]:
+    return [s for s in statements if s.startswith('INSERT INTO "bulk_thing"')]
 
 
-def test_rows_match_pydals_row_by_row_insert(bdb: t.Any) -> None:
+def test_rows_match_pydals_row_by_row_insert(bdb: t.Any, statements: list[str]) -> None:
     items = ITEMS + [ITEMS[0]] * 3  # each item fills other columns; the last three share one statement
     fast = BulkThing.bulk_insert(items)
-    assert len(inserts(bdb)) == len(ITEMS) + 1
+    assert len(inserts(statements)) == len(ITEMS) + 1
 
-    bdb.statements.clear()
+    statements.clear()
     slow_ids = bdb.bulk_thing.bulk_insert(items)  # pydal's own loop
-    assert len(inserts(bdb)) == len(items)
+    assert len(inserts(statements)) == len(items)
 
     def values(rows: t.Iterable[t.Any]) -> list[t.Any]:
         return [norm({k: v for k, v in r.as_dict().items() if k != "id"}) for r in sorted(rows, key=lambda r: r.id)]
@@ -120,27 +108,27 @@ def test_rows_match_pydals_row_by_row_insert(bdb: t.Any) -> None:
     assert len(fast) == len(items)
 
 
-def test_batches_of_batch_size_and_one_cache_probe(bdb: t.Any) -> None:
+def test_batches_of_batch_size_and_one_cache_probe(bdb: t.Any, statements: list[str]) -> None:
     rows = BulkThing.bulk_insert([{"s": f"r{i}", "i": i} for i in range(2 * BATCH_SIZE + 234)])
 
     assert len(rows) == 2 * BATCH_SIZE + 234
     assert sorted(r.i for r in rows) == list(range(2 * BATCH_SIZE + 234))
-    assert len(inserts(bdb)) == 3
-    assert all(" RETURNING " in s for s in inserts(bdb))
-    assert len([s for s in bdb.statements if "typedal_cache_dependency" in s]) == 1
+    assert len(inserts(statements)) == 3
+    assert all(" RETURNING " in s for s in inserts(statements))
+    assert len([s for s in statements if "typedal_cache_dependency" in s]) == 1
 
 
-def test_a_single_row_uses_pydals_insert(bdb: t.Any) -> None:
+def test_a_single_row_uses_pydals_insert(bdb: t.Any, statements: list[str]) -> None:
     rows = BulkThing.bulk_insert([{"s": "only", "i": 1}])
 
     assert [r.s for r in rows] == ["only"]
-    assert len(inserts(bdb)) == 1
-    assert " RETURNING " not in inserts(bdb)[0]  # pydal's own statement
+    assert len(inserts(statements)) == 1
+    assert " RETURNING " not in inserts(statements)[0]  # pydal's own statement
     # there is nothing to batch with one row, so no database query checks whether the table is plain
-    assert not [s for s in bdb.statements if "pg_catalog" in s or "sqlite_master" in s]
+    assert not [s for s in statements if "pg_catalog" in s or "sqlite_master" in s]
 
 
-def test_different_columns_and_empty_rows_split_batches(bdb: t.Any) -> None:
+def test_different_columns_and_empty_rows_split_batches(bdb: t.Any, statements: list[str]) -> None:
     items: list[dict[str, t.Any]] = [{"s": "a"}, {"s": "b"}, {"i": 1}, {}, {"s": "c"}, {"s": "d"}]
     rows = sorted(BulkThing.bulk_insert(items), key=lambda r: r.id)
 
@@ -153,24 +141,24 @@ def test_different_columns_and_empty_rows_split_batches(bdb: t.Any) -> None:
         ("c", None, "C", "default"),
         ("d", None, "D", "default"),
     ]
-    assert len(inserts(bdb)) == 4
+    assert len(inserts(statements)) == 4
 
 
-def test_rows_without_values_use_default_values(bdb: t.Any) -> None:
+def test_rows_without_values_use_default_values(bdb: t.Any, statements: list[str]) -> None:
     rows = sorted(BulkBare.bulk_insert([{}, {"s": "a"}, {"s": "b"}, {}]), key=lambda r: r.id)
 
     assert [r.s for r in rows] == [None, "a", "b", None]
-    statements = [s for s in bdb.statements if s.startswith('INSERT INTO "bulk_bare"')]
-    assert len(statements) == 3
-    assert sum("DEFAULT VALUES" in s for s in statements) == 2
+    sent = [s for s in statements if s.startswith('INSERT INTO "bulk_bare"')]
+    assert len(sent) == 3
+    assert sum("DEFAULT VALUES" in s for s in sent) == 2
 
 
-def test_empty_bulk_insert(bdb: t.Any) -> None:
+def test_empty_bulk_insert(bdb: t.Any, statements: list[str]) -> None:
     assert len(BulkThing.bulk_insert([])) == 0
-    assert inserts(bdb) == []
+    assert inserts(statements) == []
 
 
-def test_a_user_after_insert_hook_runs_for_every_row_of_a_batch(bdb: t.Any) -> None:
+def test_a_user_after_insert_hook_runs_for_every_row_of_a_batch(bdb: t.Any, statements: list[str]) -> None:
     seen: list[t.Any] = []
     BulkThing.after_insert(lambda row, rid: seen.append((row["s"], int(rid))))
     try:
@@ -178,7 +166,7 @@ def test_a_user_after_insert_hook_runs_for_every_row_of_a_batch(bdb: t.Any) -> N
     finally:
         bdb.bulk_thing._after_insert.pop()
 
-    assert len(inserts(bdb)) == 1
+    assert len(inserts(statements)) == 1
     assert sorted(seen) == sorted((r.s, r.id) for r in rows)
 
 
@@ -220,43 +208,38 @@ def test_explicit_ids_come_back_in_select_order(bdb: t.Any) -> None:
     assert rows.first().id == selected.first().id
 
 
-def test_values_sql_cannot_hold_are_left_to_a_pydal_that_binds(bdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """PyDAL 20261107.0 passes values as parameters. A parameter can hold any value the column can store."""
-    monkeypatch.setattr(bulk_insert, "binds_values", lambda adapter: True)
+def test_values_that_sql_text_cannot_hold(bdb: t.Any) -> None:
     table = bdb.bulk_thing
-    rows = [[(table.s, "a")], [(table.s, "b\0")], [(table.s, "c")]]
-    monkeypatch.setattr(bulk_insert, "_row_renderer", lambda adapter: lambda row: f"('{row[0][1]}')")
-    statements = list(_statements(table, rows, [table._id]))
-    assert [row for _, row in statements] == [None, rows[1], None]  # keep order and isolate the row that needs binding
+    assert _needs_binding([(table.s, "b\0")], "('b\0')")
     assert _needs_binding([(table.f, float("inf"))], "(inf)")
     assert not _needs_binding([(table.f, 1.5)], "(1.5)")
 
 
-def test_native_types_are_batched(bdb: t.Any) -> None:
+def test_native_types_are_batched(bdb: t.Any, statements: list[str]) -> None:
     @bdb.define()
     class BulkNative(TypedTable):
         at = TimestampField()
 
     moments = [dt.datetime(2026, 1, 1, 12, 0, 0, 5), dt.datetime(2026, 1, 2)]
-    bdb.statements.clear()
+    statements.clear()
     try:
         rows = BulkNative.bulk_insert([{"at": moment} for moment in moments])
         assert [row.at for row in rows] == [row.at for row in BulkNative.where(BulkNative.id > 0).collect()]
-        assert len([sql for sql in bdb.statements if sql.startswith("INSERT")]) == 1
+        assert len([sql for sql in statements if sql.startswith("INSERT")]) == 1
     finally:
         bdb.bulk_native.drop()
 
 
-def test_insert_error_handler_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_insert_error_handler_keeps_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
     bdb.bulk_thing._on_insert_error = lambda table, fields, error: 0
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         del bdb.bulk_thing._on_insert_error
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2
 
 
-def test_autocommit_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_autocommit_keeps_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
     if not is_postgres(bdb):
         pytest.skip("psycopg2 autocommit")
     bdb.commit()
@@ -265,26 +248,34 @@ def test_autocommit_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         bdb._adapter.connection.autocommit = False
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2
 
 
-def test_a_custom_adapter_keeps_the_row_by_row_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(adapters._registry_, "sqlite", type("CustomSQLite", (SQLite,), {}))
+class CustomSQLite(SQLite):
+    pass
+
+
+def test_a_custom_adapter_keeps_the_row_by_row_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statements: list[str]
+) -> None:
+    monkeypatch.setitem(adapters._registry_, "sqlite", CustomSQLite)
     db = make_db(f"sqlite://{tmp_path / 'custom.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
-        db.statements = []
+        statements.clear()
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(db)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         db.close()
 
 
-def test_without_returning_keeps_the_row_by_row_loop(bdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_without_returning_keeps_the_row_by_row_loop(
+    bdb: t.Any, monkeypatch: pytest.MonkeyPatch, statements: list[str]
+) -> None:
     monkeypatch.setattr(bdb._adapter.dialect, "update_returning_supported", False)
     BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2
 
 
 def test_after_insert_hooks_added_by_a_before_insert_hook_get_every_row(bdb: t.Any) -> None:
@@ -349,7 +340,7 @@ def test_after_insert_hooks_added_while_inserting_get_every_row(compat_uri: str,
         drop_all(db)
 
 
-def test_sqlite_legacy_autocommit_keeps_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_sqlite_legacy_autocommit_keeps_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(
         f"sqlite://{tmp_path / 'auto.db'}",
         tmp_path,
@@ -359,9 +350,9 @@ def test_sqlite_legacy_autocommit_keeps_the_row_by_row_loop(tmp_path: Path) -> N
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
-        db.statements = []
+        statements.clear()
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(db)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         db.close()
 
@@ -431,29 +422,29 @@ class CommittingDAL(TypeDAL):
     execution_handlers = [*TypeDAL.execution_handlers, Committing]
 
 
-def test_sqlite_execution_handlers_keep_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_sqlite_execution_handlers_keep_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(f"sqlite://{tmp_path / 'handler.db'}", tmp_path, cls=CommittingDAL, enable_typedal_caching=False)
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
-        db.statements = []
+        statements.clear()
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(db)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         db.close()
 
 
-def test_statements_stay_below_the_sqlite_length_limit(tmp_path: Path) -> None:
+def test_statements_stay_below_the_sqlite_length_limit(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(f"sqlite://{tmp_path / 'limit.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkOwner)
         db.define(BulkThing)
         db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024)
-        db.statements = []
+        statements.clear()
         rows = BulkThing.bulk_insert([{"s": "x" * 120} for _ in range(5)])  # ~270 bytes per row with `upper`
         assert len(rows) == 5
-        assert 1 < len(inserts(db)) < 5
-        assert all(len(s.encode()) <= 1024 for s in inserts(db))
+        assert 1 < len(inserts(statements)) < 5
+        assert all(len(s.encode()) <= 1024 for s in inserts(statements))
     finally:
         db.close()
 
@@ -497,27 +488,6 @@ def test_a_value_that_cannot_be_converted_keeps_the_rows_before_it(bdb: t.Any) -
     assert bdb(bdb.bulk_thing).count() == BATCH_SIZE + 1
 
 
-def test_after_insert_hooks_added_by_a_builtin_handler_get_every_row(
-    bdb: t.Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    late: list[t.Any] = []
-    original = TimingHandler.after_execute
-
-    def after_execute(self: t.Any, command: str) -> None:
-        original(self, command)
-        if command.startswith('INSERT INTO "bulk_thing"') and not late:
-            late.append("registered")
-            BulkThing.after_insert(lambda row, rid: late.append((row["s"], type(rid).__name__, int(rid))))
-
-    monkeypatch.setattr(TimingHandler, "after_execute", after_execute)
-    try:
-        rows = BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-    finally:
-        bdb.bulk_thing._after_insert[:] = [h for h in bdb.bulk_thing._after_insert if type(h).__name__ != "function"]
-    assert len(inserts(bdb)) == 1  # the hook was registered during the single batched INSERT
-    assert sorted(late[1:]) == sorted((r.s, "Reference", r.id) for r in rows)
-
-
 def test_statement_level_insert_triggers_keep_the_row_by_row_loop(bdb: t.Any) -> None:
     if not is_postgres(bdb):
         pytest.skip("SQLite only has per-row triggers")
@@ -550,8 +520,10 @@ SIDE_EFFECTS = {
 }
 
 
-@pytest.mark.parametrize("statements", SIDE_EFFECTS.values(), ids=SIDE_EFFECTS.keys())
-def test_postgres_insert_side_effects_keep_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
+@pytest.mark.parametrize("commands", SIDE_EFFECTS.values(), ids=SIDE_EFFECTS.keys())
+def test_postgres_insert_side_effects_keep_the_row_by_row_loop(
+    bdb: t.Any, commands: list[str], statements: list[str]
+) -> None:
     if not is_postgres(bdb):
         pytest.skip("PostgreSQL catalog")
 
@@ -562,31 +534,16 @@ def test_postgres_insert_side_effects_keep_the_row_by_row_loop(bdb: t.Any, state
     def create(row: t.Any) -> None:
         if not done:
             done.append(True)
-            for statement in statements:
+            for statement in commands:
                 bdb.executesql(statement)
 
     BulkThing.before_insert(create)
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(bdb)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         bdb.bulk_thing._before_insert.pop()
         bdb.rollback()
-
-
-def test_handlers_registered_globally_keep_the_row_by_row_loop(
-    compat_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(TypeDAL, "execution_handlers", [*TypeDAL.execution_handlers, Counting])  # global registration
-    db = make_db(compat_uri, tmp_path, enable_typedal_caching=False)
-    try:
-        db.define(BulkOwner)
-        db.define(BulkThing)
-        db.counted = []
-        BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(db.counted) == 2
-    finally:
-        drop_all(db)
 
 
 def test_a_handler_added_to_the_adapter_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
@@ -599,13 +556,13 @@ def test_a_handler_added_to_the_adapter_keeps_the_row_by_row_loop(bdb: t.Any) ->
     assert len(bdb.counted) == 2
 
 
-def test_the_debug_handler_keeps_batching(bdb: t.Any) -> None:
+def test_the_debug_handler_keeps_batching(bdb: t.Any, statements: list[str]) -> None:
     bdb._adapter.execution_handlers.insert(0, DebugHandler)
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         bdb._adapter.execution_handlers.remove(DebugHandler)
-    assert len(inserts(bdb)) == 1
+    assert len(inserts(statements)) == 1
 
 
 def test_text_that_cannot_be_encoded_keeps_the_rows_before_it(bdb: t.Any) -> None:
@@ -630,15 +587,15 @@ NOT_PLAIN = {
 
 
 @pytest.mark.parametrize("case", ["trigger", "self reference", "database default", "child table", "check constraint"])
-def test_tables_that_are_not_plain_keep_the_row_by_row_loop(bdb: t.Any, case: str) -> None:
-    statements = NOT_PLAIN["postgres" if is_postgres(bdb) else "sqlite"].get(case)
-    if statements is None:
+def test_tables_that_are_not_plain_keep_the_row_by_row_loop(bdb: t.Any, case: str, statements: list[str]) -> None:
+    commands = NOT_PLAIN["postgres" if is_postgres(bdb) else "sqlite"].get(case)
+    if commands is None:
         pytest.skip("covered on the other backend")
-    for statement in statements:
+    for statement in commands:
         bdb.executesql(statement)
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(bdb)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         bdb.rollback()
         if not is_postgres(bdb):  # SQLite DDL is not transactional here
@@ -649,16 +606,16 @@ class Quiet(ExecutionHandler):
     """Inherits all handler methods. It can still keep state, such as a count of its instances."""
 
 
-def test_any_extra_handler_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_any_extra_handler_keeps_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
     bdb._adapter.execution_handlers.append(Quiet)
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         bdb._adapter.execution_handlers.remove(Quiet)
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2
 
 
-def test_a_handler_added_by_a_before_insert_hook_keeps_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_a_handler_added_by_a_before_insert_hook_keeps_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
     handlers = bdb._adapter.execution_handlers
     BulkThing.before_insert(lambda row: Quiet not in handlers and handlers.append(Quiet))
     try:
@@ -666,7 +623,7 @@ def test_a_handler_added_by_a_before_insert_hook_keeps_the_row_by_row_loop(bdb: 
     finally:
         bdb.bulk_thing._before_insert.pop()
         handlers.remove(Quiet)
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2
 
 
 def test_a_row_too_long_for_a_statement_with_returning_uses_pydals_insert(tmp_path: Path) -> None:
@@ -687,15 +644,15 @@ class BulkIgnoring(TypedTable):
     s: str
 
 
-def test_sqlite_conflict_clauses_keep_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_sqlite_conflict_clauses_keep_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(f"sqlite://{tmp_path / 'ignore.db'}", tmp_path, enable_typedal_caching=True)
     try:
         db.executesql("CREATE TABLE bulk_ignoring (id INTEGER PRIMARY KEY, s TEXT UNIQUE ON CONFLICT IGNORE);")
         db.define(BulkIgnoring, migrate=False)
         BulkIgnoring.insert(s="a")
-        db.statements = []
+        statements.clear()
         BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])  # pydal's loop returns an id for each skipped row
-        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+        assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
 
@@ -704,44 +661,46 @@ class BulkQuoted(TypedTable):
     s: str
 
 
-def test_sqlite_quoted_table_names_keep_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_sqlite_quoted_table_names_keep_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(f"sqlite://{tmp_path / 'quoted.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkQuoted, rname='"bulk quoted"')
-        db.statements = []
+        statements.clear()
         BulkQuoted.bulk_insert([{"s": "a"}, {"s": "b"}])  # sqlite_master stores the name without its quotes
-        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+        assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
 
 
-def test_a_sqlite_limit_below_the_catalog_query_keeps_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_a_sqlite_limit_below_the_catalog_query_keeps_the_row_by_row_loop(
+    tmp_path: Path, statements: list[str]
+) -> None:
     db = make_db(f"sqlite://{tmp_path / 'tiny.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkBare)
         db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 200)
-        db.statements = []
+        statements.clear()
         assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
-        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+        assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
 
 
-def test_sqlite_variable_limit_keeps_the_row_by_row_loop(tmp_path: Path) -> None:
+def test_sqlite_variable_limit_keeps_the_row_by_row_loop(tmp_path: Path, statements: list[str]) -> None:
     db = make_db(f"sqlite://{tmp_path / 'vars.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkBare)
         db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
-        db.statements = []
+        statements.clear()
         assert len(BulkBare.bulk_insert([{"s": "a"}, {"s": "b"}])) == 2
-        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+        assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
 
 
 @pytest.mark.parametrize("temp", [False, True])
 def test_sqlite_lowercase_on_conflict_with_case_sensitive_like_keeps_row_by_row_loop(
-    tmp_path: Path, temp: bool
+    tmp_path: Path, temp: bool, statements: list[str]
 ) -> None:
     db = make_db(f"sqlite://{tmp_path / f'ci_{temp}.db'}", tmp_path, enable_typedal_caching=False)
     try:
@@ -749,14 +708,14 @@ def test_sqlite_lowercase_on_conflict_with_case_sensitive_like_keeps_row_by_row_
         prefix = "CREATE TEMP TABLE" if temp else "CREATE TABLE"
         db.executesql(f"{prefix} bulk_ignoring (id INTEGER PRIMARY KEY, s TEXT UNIQUE on conflict ignore);")
         db.define(BulkIgnoring, migrate=False)
-        db.statements = []
+        statements.clear()
         BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])
-        assert len([s for s in db.statements if s.startswith("INSERT")]) == 2
+        assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
 
 
-def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any) -> None:
+def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
     if not is_postgres(bdb):
         pytest.skip("PostgreSQL catalog")
 
@@ -765,7 +724,7 @@ def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any) 
     bdb.executesql("ALTER TABLE bulk_thing ENABLE ROW LEVEL SECURITY;")
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(inserts(bdb)) == 2
+        assert len(inserts(statements)) == 2
     finally:
         bdb.rollback()
 
@@ -778,7 +737,9 @@ def test_postgres_rls_and_missing_regclass_keep_the_row_by_row_loop(bdb: t.Any) 
 
 
 @pytest.mark.parametrize("attr", ["_on_insert_error", "_primarykey"])
-def test_table_attrs_added_by_before_insert_hook_keep_the_row_by_row_loop(bdb: t.Any, attr: str) -> None:
+def test_table_attrs_added_by_before_insert_hook_keep_the_row_by_row_loop(
+    bdb: t.Any, attr: str, statements: list[str]
+) -> None:
     def add_attr(_row: t.Any) -> None:
         if not hasattr(bdb.bulk_thing, attr):
             value: t.Any = (lambda *_: 0) if attr == "_on_insert_error" else ("id",)
@@ -791,4 +752,4 @@ def test_table_attrs_added_by_before_insert_hook_keep_the_row_by_row_loop(bdb: t
         bdb.bulk_thing._before_insert.pop()
         if hasattr(bdb.bulk_thing, attr):
             delattr(bdb.bulk_thing, attr)
-    assert len(inserts(bdb)) == 2
+    assert len(inserts(statements)) == 2

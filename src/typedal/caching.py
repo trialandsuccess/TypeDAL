@@ -4,7 +4,6 @@ Helpers to facilitate db-based caching.
 
 import contextlib
 import datetime as dt
-import functools
 import hashlib
 import json
 import typing as t
@@ -12,11 +11,10 @@ import typing as t
 import dill
 from pydal.helpers.methods import delete_uploaded_files
 from pydal.objects import LazySet
-from pydal.objects import Table as PydalTable
 
 from .fields import TypedField
 from .helpers import first_column, plain_rows
-from .pydal_compat import SQLAdapter, SQLite, is_pydal_adapter
+from .pydal_compat import SQLAdapter, from_pydal
 from .rows import TypedRows
 from .tables import TypedTable
 from .types import CacheStatus, Field, Query, Rows, Set
@@ -201,10 +199,6 @@ def _determine_dependencies(instance: TypedRows[t.Any], rows: Rows, depends_on: 
     return _get_dependency_ids(rows, dependency_keys)
 
 
-# save the stock pydal `delete` implementations at import time so a later patch or override disables the probe
-_STOCK_DELETES = (SQLAdapter.delete, SQLite.delete)
-
-
 def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     """
     Return SQL that yields a row if any cache entry depends on `table`.
@@ -212,8 +206,8 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     Return None if only the regular path can check dependencies accurately.
     """
     adapter = db._adapter
-    if not isinstance(adapter, SQLAdapter) or type(adapter).delete not in _STOCK_DELETES or "delete" in vars(adapter):
-        # non-SQL adapters can't run raw SQL, and custom `delete` overrides may have their own side effects
+    if not isinstance(adapter, SQLAdapter) or not from_pydal(type(adapter)):
+        # non-SQL adapters can't run raw SQL, and an application's own adapter may do more when it deletes
         return None
 
     cache, dependency = cache_models(db)
@@ -228,9 +222,10 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
         # hooks
         return None
 
-    # build the statement once with TypeDAL's own `where` and pydal's own select because it depends only on the two
-    # tables
-    remember = _stock_query_building(db)
+    from .core import TypeDAL  # import locally because core imports this module
+
+    # the statement only depends on the two tables, unless a TypeDAL subclass has its own `where`
+    remember = type(db).where is TypeDAL.where
     known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
     if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
         return found[2]
@@ -238,32 +233,13 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     # otherwise, build the probe SQL on each call through `db.where`, as the regular path does, because an override may
     # depend on context. The probe takes the same locks because it follows the first statement's structure (cache ids
     # via a dependency subquery)
-    where = getattr(db, "where", None)
-    if isinstance(where, PydalTable) or not callable(where):
-        # a user table or non-callable named "where" shadows DAL.where on the instance
-        where = functools.partial(type(db).where, db)
-    related = where(dep_table.table == table)._select(dep_table.entry)
-    sql = str(where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False))
+    related = db.where(dep_table.table == table)._select(dep_table.entry)
+    sql = str(
+        db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
+    )
     if remember:
         known[table] = (cache_table, dep_table, sql)
     return sql
-
-
-# adapter methods that build the probe's SQL. Any instance-level override of these methods counts as custom.
-_SELECT_BUILDING = ("_select", "_select_wcols", "_select_aux")
-
-
-def _stock_query_building(db: "TypeDAL") -> bool:
-    """Check whether `db.where(...)._select(...)` always produces the same SQL for the same tables."""
-    from .core import STOCK_WHERE  # import locally because core imports this module
-
-    adapter = db._adapter
-    return (
-        type(db).where is STOCK_WHERE
-        and "where" not in vars(db)
-        and is_pydal_adapter(type(adapter))
-        and not any(name in vars(adapter) for name in _SELECT_BUILDING)
-    )
 
 
 def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:

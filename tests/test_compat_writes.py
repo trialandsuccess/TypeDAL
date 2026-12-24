@@ -11,7 +11,6 @@ from pathlib import Path
 import psycopg2.errors
 import psycopg2.extensions
 import pytest
-from pydal.helpers.classes import ExecutionHandler
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 
@@ -43,17 +42,6 @@ class WriteKeyed(TypedTable):
     v: int | None
 
 
-class Recorder(ExecutionHandler):
-    """Records every statement that passes through PyDAL's execution handlers."""
-
-    def before_execute(self, command: str) -> None:
-        getattr(self.adapter.db, "statements", []).append(command)
-
-
-class RecordingDAL(TypeDAL):
-    execution_handlers = [*TypeDAL.execution_handlers, Recorder]
-
-
 def seed(db: TypeDAL) -> None:
     db.define(WriteTag)
     db.define(WriteItem)
@@ -76,10 +64,9 @@ def wdb(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
 
 @pytest.fixture
 def rdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
-    db = make_db(compat_uri, tmp_path, cls=RecordingDAL, enable_typedal_caching=True)
+    db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
     try:
         seed(db)
-        db.statements = []
         yield db
     finally:
         WriteItem._permissions = None
@@ -158,20 +145,20 @@ def test_delete_sql_and_rows_delete(wdb: TypeDAL) -> None:
     assert names(wdb) == ["i5", "i6", "i7", "i8", "i9"]
 
 
-def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any) -> None:
+def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any, statements: list[str]) -> None:
     WriteItem.where(WriteItem.id > 0).cache().collect()  # a cache entry that depends on every row
-    rdb.statements.clear()
+    statements.clear()
     WriteItem.where(name="i1").delete()
-    builder = list(rdb.statements)
+    builder = list(statements)
 
     WriteItem.where(WriteItem.id > 0).cache().collect()
-    rdb.statements.clear()
+    statements.clear()
     rdb(rdb.write_item.name == "i2").delete()
-    raw = list(rdb.statements)
+    raw = list(statements)
 
-    def id_selects(statements: list[str]) -> int:
+    def id_selects(sent: list[str]) -> int:
         # count TypeDAL's own select("id"). SQLite's delete adds a `SELECT "write_item"."id"` of its own.
-        return sum(s.startswith('SELECT id FROM "write_item" ') for s in statements)
+        return sum(s.startswith('SELECT id FROM "write_item" ') for s in sent)
 
     # QueryBuilder.delete selects the ids, and the cache hook (_remove_cache) selects them on both delete paths:
     assert id_selects(builder) == 2

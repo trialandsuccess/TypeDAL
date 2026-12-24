@@ -1,9 +1,11 @@
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
+from pydal.helpers.classes import TimingHandler
 from testcontainers.postgres import PostgresContainer
 
 from src.typedal import TypeDAL
@@ -68,3 +70,30 @@ def dal_sqlite():
 def dal_sql(request: pytest.FixtureRequest) -> TypeDAL:
     """Runs a test once per SQL backend."""
     return request.getfixturevalue(request.param)
+
+
+class Statement(str):
+    """An SQL statement and the name of the thread that sent it."""
+
+    thread: str
+
+
+@pytest.fixture
+def statements(monkeypatch: pytest.MonkeyPatch) -> list[Statement]:
+    """
+    Every SQL statement that is sent from here on, by any database.
+
+    This patches a handler that TypeDAL always has. Adding another execution handler would turn off batching, because
+    TypeDAL then inserts row by row, to show that handler every row.
+    """
+    sent: list[Statement] = []
+    before_execute = TimingHandler.before_execute
+
+    def record(self: TimingHandler, command: str) -> None:
+        statement = Statement(command)
+        statement.thread = threading.current_thread().name
+        sent.append(statement)
+        before_execute(self, command)
+
+    monkeypatch.setattr(TimingHandler, "before_execute", record)
+    return sent

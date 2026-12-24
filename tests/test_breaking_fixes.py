@@ -22,24 +22,26 @@ from src.typedal.cli import _as_environment
 from src.typedal.config import TypeDALConfig
 
 
+class BreakDoc(TypedTable):
+    owner: int
+    status: str
+    notes = relationship(list["BreakNote"], lambda doc, note: note.doc == doc.id, join="left")
+
+
+class BreakNote(TypedTable):
+    doc: BreakDoc
+    text: str
+
+
 @pytest.fixture
-def docs(dal_sql: TypeDAL) -> Iterator[t.Any]:
-    @dal_sql.define()
-    class BreakDoc(TypedTable):
-        owner: int
-        status: str
-        notes = relationship(list["BreakNote"], lambda doc, note: note.doc == doc.id, join="left")
-
-    @dal_sql.define()
-    class BreakNote(TypedTable):
-        doc: BreakDoc
-        text: str
-
+def docs(dal_sql: TypeDAL) -> Iterator[None]:
+    dal_sql.define(BreakDoc)
+    dal_sql.define(BreakNote)
     for owner, status in ((1, "draft"), (2, "public"), (2, "draft"), (1, "final")):
         BreakDoc.insert(owner=owner, status=status)
         BreakNote.insert(doc=1, text=status)
     dal_sql.commit()
-    yield BreakDoc
+    yield
     dal_sql.rollback()
     BreakNote.drop()
     BreakDoc.drop()
@@ -53,60 +55,60 @@ def ids(rows: t.Any) -> list[int]:
 # --- where() ---
 
 
-def test_where_lambda_results(docs: t.Any) -> None:
+def test_where_lambda_results(docs: None) -> None:
     everything = [1, 2, 3, 4]
-    assert ids(docs.where(lambda doc: None).collect()) == everything
-    assert ids(docs.where(lambda doc: True).collect()) == everything
-    assert ids(docs.where(lambda doc: False).collect()) == []
-    assert docs.where(owner=1).where(lambda doc: False and doc.owner == 1).count() == 0
+    assert ids(BreakDoc.where(lambda doc: None).collect()) == everything
+    assert ids(BreakDoc.where(lambda doc: True).collect()) == everything
+    assert ids(BreakDoc.where(lambda doc: False).collect()) == []
+    assert BreakDoc.where(owner=1).where(lambda doc: False and doc.owner == 1).count() == 0
     # the arguments of one where() are alternatives
-    assert ids(docs.where(lambda doc: False, lambda doc: doc.owner == 1).collect()) == [1, 4]
-    assert ids(docs.where(lambda doc: None, lambda doc: doc.owner == 1).collect()) == [1, 4]
+    assert ids(BreakDoc.where(lambda doc: False, lambda doc: doc.owner == 1).collect()) == [1, 4]
+    assert ids(BreakDoc.where(lambda doc: None, lambda doc: doc.owner == 1).collect()) == [1, 4]
     # also applies to a callable that takes a joined table and runs later
-    joined = docs.join("notes")
+    joined = BreakDoc.join("notes")
     assert joined.where(lambda doc, notes: False).count() == 0
     assert ids(joined.where(lambda doc, notes: notes.text == "draft").collect()) == [1]
 
     # a False condition also prevents writes
-    assert docs.where(lambda doc: False).delete() == docs.where(lambda doc: False).update(owner=3) == []
-    assert docs.count() == 4
+    assert BreakDoc.where(lambda doc: False).delete() == BreakDoc.where(lambda doc: False).update(owner=3) == []
+    assert BreakDoc.count() == 4
 
 
 @pytest.mark.parametrize("value", ["", 0, [], {}, "id > 1", 1], ids=repr)
-def test_where_lambda_refuses_other_results(docs: t.Any, value: t.Any) -> None:
+def test_where_lambda_refuses_other_results(docs: None, value: t.Any) -> None:
     with pytest.raises(ValueError, match="Return None for no condition"):
-        docs.where(lambda doc: value and value)
+        BreakDoc.where(lambda doc: value and value)
     with pytest.raises(ValueError, match="Return None for no condition"):
-        docs.join("notes").where(lambda doc, notes: value).collect()
+        BreakDoc.join("notes").where(lambda doc, notes: value).collect()
 
 
-def test_raw_conditions_are_kept_together(docs: t.Any) -> None:
-    db = docs._db
+def test_raw_conditions_are_kept_together(docs: None) -> None:
+    db = BreakDoc._db
     raw = db.sql_expression("status = %s OR status = %s", "draft", "public", output_type="boolean")
     for builder in (
-        docs.where(owner=1).where(raw),
-        docs.where(raw).where(owner=1),
-        docs.where(owner=1).where(lambda doc: raw),
-        docs.where((docs.owner == 1) & raw),
-        docs.where(raw & (docs.owner == 1)),
+        BreakDoc.where(owner=1).where(raw),
+        BreakDoc.where(raw).where(owner=1),
+        BreakDoc.where(owner=1).where(lambda doc: raw),
+        BreakDoc.where((BreakDoc.owner == 1) & raw),
+        BreakDoc.where(raw & (BreakDoc.owner == 1)),
     ):
         assert ids(builder.collect()) == [1]
         assert builder.count() == 1
-    assert ids(db((docs.owner == 1) & raw).select(docs.ALL)) == [1]
-    assert ids(docs.where(raw).collect()) == [1, 2, 3]
+    assert ids(db((BreakDoc.owner == 1) & raw).select(BreakDoc.ALL)) == [1]
+    assert ids(BreakDoc.where(raw).collect()) == [1, 2, 3]
     # | combines expressions with a comma for ORDER BY
-    assert ids(docs.where(raw, docs.owner == 1).collect()) == [1, 2, 3, 4]
-    assert ids(docs.where(lambda doc: raw, {"owner": 1}).collect()) == [1, 2, 3, 4]
+    assert ids(BreakDoc.where(raw, BreakDoc.owner == 1).collect()) == [1, 2, 3, 4]
+    assert ids(BreakDoc.where(lambda doc: raw, {"owner": 1}).collect()) == [1, 2, 3, 4]
 
-    assert docs.where(owner=1).where(raw).update(status="draft") == [1]
-    assert docs.where(owner=1).where(raw).delete() == [1]
-    assert ids(docs.collect()) == [2, 3, 4]
+    assert BreakDoc.where(owner=1).where(raw).update(status="draft") == [1]
+    assert BreakDoc.where(owner=1).where(raw).delete() == [1]
+    assert ids(BreakDoc.collect()) == [2, 3, 4]
 
 
 @pytest.mark.parametrize("method", ["left", "inner"])
-def test_raw_join_conditions_are_kept_together(docs: t.Any, method: t.Any) -> None:
-    raw = docs._db.sql_expression("1 = 0 OR 1 = 1", output_type="boolean")
-    builder = docs.join("notes", method=method, condition_and=lambda doc, note: raw)
+def test_raw_join_conditions_are_kept_together(docs: None, method: t.Any) -> None:
+    raw = BreakDoc._db.sql_expression("1 = 0 OR 1 = 1", output_type="boolean")
+    builder = BreakDoc.join("notes", method=method, condition_and=lambda doc, note: raw)
     notes = {row.id: len(row.notes) for row in builder.collect()}
     assert notes == ({1: 4, 2: 0, 3: 0, 4: 0} if method == "left" else {1: 4})
 
@@ -114,44 +116,44 @@ def test_raw_join_conditions_are_kept_together(docs: t.Any, method: t.Any) -> No
 # --- limited writes ---
 
 
-def test_writes_respect_the_limit(docs: t.Any) -> None:
-    newest = docs.where(docs.id > 0).select(limitby=(0, 2), orderby=~docs.id)
+def test_writes_respect_the_limit(docs: None) -> None:
+    newest = BreakDoc.where(BreakDoc.id > 0).select(limitby=(0, 2), orderby=~BreakDoc.id)
     assert ids(newest.collect()) == [3, 4]
     assert sorted(newest.update(owner=9)) == [3, 4]
-    assert ids(docs.where(owner=9).collect()) == [3, 4]
+    assert ids(BreakDoc.where(owner=9).collect()) == [3, 4]
     assert "3" in newest._delete() and "3" in newest._update(owner=8)
 
-    assert docs.where(owner=9).select(limitby=(1, 5)).delete() == [4]
-    assert docs.where(owner=9).select(limitby=(5, 9)).delete() == []
+    assert BreakDoc.where(owner=9).select(limitby=(1, 5)).delete() == [4]
+    assert BreakDoc.where(owner=9).select(limitby=(5, 9)).delete() == []
     batches = []
-    while deleted := docs.where(docs.id > 0).select(limitby=(0, 2)).delete():
+    while deleted := BreakDoc.where(BreakDoc.id > 0).select(limitby=(0, 2)).delete():
         batches.append(sorted(deleted))
     assert batches == [[1, 2], [3]]
 
 
-def test_limited_writes_follow_the_joins(docs: t.Any) -> None:
-    note = docs._db.break_note
+def test_limited_writes_follow_the_joins(docs: None) -> None:
+    note = BreakDoc._db.break_note
     note.insert(doc=3, text="z")
-    docs._db.commit()
+    BreakDoc._db.commit()
     # only documents 1 and 3 have notes, and document 3 has the last note
     for builder, expected in (
-        (docs.join("notes", method="inner").select(limitby=(0, 1), orderby=~docs.id), [3]),
-        (docs.join("notes").select(limitby=(0, 2), orderby=~docs.id), [3, 4]),
-        (docs.join("notes", method="inner").select(limitby=(0, 1), orderby=~note.text), [3]),
-        (docs.select(limitby=(0, 1), join=note.on(note.doc == docs.id), orderby=~docs.id), [3]),
+        (BreakDoc.join("notes", method="inner").select(limitby=(0, 1), orderby=~BreakDoc.id), [3]),
+        (BreakDoc.join("notes").select(limitby=(0, 2), orderby=~BreakDoc.id), [3, 4]),
+        (BreakDoc.join("notes", method="inner").select(limitby=(0, 1), orderby=~note.text), [3]),
+        (BreakDoc.select(limitby=(0, 1), join=note.on(note.doc == BreakDoc.id), orderby=~BreakDoc.id), [3]),
     ):
         assert ids(builder.collect()) == expected
         assert sorted(builder.update(owner=5)) == expected
-        assert ids(docs.where(owner=5).collect()) == expected
-        docs._db.rollback()
+        assert ids(BreakDoc.where(owner=5).collect()) == expected
+        BreakDoc._db.rollback()
 
 
-def test_writes_refuse_grouped_builders(docs: t.Any) -> None:
-    grouped = docs.select(groupby=docs.owner, having=docs.id.count() > 1)
+def test_writes_refuse_grouped_builders(docs: None) -> None:
+    grouped = BreakDoc.select(groupby=BreakDoc.owner, having=BreakDoc.id.count() > 1)
     for write in (grouped.delete, grouped._delete, lambda: grouped.update(owner=1)):
         with pytest.raises(ValueError, match="can't be combined with groupby and having"):
             write()
-    assert docs.count() == 4
+    assert BreakDoc.count() == 4
 
 
 # --- a column called key ---
@@ -218,14 +220,22 @@ def two_dbs(tmp_path: Path) -> Iterator[tuple[TypeDAL, TypeDAL]]:
         db.close()
 
 
-def make_item(db: TypeDAL, n: int, **options: t.Any) -> t.Any:
-    @db.define(**options)
+class One:
     class DbItem(TypedTable):
         n: int
 
-    DbItem.insert(n=n)
+
+class Two:
+    """A model with the same table name, for another database."""
+
+    class DbItem(TypedTable):
+        n: int
+
+
+def add_item(db: TypeDAL, model: type[t.Any], n: int, **options: t.Any) -> None:
+    db.define(model, **options)
+    model.insert(n=n)
     db.commit()
-    return DbItem
 
 
 def stored(db: TypeDAL) -> list[int]:
@@ -235,7 +245,8 @@ def stored(db: TypeDAL) -> list[int]:
 
 def test_defining_a_model_again_leaves_the_first_database_alone(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
     first, second = two_dbs
-    item = make_item(first, 1, singular="Thing")
+    item = One.DbItem
+    add_item(first, item, 1, singular="Thing")
     row = item(1)
     second.define(item)
     assert item._db is second and first.db_item._db is first
@@ -256,7 +267,9 @@ def test_defining_a_model_again_leaves_the_first_database_alone(two_dbs: tuple[T
 
 def test_a_collect_into_target_follows_its_database(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
     first, second = two_dbs
-    one, two = make_item(first, 1), make_item(second, 2)
+    one, two = One.DbItem, Two.DbItem
+    add_item(first, one, 1)
+    add_item(second, two, 2)
 
     from_one = one.where(id=1).collect_into(SharedView).first()
     assert SharedView._db is first
@@ -277,7 +290,9 @@ def test_a_collect_into_target_follows_its_database(two_dbs: tuple[TypeDAL, Type
 
 def test_a_collect_into_target_does_not_share_permissions(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
     first, second = two_dbs
-    one, two = make_item(first, 1), make_item(second, 2, permissions={"update": False})
+    one, two = One.DbItem, Two.DbItem
+    add_item(first, one, 1)
+    add_item(second, two, 2, permissions={"update": False})
 
     row = one.where(id=1).collect_into(SharedView).first()
     two.where(id=1).collect_into(SharedView)
@@ -288,32 +303,40 @@ def test_a_collect_into_target_does_not_share_permissions(two_dbs: tuple[TypeDAL
 
 def test_a_collect_into_target_can_be_a_model_of_the_same_table(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
     db = two_dbs[0]
-    old = make_item(db, 1)
-    new = type(old)("DbItem", (TypedTable,), {"__annotations__": {"n": int}})
+    old, new = One.DbItem, Two.DbItem
+    add_item(db, old, 1)
     db.define(new, redefine=True, migrate=False)
 
     assert isinstance(old.where(id=1).collect_into(new).first(), new)
     assert new._table is db.db_item  # the target model keeps its original table binding
 
 
-def test_a_collect_into_target_keeps_its_relationships(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+class ItemParent(TypedTable):
+    n: int
+    children = relationship(list["ItemChild"], lambda parent, child: child.parent == parent.id, join="left")
+
+
+class ItemChild(TypedTable):
+    parent: ItemParent
+
+
+class SmallItem(ItemParent):
+    pass
+
+
+class Elsewhere:
     class ItemParent(TypedTable):
         n: int
-        children = relationship(list["ItemChild"], lambda parent, child: child.parent == parent.id, join="left")
 
-    class ItemChild(TypedTable):
-        parent: ItemParent
 
+def test_a_collect_into_target_keeps_its_relationships(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
     first, second = two_dbs
     first.define(ItemParent)
     first.define(ItemChild)
     ItemChild.insert(parent=ItemParent.insert(n=1))
 
-    class SmallItem(ItemParent):
-        pass
-
     ItemParent.collect_into(SmallItem)
-    other = type(ItemParent)("ItemParent", (TypedTable,), {"__annotations__": {"n": int}})
+    other = Elsewhere.ItemParent
     second.define(other)
     other.insert(n=2)
     assert other.collect_into(SmallItem).first().n == 2
@@ -323,7 +346,10 @@ def test_a_collect_into_target_keeps_its_relationships(two_dbs: tuple[TypeDAL, T
 
 
 def test_a_collect_into_target_in_several_threads(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
-    builders = [make_item(db, 1).where(id=1) for db in two_dbs]
+    models = (One.DbItem, Two.DbItem)
+    for db, model in zip(two_dbs, models):
+        add_item(db, model, 1)
+    builders = [model.where(id=1) for model in models]
     errors: list[Exception] = []
 
     def bind(builder: t.Any) -> None:
@@ -350,8 +376,8 @@ def test_a_collect_into_target_in_several_threads(two_dbs: tuple[TypeDAL, TypeDA
 def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
     for name in ("one", "two"):
         db = TypeDAL("sqlite:memory", folder=str(tmp_path / name), enable_typedal_caching=False)
-        item = make_item(db, 5)
-        assert item.collect_into(SharedView).first().n == 5
+        add_item(db, One.DbItem, 5)
+        assert One.DbItem.collect_into(SharedView).first().n == 5
         assert SharedView._db is db
         db.close()
     SharedView.unbind()
@@ -362,15 +388,15 @@ def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
 current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user", default="nobody")
 
 
+class CtxEvent(TypedTable):
+    tag: str
+    who: str | None
+
+
 @pytest.fixture
-def events(tmp_path: Path) -> Iterator[t.Any]:
+def events(tmp_path: Path) -> Iterator[type[CtxEvent]]:
     db = TypeDAL("sqlite://events.db", folder=str(tmp_path), enable_typedal_caching=False, async_workers=1)
-
-    @db.define()
-    class CtxEvent(TypedTable):
-        tag: str
-        who: str | None
-
+    db.define(CtxEvent)
     db.commit()
     yield CtxEvent
     db.close()

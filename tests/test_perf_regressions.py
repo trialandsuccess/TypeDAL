@@ -2,26 +2,26 @@
 
 import datetime as dt
 import decimal
-import json
 import pickle
 import typing as t
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydal import Field
 from pydal.objects import Row, Rows
 
 from src.typedal import TypedField, TypedTable, _hydration, parsing, relationship
-from src.typedal.bulk_insert import _row_renderer
 from src.typedal.caching import clear_cache
 from src.typedal.mixins import PydanticMixin, dump_pydantic
+from src.typedal.pydal_compat import SQLite, SQLiteDialect
 from src.typedal.rows import TypedRows
 from src.typedal.serializers import as_json
 from src.typedal.set_types import ids_query
 from src.typedal.tables import row_as_dict
 
-from .compat_support import compat_uri, drop_all, make_db
+from .compat_support import SQLiteRepresenter, adapters, compat_uri, dialects, drop_all, make_db, representers
 
 __all__ = ["compat_uri"]
 
@@ -74,14 +74,6 @@ def db(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
     drop_all(db)
 
 
-@pytest.fixture
-def statements(db: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    sent: list[str] = []
-    execute = type(db._adapter).execute
-    monkeypatch.setattr(type(db._adapter), "execute", lambda self, *a, **k: sent.append(a[0]) or execute(self, *a, **k))
-    return sent
-
-
 def test_a_reference_to_an_undefined_table_can_be_selected(db: t.Any) -> None:
     db.executesql("CREATE TABLE reg_orphan (id INTEGER PRIMARY KEY, name VARCHAR(50), other INTEGER)")
     try:
@@ -125,12 +117,6 @@ def test_model_dump_follows_readable(db: t.Any) -> None:
     finally:
         field.readable = False
     assert "secret" not in instance.model_dump()
-
-
-def test_a_customised_encoder_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert as_json.encode(decimal.Decimal("1.5")) == json.dumps("1.5")
-    monkeypatch.setattr(as_json.SerializedJson, "_default", lambda self, value: "own")
-    assert as_json.encode(decimal.Decimal("1.5")) == json.dumps("own")
 
 
 def test_cached_joins_keep_their_conditions_apart(db: t.Any) -> None:
@@ -377,32 +363,16 @@ def test_rows_the_fast_path_leaves_alone(row: t.Any) -> None:
     assert _hydration.unwrap_plain_row(row) is None
 
 
-class OddDict(dict):  # type: ignore[type-arg]
-    pass
-
-
-def test_row_storage_of_another_type_is_left_alone() -> None:
-    odd = Row(id=1)
-    odd.__dict__ = OddDict(id=1)
-    assert _hydration.unwrap_plain_row(odd) is None
-    assert _hydration.unwrap_plain_row(Row(table=odd)) is None
-
-
-def test_a_dialect_whose_false_looks_true_uses_pydals_parser(db: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(type(db._adapter.dialect), "false", property(lambda self: "T0"))
-    fallback = object()
-    assert parsing._boolean_converter(db._adapter, t.cast(t.Any, fallback)) is fallback
+def test_a_dialect_whose_false_looks_true_uses_pydals_parser() -> None:
+    adapter = t.cast(t.Any, SimpleNamespace(dialect=SimpleNamespace(true="T1", false="T0")))
+    fallback = t.cast(t.Any, object())
+    assert parsing._boolean_converter(adapter, fallback) is fallback
 
 
 def test_a_replaced_integer_parser_is_used_for_bigint(db: t.Any) -> None:
-    registry = db._adapter.parser.registered
-    original = registry["integer"]
-    registry["integer"] = lambda value, field_type=None: "own"
-    try:
-        unchanged, _ = parsing._conversion(db._adapter, "bigint", "bigint")
-        assert int not in unchanged
-    finally:
-        registry["integer"] = original
+    db._adapter.parser.registered["integer"] = lambda value, field_type=None: "own"
+    unchanged, _ = parsing._conversion(db._adapter, "bigint", "bigint")
+    assert int not in unchanged
 
 
 def test_no_ids_match_nothing(db: t.Any) -> None:
@@ -417,17 +387,6 @@ def test_no_composite_keys_match_nothing(tmp_path: Path) -> None:
         assert db(ids_query(keyed, [])).count() == 0
     finally:
         db.close()
-
-
-def test_a_custom_expand_renders_every_value(db: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter, table = db._adapter, db.reg_post
-    values = [(table.title, "x"), (table.author, 1)]
-    stock = _row_renderer(adapter)(values)
-    seen: list[t.Any] = []
-    expand = adapter.expand
-    monkeypatch.setattr(adapter, "expand", lambda value, field_type=None: seen.append(value) or expand(value, field_type))
-    assert _row_renderer(adapter)(values) == stock == "('x',1)"
-    assert seen == ["x", 1]
 
 
 def test_encode_with_an_encoder_class() -> None:
@@ -491,12 +450,33 @@ def test_bulk_insert_returns_rows_of_the_own_tenant_only(db: t.Any) -> None:
     assert [row.name for row in RegTenant.bulk_insert(rows)] == ["b"]
 
 
-@pytest.mark.parametrize("target", ["adapter", "representer"])
-def test_bulk_insert_uses_a_custom_represent(db: t.Any, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
-    owner = db._adapter if target == "adapter" else db._adapter.representer
-    represent = owner.represent
-    monkeypatch.setattr(owner, "represent", lambda value, kind: represent(f"X_{value}" if value == "a" else value, kind))
-    assert [post.title for post in RegPost.bulk_insert([{"title": "a", "author": 1}] * 2)] == ["X_a", "X_a"]
+class OwnRepresent(SQLite):
+    def represent(self, obj: t.Any, field_type: t.Any) -> t.Any:
+        return super().represent(f"X_{obj}" if obj == "a" else obj, field_type)
+
+
+class OwnInsert(SQLiteDialect):
+    def insert(self, table: t.Any, fields: t.Any, values: t.Any) -> t.Any:
+        return super().insert(table, fields, values.replace("'a'", "'X_a'"))
+
+
+class OwnRepresenter(SQLiteRepresenter):
+    def represent(self, value: t.Any, field_type: t.Any) -> t.Any:
+        return super().represent(f"X_{value}" if value == "a" else value, field_type)
+
+
+@pytest.mark.parametrize(
+    ("registry", "key", "custom"),
+    [(adapters, "sqlite", OwnRepresent), (representers, SQLite, OwnRepresenter), (dialects, SQLite, OwnInsert)],
+)
+def test_bulk_insert_uses_a_custom_represent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry: t.Any, key: t.Any, custom: t.Any
+) -> None:
+    monkeypatch.setitem(registry._registry_, key, custom)
+    db = make_db(f"sqlite://{tmp_path / 'represent.db'}", tmp_path, enable_typedal_caching=False)
+    db.define(RegAuthor)
+    assert [author.name for author in RegAuthor.bulk_insert([{"name": "a"}] * 2)] == ["X_a", "X_a"]
+    db.close()
 
 
 def test_a_field_made_readable_is_checked_for_pydantic(db: t.Any) -> None:
@@ -526,31 +506,56 @@ def test_pydantic_fields_are_collected_again_after_a_define(db: t.Any) -> None:
     assert RegSecret._pydantic_fields_cached() is not before
 
 
+set_items: list[str] = []
+
+
+class RegSetItem(TypedTable):
+    author: RegAuthor
+    posts = relationship(list["RegPost"], lambda item, post: post.author == item.author, join="left")
+
+    def __setitem__(self, key: str, value: t.Any) -> None:
+        set_items.append(key)
+        super().__setitem__(key, value)
+
+
 def test_a_model_with_its_own_setitem_sees_relationships(db: t.Any) -> None:
-    seen: list[str] = []
-
-    @db.define()
-    class RegSetItem(TypedTable):
-        author: RegAuthor
-
-        def __setitem__(self, key: str, value: t.Any) -> None:
-            seen.append(key)
-            super().__setitem__(key, value)
-
+    db.define(RegSetItem)
     RegSetItem.insert(author=1)
-    assert RegSetItem.join("author").first().author.name == "a"
-    assert "author" in seen
+    set_items.clear()
+    assert RegSetItem.join("author", "posts").first().author.name == "a"
+    assert set(set_items) == {"author", "posts"}
 
 
-@pytest.mark.parametrize("model", [TypedTable, RegPost])
-def test_hooks_replaced_later_are_used(db: t.Any, monkeypatch: pytest.MonkeyPatch, model: t.Any) -> None:
-    assert len(RegPost.collect()) == 6  # the first collection determines the model's hydration path
-    seen: list[str] = []
-    setup = TypedTable._setup_instance_methods
-    monkeypatch.setattr(model, "_setup_instance_methods", lambda self: seen.append("setup") or setup(self))
-    RegPost.where(RegPost.id <= 3).collect()
-    assert len(seen) == 3
-    monkeypatch.undo()
+class RegOwnNew(TypedTable):
+    name: str
 
-    monkeypatch.setattr(model, "from_row", lambda row: "replaced", raising=False)
-    assert RegPost.first() == "replaced"
+    def __new__(cls, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        instance = super().__new__(cls, *args, **kwargs)
+        instance.__dict__["made_by"] = "__new__"
+        return instance
+
+
+class RegOwnInit(TypedTable):
+    name: str
+
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+        self.__dict__["made_by"] = "__init__"
+
+
+class RegOwnFromRow(TypedTable):
+    name: str
+
+    @classmethod
+    def from_row(cls, row: t.Any) -> t.Any:
+        row.__dict__["made_by"] = "from_row"
+        return row
+
+
+@pytest.mark.parametrize("model", [RegOwnNew, RegOwnInit, RegOwnFromRow])
+def test_a_model_that_makes_its_own_instances(db: t.Any, model: t.Any) -> None:
+    db.define(model)
+    for name in "abc":
+        model.insert(name=name)
+    assert model.first().made_by in model.__dict__
+    if model is not RegOwnFromRow:  # which is only for a single row
+        assert [row.made_by for row in model.collect()] == [model.first().made_by] * 3

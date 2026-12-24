@@ -13,7 +13,7 @@ from pydal import Field
 from pydal.connection import ConnectionPool
 from pydal.helpers.classes import ExecutionHandler
 
-from src.typedal import TypeDAL, TypedTable, relationship
+from src.typedal import TypedTable, relationship
 from src.typedal.asynchronous import READ_ONLY_REFUSED, make_read_only, make_read_write, run_read_async
 
 from .compat_support import drop_all, make_db
@@ -59,26 +59,14 @@ async def rdb(dal_psql_uri: str, tmp_path: Path) -> t.AsyncIterator[t.Any]:
         drop_all(db)
 
 
-@pytest.fixture
-def threads(rdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """Record the thread name and SQL for every statement sent from this point on."""
-    seen: list[tuple[str, str]] = []
-    execute = type(rdb._adapter).execute
-
-    def spy(self: t.Any, *a: t.Any, **k: t.Any) -> t.Any:
-        seen.append((threading.current_thread().name, a[0]))
-        return execute(self, *a, **k)
-
-    monkeypatch.setattr(type(rdb._adapter), "execute", spy)
-    return seen
+def on_readers(statements: list[t.Any]) -> bool:
+    return bool(statements) and all(sql.thread.startswith(READER) for sql in statements)
 
 
-def on_readers(threads: list[tuple[str, str]]) -> bool:
-    return bool(threads) and all(name.startswith(READER) for name, _ in threads)
-
-
-def on_workers(threads: list[tuple[str, str]]) -> bool:
-    return bool(threads) and all(name.startswith(WORKER) and not name.startswith(READER) for name, _ in threads)
+def on_workers(statements: list[t.Any]) -> bool:
+    return bool(statements) and all(
+        sql.thread.startswith(WORKER) and not sql.thread.startswith(READER) for sql in statements
+    )
 
 
 # --- off unless asked for, and only where it can work ----------------------------------------------------------------
@@ -106,7 +94,7 @@ def test_read_workers_are_ignored_on_sqlite(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_plain_reads_run_on_read_workers(rdb: t.Any, threads: list[tuple[str, str]]) -> None:
+async def test_plain_reads_run_on_read_workers(rdb: t.Any, statements: list[t.Any]) -> None:
     builder = ReadOwner.where(ReadOwner.id > 0).orderby(ReadOwner.id)
 
     rows = await builder.collect_async()
@@ -119,23 +107,23 @@ async def test_plain_reads_run_on_read_workers(rdb: t.Any, threads: list[tuple[s
     joined = await ReadOwner.join("pets").orderby(ReadOwner.id).collect_async()
     assert [pet.name for pet in joined.first().pets] == ["pet 0"]  # type: ignore[union-attr]
 
-    assert on_readers(threads)
-    assert not any(sql.upper().startswith(("BEGIN", "COMMIT")) for _, sql in threads)
+    assert on_readers(statements)
+    assert not any(sql.upper().startswith(("BEGIN", "COMMIT")) for sql in statements)
 
 
 @pytest.mark.asyncio
-async def test_writes_and_everything_else_run_on_ordinary_workers(rdb: t.Any, threads: list[tuple[str, str]]) -> None:
+async def test_writes_and_everything_else_run_on_ordinary_workers(rdb: t.Any, statements: list[t.Any]) -> None:
     created = await ReadOwner.insert_async(name="new")
     await ReadOwner.where(id=created.id).update_async(name="renamed")
     page = await ReadOwner.where(ReadOwner.id > 0).paginate_async(limit=2)
     assert page.pagination["total_items"] == 4
     await ReadOwner.where(id=created.id).delete_async()
-    assert on_workers(threads)
+    assert on_workers(statements)
 
-    threads.clear()
+    statements.clear()
     # the delete commits before the read worker checks for the row
     assert await ReadOwner.where(id=created.id).count_async() == 0
-    assert on_readers(threads)
+    assert on_readers(statements)
 
 
 @pytest.mark.asyncio
@@ -143,7 +131,7 @@ async def test_writes_and_everything_else_run_on_ordinary_workers(rdb: t.Any, th
     "case", ["init", "after_collect", "before_collect", "execute hooks", "model", "handler", "session", "for_update"]
 )
 async def test_anything_that_may_run_application_code_goes_the_ordinary_way(
-    rdb: t.Any, threads: list[tuple[str, str]], case: str
+    rdb: t.Any, statements: list[t.Any], case: str
 ) -> None:
     builder = ReadOwner.where(ReadOwner.id > 0)
     seen: list[t.Any] = []
@@ -178,7 +166,7 @@ async def test_anything_that_may_run_application_code_goes_the_ordinary_way(
     else:
         await builder.select(for_update=True).collect_async()
 
-    assert on_workers(threads)
+    assert on_workers(statements)
 
 
 @pytest.mark.asyncio
@@ -242,20 +230,20 @@ def _as_reader(db: t.Any, call: t.Callable[[], t.Any]) -> t.Any:
 
 
 @pytest.mark.asyncio
-async def test_a_refused_statement_is_run_again_the_ordinary_way(rdb: t.Any, threads: list[tuple[str, str]]) -> None:
+async def test_a_refused_statement_is_run_again_the_ordinary_way(rdb: t.Any, statements: list[t.Any]) -> None:
     rdb.executesql("create sequence read_counter")
     rdb.commit()
-    threads.clear()
+    statements.clear()
     try:
         # this SELECT writes via nextval, which a read-only session rejects
         builder = ReadOwner.where(rdb.sql_expression("nextval('read_counter') > 0", output_type="boolean"))
         rows = await builder.collect_async()
         assert len(rows) == 3
 
-        selects = [(name, sql) for name, sql in threads if "nextval" in sql]
+        selects = [sql for sql in statements if "nextval" in sql]
         # the read worker rejects the statement, then a regular worker runs it
-        assert [name.startswith(READER) for name, _ in selects] == [True, False]
-        assert selects[0][1] == selects[1][1]
+        assert [sql.thread.startswith(READER) for sql in selects] == [True, False]
+        assert selects[0] == selects[1]
         # the rejected statement changed nothing. The successful statement advanced the sequence once per row.
         assert await rdb.executesql_async("select last_value from read_counter") == [(3,)]
     finally:
@@ -264,19 +252,19 @@ async def test_a_refused_statement_is_run_again_the_ordinary_way(rdb: t.Any, thr
 
 
 @pytest.mark.asyncio
-async def test_other_errors_are_raised_without_a_second_attempt(rdb: t.Any, threads: list[tuple[str, str]]) -> None:
+async def test_other_errors_are_raised_without_a_second_attempt(rdb: t.Any, statements: list[t.Any]) -> None:
     builder = ReadOwner.where(rdb.sql_expression("1 / (read_owner.id - read_owner.id) > 0", output_type="boolean"))
     with pytest.raises(psycopg2.Error) as failed:
         await builder.collect_async()
     assert failed.value.pgcode == "22012"  # division_by_zero
     # besides statements that set up a new connection
-    assert len([sql for _, sql in threads if "read_owner" in sql]) == 1
-    assert on_readers(threads)
+    assert len([sql for sql in statements if "read_owner" in sql]) == 1
+    assert on_readers(statements)
 
-    threads.clear()
+    statements.clear()
     # the read worker still handles queries after the error
     assert await ReadOwner.where(ReadOwner.id > 0).count_async() == 3
-    assert on_readers(threads)
+    assert on_readers(statements)
 
 
 @pytest.mark.asyncio
@@ -383,6 +371,7 @@ def test_pool_shutdown_closes_in_flight_workers_on_release(dal_psql_uri: str, tm
     started = threading.Event()
     proceed = threading.Event()
     try:
+
         def slow_job() -> str:
             started.set()
             proceed.wait(timeout=5)

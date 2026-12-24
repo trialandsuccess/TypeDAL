@@ -3,7 +3,6 @@
 import datetime as dt
 import decimal
 import typing as t
-from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -14,11 +13,10 @@ from pydal.objects import LazySet, Row, Rows
 from src.typedal import TypeDAL, TypedTable, relationship
 from src.typedal import parsing
 from src.typedal.fields import TextField
-from src.typedal.helpers import plain_rows
 from src.typedal.parsing import fast_parse, install_parse
-from src.typedal.pydal_compat import BaseAdapter, Parser, ParserMethodWrapper, SQLAdapter, SQLite
+from src.typedal.pydal_compat import BaseAdapter, SQLAdapter, SQLite, SQLiteParser
 
-from .compat_support import adapters, compat_uri, drop_all, make_db, norm
+from .compat_support import adapters, compat_uri, drop_all, for_type, make_db, parsers
 
 __all__ = ["compat_uri"]
 
@@ -166,36 +164,6 @@ def test_all_field_types(db: TypeDAL) -> None:
         ("out", ("decoded", None)),
         ("out", ("decoded", None)),
     ]
-
-
-def test_select_paths_use_fast_parse(db: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
-    define_everything(db)
-    planned: list[int] = []
-    plan = parsing._column_plan
-    monkeypatch.setattr(parsing, "_column_plan", lambda *a: planned.append(1) or plan(*a))
-    db(db.thing).select()
-    assert planned  # three rows of table fields use the per-column path
-    planned.clear()
-    db(db.thing.name == "full").select()
-    assert not planned  # one row uses pydal's own loop
-
-
-def test_small_results_skip_the_stock_check(db: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
-    define_everything(db)
-    expected = norm(db(db.thing.name == "full").select())
-    checked: list[int] = []
-    stock = parsing._stock
-    monkeypatch.setattr(parsing, "_stock", lambda adapter: checked.append(1) or stock(adapter))
-
-    assert norm(db(db.thing.name == "full").select()) == expected
-    assert not checked  # a single row (as in a select by id) goes straight to pydal's parse
-    db(db.thing).select()
-    assert checked  # enough rows to build a column plan
-
-    # the parser skips the upfront row count for keyword arguments and uses pydal's loop
-    fields = [db.thing.id, db.thing.name]
-    by_keyword = db._adapter.parse(rows=[(1, "a")], fields=fields, colnames=[str(f) for f in fields])
-    assert [r.name for r in by_keyword] == ["a"]
 
 
 def test_partial_and_joined_selects(db: TypeDAL) -> None:
@@ -455,144 +423,108 @@ def test_custom_row_class_keeps_pydals_loop(tmp_path: Path) -> None:
         db.close()
 
 
-def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
+class UpperParser(SQLiteParser):
+    """Converts every value itself."""
+
+    def parse(self, value: t.Any, field_itype: t.Any, field_type: t.Any) -> t.Any:
+        if field_type == "integer":
+            return -value
+        return value.upper() if field_type == "string" else super().parse(value, field_itype, field_type)
+
+
+class UpperStringParser(SQLiteParser):
+    """Adds a parser for one type."""
+
+    @for_type("string")
+    def _string(self, value: str) -> str:
+        return value.upper()
+
+
+class UpperValueAdapter(SQLite):
+    def parse_value(self, value: t.Any, field_itype: t.Any, field_type: t.Any, blob_decode: bool = True) -> t.Any:
+        value = super().parse_value(value, field_itype, field_type, blob_decode)
+        return value.upper() if field_type == "string" else value
+
+
+class UpperRowAdapter(SQLite):
+    def _parse(self, row: t.Any, *args: t.Any) -> t.Any:
+        return super()._parse([value.upper() if isinstance(value, str) else value for value in row], *args)
+
+
+class UpperRowsAdapter(SQLite):
+    def parse(self, rows: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        upper = [[value.upper() if isinstance(value, str) else value for value in row] for row in rows]
+        return super().parse(upper, *args, **kwargs)
+
+
+def test_a_parser_that_converts_every_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(parsers._registry_, SQLite, UpperParser)
+    db = make_db(f"sqlite://{tmp_path / 'parser.db'}", tmp_path, enable_typedal_caching=False)
+    db.define_table("item", Field("name"), Field("amount", "integer"))
+    for amount, name in enumerate("abcd"):
+        db.item.insert(name=name, amount=amount)
+    assert [(row.name, row.amount) for row in db(db.item).select()] == [("A", 0), ("B", -1), ("C", -2), ("D", -3)]
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("registry", "key", "custom"),
+    [
+        (parsers, SQLite, UpperStringParser),
+        (adapters, "sqlite", UpperValueAdapter),
+        (adapters, "sqlite", UpperRowAdapter),
+        (adapters, "sqlite", UpperRowsAdapter),
+    ],
+)
+def test_custom_parsers_and_adapters_are_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry: t.Any, key: t.Any, custom: t.Any
+) -> None:
+    monkeypatch.setitem(registry._registry_, key, custom)
+    db = make_db(f"sqlite://{tmp_path / 'custom.db'}", tmp_path, enable_typedal_caching=False)
     db.define_table("item", Field("name"))
-    for name in "abc":
+    for name in "abcd":
         db.item.insert(name=name)
-    adapter = db._adapter
-    cls = type(adapter)
-
-    def names() -> list[t.Any]:
-        return [r.name for r in db(db.item).select(orderby=db.item.id)]
-
-    with monkeypatch.context() as patch:  # an instance-level parse_value
-        parse_value = adapter.parse_value
-        patch.setattr(adapter, "parse_value", lambda value, *a: parse_value(value, *a) * 2)
-        assert names() == ["aa", "bb", "cc"]
-        assert [r.id for r in db(db.item).select(orderby=db.item.id)] == [2, 4, 6]  # id has a registered parser
-    with monkeypatch.context() as patch:  # an instance-level _parse
-        _parse_row = adapter._parse
-        patch.setattr(adapter, "_parse", lambda *a: Row(_parse_row(*a), seen=True))
-        assert [r.seen for r in db(db.item).select()] == [True] * 3
-    with monkeypatch.context() as patch:  # the class's _parse, patched later
-        _parse = cls._parse
-        patch.setattr(cls, "_parse", lambda self, *a: Row(_parse(self, *a), seen=True))
-        assert [r.seen for r in db(db.item).select()] == [True] * 3
-    with monkeypatch.context() as patch:  # the class's parse, patched later
-        parse = cls.parse
-        patch.setattr(cls, "parse", lambda self, rows, *a, **kw: parse(self, list(reversed(rows)), *a, **kw))
-        assert names() == ["c", "b", "a"]
-        assert not plain_rows(db(db.item))
-    with monkeypatch.context() as patch:  # a parse override on this parser instance
-        patch.setattr(adapter.parser, "parse", lambda value, _fit, _ft: f"<{value}>")
-        assert names() == ["<a>", "<b>", "<c>"]
-    with monkeypatch.context() as patch:  # a parser class with its own dispatch
-        patch.setattr(
-            type(adapter.parser), "parse", lambda _self, value, _fit, ft: value.upper() if ft == "string" else value
-        )
-        assert names() == ["A", "B", "C"]
-    with monkeypatch.context() as patch:  # a custom parser unrelated to pydal's parser class
-        patch.setattr(
-            adapter, "parser", type("OwnParser", (), {"parse": lambda _self, value, _fit, _ft: f"[{value}]"})()
-        )
-        assert names() == ["[a]", "[b]", "[c]"]
-    with monkeypatch.context() as patch:  # pydal's own Parser.parse, patched later
-        base_parse = Parser.parse
-        patch.setattr(Parser, "parse", lambda self, value, fit, ft: f"({base_parse(self, value, fit, ft)})")
-        assert names() == ["(a)", "(b)", "(c)"]
-    with monkeypatch.context() as patch:  # pydal's default converter, patched later
-        patch.setattr(Parser, "_default", lambda _self, value, _ft: f"default:{value}")
-        patch.setattr(db.item.name, "_itype", "not_looked_up_yet")
-        assert names() == ["default:a", "default:b", "default:c"]
-        assert_same_parse(db, db(db.item).select())
-    with monkeypatch.context() as patch:  # the wrapper around registered converters, patched later
-        call = ParserMethodWrapper._call
-        patch.setattr(ParserMethodWrapper, "_call", lambda self, value, ft: call(self, value, ft) * 2)
-        patch.setitem(adapter.parser.registered, "wrapped_later", ParserMethodWrapper(adapter.parser, lambda _p, v: v))
-        # this parser entry uses a wrapper created after the patch
-        patch.setattr(db.item.name, "_itype", "wrapped_later")
-        assert names() == ["aa", "bb", "cc"]
-    with monkeypatch.context() as patch:  # a later parse override called with keyword arguments, as in pydal
-        parse = cls.parse
-
-        def keyword_parse(
-            self: t.Any,
-            rows: t.Any,
-            fields: t.Any,
-            colnames: t.Any,
-            *,
-            blob_decode: bool = True,
-            cacheable: bool = False,
-        ) -> t.Any:
-            return parse(self, rows, fields, colnames, blob_decode=blob_decode, cacheable=cacheable)
-
-        patch.setattr(cls, "parse", keyword_parse)
-        assert names() == ["a", "b", "c"]
-    with monkeypatch.context() as patch:  # a later parse override uses a classmethod bound to the class, as in pydal
-        stock_parse = cls.parse
-
-        @classmethod  # type: ignore[misc]
-        def class_parse(klass: type, rows: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
-            assert klass is cls
-            return stock_parse(adapter, list(reversed(rows)), *args, **kwargs)
-
-        patch.setattr(cls, "parse", class_parse)
-        assert names() == ["c", "b", "a"]
-
-    class CallableParse:
-        def __call__(self, rows: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
-            return SQLAdapter.parse(adapter, rows[:1], *args, **kwargs)
-
-    with monkeypatch.context() as patch:  # a later parse override uses a plain callable object with no binding
-        patch.setattr(cls, "parse", CallableParse())
-        assert names() == ["a"]
-
-    class OwnDispatch(Parser):
-        def __init__(self) -> None:  # no `registered` at all
-            pass
-
-        def parse(self, value: t.Any, _fit: t.Any, ft: t.Any) -> t.Any:
-            return value.upper() if ft == "string" else value
-
-    with monkeypatch.context() as patch:  # a Parser subclass with its own dispatch and no registry
-        patch.setattr(adapter, "parser", OwnDispatch())
-        assert names() == ["A", "B", "C"]
-    with monkeypatch.context() as patch:  # a registry with its own lookup
-        uppercase = lambda value, _ft: value.upper()  # noqa: E731
-
-        class Registry(defaultdict):  # type: ignore[type-arg]
-            def __getitem__(self, key: str) -> t.Any:
-                return uppercase if key == "string" else super().__getitem__(key)
-
-        registry = Registry(lambda: adapter.parser._default, adapter.parser.registered)
-        registry["string"] = adapter.parser._default
-        patch.setattr(adapter.parser, "registered", registry)
-        assert names() == ["A", "B", "C"]
-    assert names() == ["a", "b", "c"]
-    assert plain_rows(db(db.item))  # the plain-row check treats TypeDAL's parser as stock pydal
+    assert [row.name for row in db(db.item).select()] == ["A", "B", "C", "D"]
+    assert [row.name for row in db(db.item.id == 1).select()] == ["A"]
+    db.close()
 
 
-def test_install_leaves_custom_adapters_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class CustomParsing(SQLite):
-        def parse_value(self, value: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
-            return super().parse_value(value, *args, **kwargs)
+class OwnSetup(SQLite):
+    """Prepares its own methods when it is made."""
 
-    with monkeypatch.context() as patch:
-        patch.setitem(adapters._registry_, "sqlite", CustomParsing)
-        db = make_db(f"sqlite://{tmp_path / 'custom.db'}", tmp_path, enable_typedal_caching=False)
-        try:
-            assert "parse" not in vars(db._adapter)
-        finally:
-            db.close()
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+        super().__init__(*args, **kwargs)
+        parse_value = self.parse_value
+        self.parse_value = lambda value, itype, *a: -value if itype == "integer" else parse_value(value, itype, *a)
 
-    db = make_db(f"sqlite://{tmp_path / 'plain.db'}", tmp_path, enable_typedal_caching=False)
-    try:
-        installed = db._adapter.parse
-        install_parse(db._adapter)  # a second call keeps the parser installed by the first
-        assert db._adapter.parse is installed
-        del db._adapter.parse
-        install_parse(object.__new__(BaseAdapter))  # installation only applies to SQL adapters
-        assert db._adapter.parse.__func__ is BaseAdapter.parse
-        assert isinstance(db._adapter.parser, Parser)
-    finally:
-        db.close()
+
+class DelegatingParser:
+    """Not a pydal Parser, but forwards to one."""
+
+    def __init__(self, adapter: t.Any) -> None:
+        self.inner = SQLiteParser(adapter)
+
+    def parse(self, value: t.Any, field_itype: t.Any, field_type: t.Any) -> t.Any:
+        value = self.inner.parse(value, field_itype, field_type)
+        return -value if field_type == "integer" else value
+
+
+@pytest.mark.parametrize(
+    ("registry", "key", "custom"), [(adapters, "sqlite", OwnSetup), (parsers, SQLite, DelegatingParser)]
+)
+def test_customisations_without_overridden_methods(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registry: t.Any, key: t.Any, custom: t.Any
+) -> None:
+    monkeypatch.setitem(registry._registry_, key, custom)
+    db = make_db(f"sqlite://{tmp_path / 'setup.db'}", tmp_path, enable_typedal_caching=False)
+    db.define_table("item", Field("amount", "integer"))
+    for amount in range(4):
+        db.item.insert(amount=amount)
+    assert [row.amount for row in db(db.item).select()] == [0, -1, -2, -3]
+    db.close()
+
+
+def test_only_sql_adapters_get_the_parser() -> None:
+    adapter = object.__new__(BaseAdapter)
+    install_parse(adapter)
+    assert adapter.parse.__func__ is BaseAdapter.parse

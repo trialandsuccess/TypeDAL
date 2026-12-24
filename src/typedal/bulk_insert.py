@@ -13,7 +13,7 @@ from pydal.objects import Table as PydalTable
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
 from .fields import NativePointField, NativeTimestampField, NativeUUIDField
-from .pydal_compat import DebugHandler, Representer, SQLAdapter, binds_values, is_pydal_adapter
+from .pydal_compat import DebugHandler, SQLAdapter, binds_values, from_pydal
 from .types import Reference, Rows, Table
 from .updates import parse_returned
 
@@ -21,9 +21,6 @@ from .updates import parse_returned
 BATCH_SIZE = 500
 # byte limit per INSERT statement when the backend doesn't report its own limit
 MAX_SQL_BYTES = 1 << 20
-
-# adapter methods used for inserts. Any instance-level override of these methods is custom.
-_INSERT_PATH = ("insert", "bulk_insert", "_insert", "execute", "expand", "fetchall")
 
 
 # encoders for TypeDAL's own types only inspect the value. Other encoders may do anything once per inserted row.
@@ -39,13 +36,10 @@ def _can_batch(table: Table) -> bool:
     """Check whether a multi-row INSERT gives the same result as pydal's Table.bulk_insert for this table."""
     db = table._db
     adapter = db._adapter
-    cls = type(adapter)
     return (
         bool(getattr(adapter.dialect, "update_returning_supported", False))  # RETURNING (TypeDAL's update extension)
-        and is_pydal_adapter(cls)
-        and cls.insert is SQLAdapter.insert
-        and cls.bulk_insert is SQLAdapter.bulk_insert
-        and not any(name in vars(adapter) and name != "expand" for name in _INSERT_PATH)
+        and from_pydal(type(adapter))
+        and from_pydal(type(adapter.dialect))
         and type(table).bulk_insert is PydalTable.bulk_insert  # a table_class may override bulk_insert
         and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
         and not _autocommit(adapter.connection)
@@ -181,19 +175,6 @@ _FLOAT_TYPES = frozenset(("double", "float"))
 _STR_TYPES = frozenset(("string", "text"))
 
 
-def _custom_represent(adapter: SQLAdapter) -> bool:
-    """Check whether an application changed how this adapter turns values into SQL."""
-    representer = adapter.representer
-    return (
-        type(adapter).represent is not SQLAdapter.represent
-        or "represent" in vars(adapter)
-        or type(representer).represent is not Representer.represent
-        or not type(representer).__module__.startswith("pydal.")
-        # TypeDAL's represent wrapper only handles decimals
-        or vars(representer).get("represent") is not vars(representer).get("_typedal_decimal_guard")
-    )
-
-
 def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
     """Return a function that renders a row as `(value,value,...)` and can format common scalars directly."""
     expand = adapter.expand
@@ -201,8 +182,8 @@ def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
     def render(row_values: t.Any) -> str:
         return "(" + ",".join(expand(value, field.type) for field, value in row_values) + ")"
 
-    if getattr(expand, "__func__", None) is not SQLAdapter._expand or _custom_represent(adapter):
-        return render  # custom code sees every value
+    if not from_pydal(type(adapter.representer)):
+        return render  # an application's own representer sees every value
 
     # if the test fails, the driver uses different string escaping
     plain_strings = expand("a'b\\c", "string") == "'a''b\\c'"
@@ -260,7 +241,8 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
             rendered = render(row_values)
             size = (len(rendered) if rendered.isascii() else len(rendered.encode())) + 1
             if pydal_binds and _needs_binding(row_values, rendered):
-                size = max_bytes + 1  # treat the row as too large so pydal inserts it alone with parameters
+                # treat the row as too large so pydal inserts it alone with parameters
+                size = max_bytes + 1  # pragma: no cover - only on newer PyDAL
         except Exception:
             if batch:
                 yield prefix + ",".join(batch) + suffix, None
@@ -341,8 +323,7 @@ def bulk_insert_rows(
             ids.append(adapter.insert(table, single_row))
 
     _run_after_insert_hooks(table, data, ids)
-    # (a hook may have been added during insertion, e.g. by an execution handler)
-    if want_rows and _only_cache_hooks(table) and len(returned) == len(ids):
+    if want_rows and len(returned) == len(ids):
         if adapter.dbengine == "sqlite":
             returned.sort(key=lambda row: row[id_index])  # match the order in which SQLite selects the rows
         return parse_returned(adapter, table, returned)

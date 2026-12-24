@@ -452,7 +452,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         target_model = into or model
         if (
             init is None
-            and cls._get_id is _STOCK_GET_ID
+            and cls._get_id is TypedRows._get_id
             and stock_hydration(target_model)
             and type(rows) is Rows
             and rows.compact
@@ -623,7 +623,5 @@ class TypedSet(Set):  # pragma: no cover
         rows = super().select(*fields, **attributes)
         return t.cast(TypedRows[T_MetaInstance], rows)
 
-
-_STOCK_GET_ID = TypedRows._get_id
 
 # note: these imports exist at the bottom of this file to prevent circular import issues:
