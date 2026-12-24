@@ -38,6 +38,10 @@ class UpdateAdapter(t.Protocol):
         """Update the matching rows and return the rowcount and their primary keys."""
         ...
 
+    def delete_with_ids(self, rows: UpdateSet, table: Table) -> list[PrimaryKey]:
+        """Delete the matching rows and return their primary keys."""
+        ...
+
 
 def key_fields(table: Table) -> list[Field]:
     """The primary key columns: `id` for normal tables, `primarykey=[...]` for keyed tables."""
@@ -68,7 +72,10 @@ def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
         return fields[0].belongs(ids)
     # composite keys (more than one key field) are always tuples, see key_value
     matches = [match_fields(zip(fields, t.cast("tuple[UpsertKeyValue, ...]", key), strict=True)) for key in ids]
-    return functools.reduce(operator.or_, matches)
+    # combine in pairs: a chain of ORs would be nested as deep as there are ids, and hit the recursion limit
+    while len(matches) > 1:
+        matches = [functools.reduce(operator.or_, matches[index : index + 2]) for index in range(0, len(matches), 2)]
+    return matches[0]
 
 
 def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
@@ -171,6 +178,17 @@ class UpdateSet(Set):
     def update_naive(self, **fields: t.Any) -> int:
         """Update the matching rows without running any hooks and return the rowcount."""
         return self._write(*self._update_row(fields), run_callbacks=False).count
+
+    def delete_ids(self) -> list[PrimaryKey]:
+        """Delete the matching rows, running hooks, and return the primary keys of the deleted rows."""
+        table = self.db._adapter.get_table(self.query)
+        if any(hook(self) for hook in table._before_delete):
+            return []
+        ids = t.cast("UpdateAdapter", self.db._adapter).delete_with_ids(self, table)
+        if ids:
+            for hook in table._after_delete:
+                hook(self)
+        return ids
 
 
 class RawSet(UpdateSet):

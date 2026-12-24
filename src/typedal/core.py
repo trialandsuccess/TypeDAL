@@ -501,15 +501,41 @@ class TypeDAL(_TypeDALBase):
                     if hasattr(field, "requires"):  # pragma: no branch - defensive cleanup
                         field.requires = []
 
+    def _savepoint(self) -> str | None:
+        """Start a savepoint when there may be uncommitted work, or return None if that isn't possible or needed."""
+        adapter = self._adapter
+        name = "typedal_try_define"
+        # on SQLite, a savepoint outside a transaction would start one
+        supported = adapter.dbengine in ("postgres", "mysql") or getattr(adapter.connection, "in_transaction", False)
+        if not supported or getattr(adapter.connection, "autocommit", False) is True:
+            return None
+        try:
+            adapter.execute(f"SAVEPOINT {name}")
+        except Exception:
+            # the transaction has already failed, so it can only be rolled back
+            return None
+        return name
+
+    def _rollback_to(self, savepoint: str | None) -> None:
+        if savepoint:
+            try:
+                self._adapter.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                return
+            except Exception:  # noqa: S110
+                # a commit removed the savepoint (and saved the caller's writes); MySQL commits on DDL
+                pass
+        self.rollback()
+
     def try_define[T: t.Any](self, model: t.Type[T], verbose: bool = False) -> t.Type[T]:
         """
         Try to define a model with migrate or fall back to fake migrate.
         """
+        savepoint = self._savepoint()
         try:
             return type(self).define(self, model, migrate=self._migrate)
         except Exception as e:
-            # clean up:
-            self.rollback()
+            # clean up, but keep what the caller wrote before this:
+            self._rollback_to(savepoint)
             # check instance attributes only so a matching class method is not passed to delattr
             if (tablename := type(self).to_snake(model.__name__)) and tablename in vars(self):  # pragma: no branch
                 delattr(self, tablename)

@@ -304,10 +304,12 @@ def _remove_cache(db: "TypeDAL", s: Set, tablename: str) -> None:
     """
     Used as the table._before_delete for every TypeDAL table (on by default).
     """
+    # lock the rows on MySQL and MariaDB: after a plain select, MariaDB refuses to delete a row that has changed since
+    lock = db._adapter.dbengine == "mysql"
     if plain_rows(s):
-        indeces = t.cast(list[int], s.select("id", processor=first_column))
+        indeces = t.cast(list[int], s.select("id", processor=first_column, for_update=lock))
     else:
-        indeces = s.select("id").column("id")
+        indeces = s.select("id", for_update=lock).column("id")
     if has_cache_dependencies(db, tablename):
         _remove_cache_entries(db, indeces, tablename)
 

@@ -4,6 +4,8 @@ Instance-local extensions TypeDAL installs on each database's PyDAL adapter.
 They patch only that adapter and its dialect, never PyDAL's global registrations.
 """
 
+import datetime as dt
+import enum
 import functools
 import typing as t
 from decimal import Decimal, InvalidOperation
@@ -30,26 +32,69 @@ def _coerce_decimal(value: object) -> object:
     return number
 
 
-def install_decimal_guard(adapter: BaseAdapter) -> None:
-    """
-    Coerce values for decimal fields before PyDAL renders them into SQL.
+# PyDAL adds this character around `list:string` items that start or end with "|", and strips it when reading.
+_UNIT_SEPARATOR = "\x1f"
 
-    PyDAL's `decimal` representer inlines `str(value)` unquoted, so a string value for a decimal field (from request
-    data, for example) ends up in the statement verbatim. Integer and double fields don't have this problem because
-    their representers go through int() and float(). Patched on this adapter's representer only.
+
+def _separate(item: str, edges: tuple[str, ...]) -> str:
+    before = _UNIT_SEPARATOR if item.startswith(edges) else ""
+    after = _UNIT_SEPARATOR if item.endswith(edges) else ""
+    return f"{before}{item}{after}"
+
+
+def _bar_encoded(adapter: BaseAdapter) -> bool:
+    """Return True when `adapter` stores lists as "|a|b|" rather than as native arrays."""
+    return "||" in str(adapter.representer.represent(["a|b"], "list:string"))
+
+
+def _enum_value(value: object) -> object:
+    return value.value if isinstance(value, enum.Enum) else value
+
+
+def _normalize(value: object, field_type: str) -> object:
+    """Convert a Python value to what a field of `field_type` should store or be compared with."""
+    if field_type.startswith("decimal"):
+        return _coerce_decimal(_enum_value(value))
+    if field_type.startswith("list:") and isinstance(value, (list, tuple, set, frozenset)):
+        return [_enum_value(item) for item in value]
+    if field_type == "time" and isinstance(value, dt.time):
+        # PyDAL cuts off the fraction on insert, but not in defaults and queries
+        return value.replace(microsecond=0)
+    return _enum_value(value)
+
+
+def install_value_guard(adapter: BaseAdapter) -> None:
+    """
+    Normalize values before PyDAL renders them into SQL.
+
+    Enum members become their value; PyDAL would store `str(member)`, which is "Status.DRAFT" for most enums.
+
+    Decimals are validated: PyDAL's `decimal` representer inlines `str(value)` unquoted, so a string value for a
+    decimal field (from request data, for example) ends up in the statement verbatim. Integer and double fields don't
+    have this problem because their representers go through int() and float().
+
+    Patched on this adapter's representer only.
     """
     representer = getattr(adapter, "representer", None)
-    if representer is None or getattr(representer, "_typedal_decimal_guard", None):
+    if representer is None or getattr(representer, "_typedal_value_guard", None):
         return
     represent = representer.represent
 
     def guarded(value: object, field_type: object) -> object:
-        if isinstance(field_type, str) and field_type.startswith("decimal"):
-            value = _coerce_decimal(value)
+        if isinstance(field_type, str):
+            value = _normalize(value, field_type)
+            if (
+                field_type == "list:string"
+                and isinstance(value, list)
+                and any(isinstance(item, str) and _UNIT_SEPARATOR in (item[:1], item[-1:]) for item in value)
+                and _bar_encoded(adapter)
+            ):
+                # double a separator that is part of the item, because reading strips one
+                value = [_separate(item, (_UNIT_SEPARATOR,)) if isinstance(item, str) else item for item in value]
         return represent(value, field_type)
 
     representer.represent = guarded
-    representer._typedal_decimal_guard = guarded
+    representer._typedal_value_guard = guarded
     _install_bind_guard(adapter)
 
 
@@ -76,6 +121,7 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
         adapt_for_bind = compiler._adapt_for_bind
 
         def guarded(value: object, field_type: str) -> object:
+            value = _normalize(value, field_type)
             convert = _NUMERIC_CONVERSIONS.get(field_type)
             if convert is None and not field_type.startswith("decimal"):
                 return adapt_for_bind(value, field_type)
@@ -83,9 +129,35 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
             if value == "":
                 return None
             # bind a validated decimal as text, like the representer inlines it (sqlite3 can't bind a Decimal):
-            return convert(value) if convert else str(_coerce_decimal(value))
+            return convert(value) if convert else str(value)
 
         compiler._adapt_for_bind = guarded
+
+
+def install_contains_guard(adapter: SQLAdapter) -> None:
+    """Make `contains()` search for enum values and list items in the form they are stored in."""
+    dialect = adapter.dialect
+    contains = dialect.contains
+
+    @functools.wraps(contains)
+    def guarded(first: t.Any, second: t.Any, *args: t.Any, **kwargs: t.Any) -> str:
+        second = _enum_value(second)
+        if (
+            first.type == "list:string"
+            and isinstance(second, str)
+            and second.strip("|" + _UNIT_SEPARATOR) != second
+            and _bar_encoded(adapter)
+        ):
+            second = _separate(second, ("|", _UNIT_SEPARATOR))
+        return t.cast(str, contains(first, second, *args, **kwargs))
+
+    setattr(dialect, "contains", guarded)
+
+
+def install_empty_insert(adapter: SQLAdapter) -> None:
+    """Use MySQL's own syntax for an INSERT without values; it doesn't support `DEFAULT VALUES`."""
+    if adapter.dbengine == "mysql":
+        setattr(adapter.dialect, "insert_empty", "INSERT INTO {}() VALUES ();".format)
 
 
 def install_json_guard(adapter: SQLAdapter) -> None:
@@ -133,8 +205,10 @@ def install_raw_condition_guard(adapter: BaseAdapter) -> None:
 
 def install_extensions(adapter: BaseAdapter) -> None:
     """Install TypeDAL's query guards, write helpers, and fast row parser on `adapter`."""
-    install_decimal_guard(adapter)
+    install_value_guard(adapter)
     if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
+        install_contains_guard(adapter)
+        install_empty_insert(adapter)
         install_json_guard(adapter)
         install_join_filter_guard(adapter)
     install_raw_condition_guard(adapter)

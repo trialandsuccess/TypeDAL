@@ -35,7 +35,6 @@ from .helpers import (
     as_lambda,
     filter_out,
     first_column,
-    plain_rows,
     prepare_select,
     throw,
 )
@@ -1020,17 +1019,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         require_permission(self._permissions, "delete")
         db = self._get_db()
-        query = self._mutation_query()
-        selection = db(query)
-        if plain_rows(selection):
-            removed_ids = t.cast(list[int], selection.select("id", processor=first_column))
-        else:
-            removed_ids = [_.id for _ in selection.select("id")]
-        if db(query).delete():
-            # success!
-            return removed_ids
-
-        return []
+        rows = t.cast(UpdateSet, db(self._mutation_query()))
+        return t.cast(list[int], rows.delete_ids())
 
     def _delete(self) -> str:
         db = self._get_db()

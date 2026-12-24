@@ -81,6 +81,18 @@ Important constraints and behavior:
   Mixed enums (for example `str` + `int` in one enum class) raise `TypeError` when defining the table.
 - Reading rows with invalid enum values in the database does not crash. Those values are returned as
   `typedal.enum_helpers.InvalidEnumValue`, where `.value` is `None`.
+- Members are stored as their `.value`, for every kind of enum.
+
+Up to version 7.0.0, writing a member of a plain `enum.Enum` or a `(str, enum.Enum)` class stored its name, such as
+`"Status.DRAFT"`, instead of its value. `StrEnum`, `IntEnum` and writes that already passed `.value` weren't affected.
+Rows stored like that still read back as `InvalidEnumValue`, and queries for the member don't find them. Convert them
+once, for each enum column:
+
+```python
+for member in Status:
+    Article.where(Article.status == f"Status.{member.name}").update(status=member)
+db.commit()
+```
 
 ### Making a field required/optional
 
