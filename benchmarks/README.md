@@ -31,31 +31,31 @@ are always `1..n`.
 
 ## Variants
 
-| variant | what runs |
-|---|---|
-| `pydal` | a separate plain `pydal.DAL` instance with its own database: the reference baseline |
-| `mixed` | the TypeDAL instance used with pydal syntax (`db.bench_post`, `db(query).select()`), or a TypeDAL query builder fed a pydal query |
-| `typedal` | the TypeDAL model API (`Post.where(...).collect()`, `Post.insert(...)`, ...) |
-| `typedal_execute` | TypeDAL's query builder returning raw pydal rows (`.execute()`): query building without hydration |
+| variant           | what runs                                                                                                                         |
+|-------------------|-----------------------------------------------------------------------------------------------------------------------------------|
+| `pydal`           | a separate plain `pydal.DAL` instance with its own database: the reference baseline                                               |
+| `mixed`           | the TypeDAL instance used with pydal syntax (`db.bench_post`, `db(query).select()`), or a TypeDAL query builder fed a pydal query |
+| `typedal`         | the TypeDAL model API (`Post.where(...).collect()`, `Post.insert(...)`, ...)                                                      |
+| `typedal_execute` | TypeDAL's query builder returning raw pydal rows (`.execute()`): query building without hydration                                 |
 
 ## Cases
 
-| case | op | timed operation | sizes |
-|---|---|---|---|
-| `select_full` | read | all N rows, all columns | all |
-| `select_columns` | read | all N rows, 3 columns | all |
-| `select_filtered` | read | table of 2N rows, `published == True` returns N | all |
-| `select_by_id` | read | N primary-key lookups (`db.t(id)` / `Model(id)`) | per-row cap |
-| `join_many_to_one` | join | N posts with their author (left join) | all |
-| `join_one_to_many` | join | N/10 authors with their N posts (left join, grouped by TypeDAL) | all |
-| `hydrate` | hydrate | `TypedRows.from_rows` over N pre-fetched rows (no query) | all |
-| `insert_bulk` | insert | one `bulk_insert` of N rows + commit (pydal loops per row on these backends) | per-row cap |
-| `insert_loop` | insert | N × `insert()` + commit | per-row cap |
-| `insert_validated` | insert | N × `validate_and_insert()` with default validators + commit | per-row cap |
-| `update_query` | update | table of 2N, one `UPDATE views = views + 1 WHERE published` hitting N + commit | all |
-| `update_records` | update | `update_record()` on N fetched rows/instances + commit | per-row cap |
-| `delete_query` | delete | table of 2N, one `DELETE WHERE published` removing N + commit | all |
-| `connect_and_define` | schema | cold path: new DB instance on the existing database + define both tables | 1 |
+| case                 | op      | timed operation                                                                | sizes       |
+|----------------------|---------|--------------------------------------------------------------------------------|-------------|
+| `select_full`        | read    | all N rows, all columns                                                        | all         |
+| `select_columns`     | read    | all N rows, 3 columns                                                          | all         |
+| `select_filtered`    | read    | table of 2N rows, `published == True` returns N                                | all         |
+| `select_by_id`       | read    | N primary-key lookups (`db.t(id)` / `Model(id)`)                               | per-row cap |
+| `join_many_to_one`   | join    | N posts with their author (left join)                                          | all         |
+| `join_one_to_many`   | join    | N/10 authors with their N posts (left join, grouped by TypeDAL)                | all         |
+| `hydrate`            | hydrate | `TypedRows.from_rows` over N pre-fetched rows (no query)                       | all         |
+| `insert_bulk`        | insert  | one `bulk_insert` of N rows + commit (pydal loops per row on these backends)   | per-row cap |
+| `insert_loop`        | insert  | N × `insert()` + commit                                                        | per-row cap |
+| `insert_validated`   | insert  | N × `validate_and_insert()` with default validators + commit                   | per-row cap |
+| `update_query`       | update  | table of 2N, one `UPDATE views = views + 1 WHERE published` hitting N + commit | all         |
+| `update_records`     | update  | `update_record()` on N fetched rows/instances + commit                         | per-row cap |
+| `delete_query`       | delete  | table of 2N, one `DELETE WHERE published` removing N + commit                  | all         |
+| `connect_and_define` | schema  | cold path: new DB instance on the existing database + define both tables       | 1           |
 
 The `full` profile uses sizes of 1, 10, 100, 1k and 10k. The `large` profile adds 100k and requires several GB of free
 memory. Only cases with per-row caps skip 100k. Per-row cases run one statement per row and stop at 10k on SQLite and 1k

@@ -110,12 +110,12 @@ Permissions are currently available for:
 TypeDAL allows operations by default. If you deny an operation, attempting it raises a `PermissionError`.
 You can use permissions to make a table read-only or prevent reads entirely.
 
-| Operation | Required permissions |
-|---|---|
-| Join the table from another model or use it in a filter or subquery | `read` |
-| `bulk_insert()` | `insert` and `read` |
-| `truncate()` | `delete` |
-| `import_from_csv_file()` | `insert`, `update` for existing rows, and `delete` with `restore=True` |
+| Operation                                                           | Required permissions                                                   |
+|---------------------------------------------------------------------|------------------------------------------------------------------------|
+| Join the table from another model or use it in a filter or subquery | `read`                                                                 |
+| `bulk_insert()`                                                     | `insert` and `read`                                                    |
+| `truncate()`                                                        | `delete`                                                               |
+| `import_from_csv_file()`                                            | `insert`, `update` for existing rows, and `delete` with `restore=True` |
 
 PyDAL-style access such as `db.article` and `db(query)` doesn't check permissions.
 
