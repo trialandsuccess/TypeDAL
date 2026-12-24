@@ -159,6 +159,9 @@ row, errors = User.validate_and_update_or_insert(User.email == "a@example.com", 
 Behavior notes:
 
 - `update_or_insert(...)` returns the resulting instance.
+
+> **BREAKING after 6.1.4:** a column called `key` is an ordinary column in `Model(key=...)`, `update_or_insert(key=...)`,
+> `update_or_insert({"key": ...})` and `validate_and_update({"key": ...})`. Its value used to be taken for the row id.
 - `validate_and_*` methods return `(instance_or_none, errors_or_none)`.
 
 ## Reordering table fields

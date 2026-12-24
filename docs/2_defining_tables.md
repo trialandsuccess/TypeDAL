@@ -110,6 +110,15 @@ Permissions are currently available for:
 Any permission you do not specify is treated as allowed by default.
 Use this when a table should exist in the schema but should not be writable, or when you want to prevent reads from a given model entirely.
 
+### One model on several databases
+
+A model class belongs to the database that defined it last. Of an earlier database, the table (`db1.person`), queries
+(`db1(...)`) and `update_record()` and `delete_record()` of rows keep working on that database. Other things a row does via
+its model, such as loading a relationship or `render()`, use the last database.
+
+> **BREAKING after 6.1.4:** `db1.person.insert()` and other writes through the table of an earlier database now go to `db1`.
+> They used to go to the database that defined the model last.
+
 # Hooks
 
 Some logic can be added when data is added/edited/deleted from the database.

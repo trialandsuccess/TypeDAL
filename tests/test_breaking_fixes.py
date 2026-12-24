@@ -1,7 +1,11 @@
 """Fixes that existing code can notice; the docs mark each of them as BREAKING."""
 
+import asyncio
+import sys
+import threading
 import typing as t
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -138,3 +142,206 @@ def test_writes_refuse_grouped_builders(docs: t.Any) -> None:
         with pytest.raises(ValueError, match="can't be combined with groupby and having"):
             write()
     assert docs.count() == 4
+
+
+# --- a column called key ---
+
+
+def test_a_column_called_key(dal_sqlite: TypeDAL) -> None:
+    @dal_sqlite.define()
+    class KeySetting(TypedTable):
+        key: str
+        value: str
+
+    KeySetting.insert(key="2024", value="a")
+    KeySetting.insert(key="theme", value="dark")
+    KeySetting.insert(key="1", value="b")
+
+    assert KeySetting(key="1").id == 3
+    assert KeySetting(key="1", value="b").id == 3
+    assert KeySetting(key="1", value="x") is None
+    assert KeySetting(key="theme").value == "dark"
+    assert KeySetting(1).key == "2024"
+    KeySetting.insert(key="twice", value="x")
+    KeySetting.insert(key="twice", value="y")
+    assert KeySetting(key="twice", _orderby=~KeySetting.id).value == "y"
+    KeySetting.where(key="twice").delete()
+
+    # without such a column it is still the id
+    @dal_sqlite.define()
+    class NoKey(TypedTable):
+        name: str
+
+    NoKey.insert(name="a")
+    assert NoKey(key=1).name == "a"
+    assert NoKey.update_or_insert({"key": 1}, name="b").id == 1
+
+    assert KeySetting.update_or_insert({"key": "1"}, value="c").id == 3
+    assert KeySetting.update_or_insert({"key": "theme"}, value="light").id == 2
+    assert KeySetting.update_or_insert(key="2024", value="a").id == 1
+    assert KeySetting.update_or_insert({"key": "new"}, key="new", value="n").key == "new"
+    assert KeySetting.validate_and_update({"key": "1"}, value="d")[0].id == 3
+    assert [(row.key, row.value) for row in KeySetting.orderby(KeySetting.id)] == [
+        ("2024", "a"),
+        ("theme", "light"),
+        ("1", "d"),
+        ("new", "n"),
+    ]
+
+
+# --- several databases ---
+
+
+class SharedView(TypedTable):
+    n: int
+
+
+@pytest.fixture
+def two_dbs(tmp_path: Path) -> Iterator[tuple[TypeDAL, TypeDAL]]:
+    made = []
+    for name in ("one", "two"):
+        folder = tmp_path / name
+        made.append(TypeDAL(f"sqlite://{name}.db", folder=str(folder), enable_typedal_caching=False))
+    yield made[0], made[1]
+    SharedView.unbind()
+    for db in made:
+        db.close()
+
+
+def make_item(db: TypeDAL, n: int, **options: t.Any) -> t.Any:
+    @db.define(**options)
+    class DbItem(TypedTable):
+        n: int
+
+    DbItem.insert(n=n)
+    db.commit()
+    return DbItem
+
+
+def stored(db: TypeDAL) -> list[int]:
+    db.rollback()  # only what was committed
+    return [n for (n,) in db.executesql("SELECT n FROM db_item")]
+
+
+def test_defining_a_model_again_leaves_the_first_database_alone(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    first, second = two_dbs
+    item = make_item(first, 1, singular="Thing")
+    row = item(1)
+    second.define(item)
+    assert item._db is second and first.db_item._db is first
+
+    first.db_item.insert(n=2)
+    row.update_record(n=3)
+    first.commit()
+    asyncio.run(row.update_record_async(n=4))
+    assert stored(first) == [4, 2] and stored(second) == []
+
+    # labels are still shared with the table
+    item._singular = "Label"
+    assert second.db_item._singular == "Label" and first.db_item._singular == "Thing"
+
+    item.unbind()
+    assert first.db_item._db is first and second.db_item._db is second
+
+
+def test_a_collect_into_target_follows_its_database(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    first, second = two_dbs
+    one, two = make_item(first, 1), make_item(second, 2)
+
+    from_one = one.where(id=1).collect_into(SharedView).first()
+    assert SharedView._db is first
+    from_two = two.where(id=1).collect_into(SharedView).first()
+    assert SharedView._db is second and [row.n for row in SharedView.collect()] == [2]
+
+    for db, row, n in ((first, from_one, 10), (second, from_two, 20)):
+        assert asyncio.run(row.update_record_async(n=n)).n == n
+        assert stored(db) == [n]
+    assert asyncio.run(from_one.delete_record_async()) == 1
+    assert stored(first) == [] and stored(second) == [20]
+
+    # the models keep their own tables, and a model of another database is no target
+    assert one._db is first and two._db is second
+    with pytest.raises(ValueError, match="of another database"):
+        one.collect_into(two)
+
+
+def test_a_collect_into_target_does_not_share_permissions(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    first, second = two_dbs
+    one, two = make_item(first, 1), make_item(second, 2, permissions={"update": False})
+
+    row = one.where(id=1).collect_into(SharedView).first()
+    two.where(id=1).collect_into(SharedView)
+    assert row.update_record(n=3).n == 3
+    # the table of a model has the permissions of that model
+    assert one._table._permissions["update"] and not two._table._permissions["update"]
+
+
+def test_a_collect_into_target_can_be_a_model_of_the_same_table(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    db = two_dbs[0]
+    old = make_item(db, 1)
+    new = type(old)("DbItem", (TypedTable,), {"__annotations__": {"n": int}})
+    db.define(new, redefine=True, migrate=False)
+
+    assert isinstance(old.where(id=1).collect_into(new).first(), new)
+    assert new._table is db.db_item  # a model stays as it was defined
+
+
+def test_a_collect_into_target_keeps_its_relationships(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    class ItemParent(TypedTable):
+        n: int
+        children = relationship(list["ItemChild"], lambda parent, child: child.parent == parent.id, join="left")
+
+    class ItemChild(TypedTable):
+        parent: ItemParent
+
+    first, second = two_dbs
+    first.define(ItemParent)
+    first.define(ItemChild)
+    ItemChild.insert(parent=ItemParent.insert(n=1))
+
+    class SmallItem(ItemParent):
+        pass
+
+    ItemParent.collect_into(SmallItem)
+    other = type(ItemParent)("ItemParent", (TypedTable,), {"__annotations__": {"n": int}})
+    second.define(other)
+    other.insert(n=2)
+    assert other.collect_into(SmallItem).first().n == 2
+    assert SmallItem._db is second
+    assert ItemParent.collect_into(SmallItem).first().n == 1
+    assert [child.id for child in SmallItem.join("children").first().children] == [1]
+
+
+def test_a_collect_into_target_in_several_threads(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    builders = [make_item(db, 1).where(id=1) for db in two_dbs]
+    errors: list[Exception] = []
+
+    def bind(builder: t.Any) -> None:
+        for _ in range(3000):
+            try:
+                builder._validate_collect_into_model(SharedView)
+            except Exception as e:
+                errors.append(e)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=bind, args=(builder,)) for builder in builders * 2]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == []
+    assert SharedView._table is SharedView._db.db_item
+
+
+def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
+    for name in ("one", "two"):
+        db = TypeDAL("sqlite:memory", folder=str(tmp_path / name), enable_typedal_caching=False)
+        item = make_item(db, 5)
+        assert item.collect_into(SharedView).first().n == 5
+        assert SharedView._db is db
+        db.close()
+    SharedView.unbind()

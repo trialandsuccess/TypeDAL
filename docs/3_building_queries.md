@@ -451,6 +451,11 @@ assert "password_hash" not in row
 In combination with `.cache()`, `init` only runs when the rows come from the database: the cache stores the rows as `init`
 left them.
 
+> **BREAKING after 6.1.4:** a target that isn't defined on a database itself belongs to the database it was last used with, so
+> it can be used for the same table on several databases. `View.where()` and `View.count()` use that last database; they
+> used to stay on the first one. A target that is a model of another database raises a `ValueError`.
+> `update_record_async()` and `delete_record_async()` always use the database that the row came from.
+
 ## Update
 
 ```python

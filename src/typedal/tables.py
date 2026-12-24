@@ -27,6 +27,7 @@ from .core import TypeDAL
 from .helpers import all_dict, classproperty, filter_out, throw
 from .pydal_compat import inline_sql
 from .serializers import as_json
+from .set_types import match_fields
 from .types import (
     AffectedSet,
     AnyCallable,
@@ -87,6 +88,19 @@ def reorder_fields(
     table._fields = t.cast(SQLCallableList, new_order)
 
 
+def lookup_row(table: Table, values: AnyDict) -> Row | None:
+    """The first row with these values. In `table(**values)`, a column called `key` would be taken for the id."""
+    if "key" not in values or "key" not in table.fields:
+        return table(**values)
+    options = {name: value for name, value in values.items() if name in ("_orderby", "_for_update")}
+    fields = ((getattr(table, name), value) for name, value in values.items() if name not in options)
+    return table(match_fields(fields), **options)
+
+
+# what binds a model to a database: this belongs to the model, and not to the pydal table it is (or was) bound to
+_MODEL_BINDINGS = frozenset(("_db", "_table", "_relationships", "_upsert_hook_registrations"))
+
+
 class TableMeta(type):
     """
     This metaclass contains functionality on table classes, that doesn't exist on its instances.
@@ -140,6 +154,18 @@ class TableMeta(type):
         self._permissions = merge_permissions(permissions)
         self._upsert_hook_registrations = []
 
+    def _borrow(self, db: TypeDAL, table: Table) -> None:
+        """
+        Bind a collect_into target to the table of another model, or move it to the same table of another database.
+
+        Not via __setattr__, which would copy the permissions of the target to that table.
+        """
+        type.__setattr__(self, "_relationships", self._relationships or {})
+        type.__setattr__(self, "_permissions", self._permissions or merge_permissions())
+        type.__setattr__(self, "_upsert_hook_registrations", [])
+        type.__setattr__(self, "_db", db)
+        type.__setattr__(self, "_table", table)
+
     def unbind(self) -> None:
         """Remove the database bindings created by `db.define`."""
         for value in self.__dict__.values():
@@ -184,7 +210,7 @@ class TableMeta(type):
 
     def __setattr__(self, name: str, value: t.Any) -> None:
         """Keep PyDAL's table label metadata in sync with its model class."""
-        if name.startswith("_") and self._table is not None:
+        if name.startswith("_") and name not in _MODEL_BINDINGS and self._table is not None:
             # include base table for internal stuff such as _singular/_plural:
             setattr(self._table, name, value)
 
@@ -303,9 +329,9 @@ class TableMeta(type):
         table = self._ensure_table_defined()
 
         if query is DEFAULT:
-            record = table(**values)
+            record = lookup_row(table, values)
         elif isinstance(query, dict):
-            record = table(**query)
+            record = lookup_row(table, query)
         else:
             record = table(query)
 
@@ -376,6 +402,9 @@ class TableMeta(type):
         """
         table = self._ensure_table_defined()
         require_permission(self._permissions, "update")
+        if isinstance(query, dict) and "key" in query and "key" in table.fields:
+            # as in lookup_row
+            query = match_fields((getattr(table, name), value) for name, value in query.items())
 
         result = table.validate_and_update(query, **fields)
 
@@ -1089,6 +1118,10 @@ class _TypedTable(metaclass=TableMeta):
         # Declared here for generic update flows; real behavior is implemented in TypedTable.
         raise NotImplementedError  # pragma: no cover
 
+    def _own_db(self) -> TypeDAL:
+        # Declared here for generic update flows; real behavior is implemented in TypedTable.
+        raise NotImplementedError  # pragma: no cover
+
     def update_record(self: t.Self, **fields: t.Any) -> t.Self:
         # Declared here for generic update flows; real behavior is implemented in TypedTable.
         raise NotImplementedError  # pragma: no cover
@@ -1288,7 +1321,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         elif row_or_id is not None:
             row = table(row_or_id, **filters)
         elif filters:
-            row = table(**filters)
+            row = lookup_row(table, filters)
         else:
             # dummy object
             return super().__new__(cls)
@@ -1702,17 +1735,22 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         update = t.cast(t.Callable[..., T_MetaInstance | None], cls.update)
         return await run_async(cls._ensure_db(), update, query, **fields)
 
+    def _own_db(self) -> TypeDAL:
+        """The database this row came from; the model can be bound to another one by now."""
+        updater = self._row.get("update_record") if self._row else None
+        return updater.db if isinstance(updater, RecordUpdater) else type(self)._ensure_db()
+
     async def update_record_async(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:
         """
         Async twin of `update_record()`.
         """
-        return await run_async(type(self)._ensure_db(), self.update_record, **fields)
+        return await run_async(self._own_db(), self.update_record, **fields)
 
     async def delete_record_async(self) -> int:
         """
         Async twin of `delete_record()`.
         """
-        return await run_async(type(self)._ensure_db(), self.delete_record)
+        return await run_async(self._own_db(), self.delete_record)
 
     # __del__ is also called on the end of a scope so don't remove records on every del!!
 

@@ -10,6 +10,7 @@ import datetime as dt
 import functools
 import inspect
 import math
+import threading
 import time
 import typing as t
 import warnings
@@ -64,6 +65,10 @@ _BOOL_OPS = frozenset(("_and", "_or", "_not"))
 
 # one argument of where(): a query, a lambda building one, or keyword filters
 type WherePart = Query | t.Callable[..., Query] | dict[str, t.Any]
+
+
+# several threads can use one collect_into target for different databases
+_BIND_TARGET = threading.Lock()
 
 
 class JoinedTable(t.NamedTuple):
@@ -1272,17 +1277,24 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             raise TypeError("collect_into expects a TypedTable class")
 
         source = self.model._ensure_table_defined()
+        if into._table is source:
+            return
 
-        if not getattr(into, "_table", None):
-            into.__set_internals__(db=self._get_db(), table=source, relationships={})
+        db = self._get_db()
+        with _BIND_TARGET:
+            target, target_db = into._table, into._db
+            is_model = target_db is not None and into in target_db._class_map.values()
+            if target is None or (not is_model and str(target) == str(source)):
+                # only bound by collect_into, so it can follow to the same table of another database
+                into._borrow(db, source)
+                return
 
-        target = into._ensure_table_defined()
-
-        if source is target or str(source) == str(target):
+        if target_db is db and str(target) == str(source):
             return
 
         raise ValueError(
-            f"collect_into target '{into.__name__}' must be bound to table '{source}', got '{target}'",
+            f"collect_into target '{into.__name__}' must be bound to table '{source}', got '{target}'"
+            + ("" if target_db is db else " of another database"),
         )
 
     def _collect_into_default_fields(self, into: t.Type[_TypedTable]) -> list[t.Any]:
