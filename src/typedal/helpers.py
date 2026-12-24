@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fnmatch
+import functools
 import io
 import re
 import sys
@@ -14,8 +15,10 @@ import typing as t
 from collections import ChainMap
 
 from pydal import DAL
+from pydal.objects import Set as PydalSet
 
-from .types import AnyDict, Expression, Field, Row, Table, Template
+from .pydal_compat import BaseAdapter, SQLAdapter, SQLite, binds_values, from_pydal
+from .types import AnyDict, Expression, Field, Row, Rows, Table, Template
 
 try:
     import annotationlib
@@ -26,6 +29,9 @@ if t.TYPE_CHECKING:
     from string.templatelib import Interpolation
 
     from . import TypeDAL, TypedField, TypedTable
+
+
+_NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
 
 
 def is_union(some_type: type | types.UnionType) -> bool:
@@ -61,30 +67,40 @@ def _cls_annotations(c: type) -> dict[str, type]:  # pragma: no cover
         return getattr(c, "__annotations__", {})
 
 
-def _all_annotations(cls: type) -> ChainMap[str, type]:
-    """
-    Collect the annotations of cls and its superclasses.
+def _merge_mro(cls: type, contents: t.Callable[[type], t.Mapping[str, t.Any]]) -> AnyDict:
+    per_class = [contents(c) for c in reversed_mro(cls)]
+    nearest: AnyDict = {}
+    for found in per_class:
+        nearest.update(found)
+    # the order of the merged fields determines the table's column order
+    return {name: nearest[name] for name in ChainMap(*per_class)}  # type: ignore
 
-    Returns a dictionary-like ChainMap that includes annotations for all
-    attributes defined in cls or inherited from superclasses.
-    """
-    # chainmap reverses the iterable, so reverse again beforehand to keep order normally:
 
-    return ChainMap(*(_cls_annotations(c) for c in reversed_mro(cls)))
+def _all_annotations(cls: type) -> dict[str, type]:
+    return _merge_mro(cls, _cls_annotations)
+
+
+def annotated_later(cls: type, name: str) -> bool:
+    """Check whether a subclass replaced an inherited `name = TypedField(...)` with a plain annotation."""
+    for klass in cls.__mro__:  # pragma: no branch - the caller found the name in one of these
+        if name in vars(klass):
+            return False
+        if name in _cls_annotations(klass):
+            return True
+    return False  # pragma: no cover
 
 
 def all_dict(cls: type) -> AnyDict:
     """
     Get the internal data of a class and all it's parents.
     """
-    return dict(ChainMap(*(c.__dict__ for c in reversed_mro(cls))))  # type: ignore
+    return _merge_mro(cls, lambda c: c.__dict__)
 
 
 def all_annotations(cls: type, _except: t.Optional[t.Iterable[str]] = None) -> dict[str, type]:
     """
     Wrapper around `_all_annotations` that filters away t.Any keys in _except.
 
-    It also flattens the ChainMap to a regular dict.
     """
     if _except is None:
         _except = set()
@@ -292,6 +308,62 @@ def match_strings(patterns: list[str] | str, string_list: list[str]) -> list[str
         matches.extend([s for s in string_list if fnmatch.fnmatch(s, pattern)])
 
     return matches
+
+
+def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) -> list[t.Any]:
+    """Return the first value of each row as a list."""
+    return [row[0] for row in rows]
+
+
+def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t.Any]) -> bool:
+    set_class, adapter_class = type(selection), type(adapter)
+    return (
+        set_class.select is PydalSet.select
+        and set_class._select is PydalSet._select
+        and from_pydal(adapter_class)
+        and adapter_class._select is SQLAdapter._select
+        and (
+            adapter_class.select is SQLAdapter.select
+            # SQLite matches SQLAdapter.select unless `for_update` needs a write lock.
+            or (adapter_class.select is SQLite.select and not attributes.get("for_update"))
+        )
+        and not attributes.get("cache")
+        # Bound parameters need different SQL for display than for execution.
+        and not binds_values(adapter)
+    )
+
+
+def prepare_select(
+    selection: t.Any, fields: t.Sequence[t.Any], attributes: t.Mapping[str, t.Any]
+) -> tuple[str, t.Callable[[], t.Any]]:
+    """Return the SQL string and a callable that executes `selection.select`, building the SQL once when possible."""
+    adapter = selection.db._adapter
+    if not _stock_select(selection, adapter, attributes):
+        return selection._select(*fields, **attributes), lambda: selection.select(*fields, **attributes)
+
+    tablenames = adapter.tables(
+        selection.query,
+        attributes.get("join"),
+        attributes.get("left"),
+        attributes.get("orderby"),
+        attributes.get("groupby"),
+    )
+    expanded = adapter.expand_all(fields, tablenames)
+    colnames, sql = adapter._select_wcols(selection.query, expanded, **attributes)
+    return sql, lambda: adapter._select_aux(sql, expanded, attributes, colnames)
+
+
+def plain_rows(selection: t.Any) -> bool:
+    """Return True when this Set can use the faster way to read ids."""
+    db = selection.db
+    adapter = db._adapter
+    return (
+        db.Row is Row
+        and db.Rows is Rows
+        and type(selection).select is PydalSet.select
+        and from_pydal(type(adapter))
+        and type(adapter).parse is BaseAdapter.parse
+    )
 
 
 def utcnow() -> dt.datetime:
@@ -567,7 +639,15 @@ def sql_expression(
     )
 
 
-def normalize_table_keys(row: Row, pattern: re.Pattern[str] = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")) -> Row:
+@functools.lru_cache(maxsize=1024)
+def normalize_table_key_name(key: str, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> str:
+    """Strip a numeric hash suffix of at least five digits from a table key name."""
+    if match := pattern.match(key):
+        return match.group(1)
+    return key
+
+
+def normalize_table_keys(row: Row, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> Row:
     """
     Normalize table keys in a PyDAL Row object by stripping numeric hash suffixes from table names.
 

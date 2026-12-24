@@ -21,20 +21,50 @@ PYDAL_BACKENDS_LAYOUT = find_spec("pydal.backend_base") is not None
 if t.TYPE_CHECKING:
     # Type checkers always see the older layout (and Unknown where it isn't installed): the newer one annotates its
     # registry decorators as returning `type`, which erases the registered dialect classes.
-    from pydal.adapters.base import BaseAdapter, SQLAdapter  # ty: ignore[import-not-found]
+    from pydal.adapters.base import BaseAdapter, DebugHandler, SQLAdapter  # ty: ignore[import-not-found]
+    from pydal.adapters.sqlite import SQLite  # ty: ignore[import-not-found]
     from pydal.dialects.base import SQLDialect  # ty: ignore[import-not-found]
     from pydal.dialects.postgre import PostgreDialect as PostgresDialect  # ty: ignore[import-not-found]
     from pydal.dialects.sqlite import SQLiteDialect  # ty: ignore[import-not-found]
+    from pydal.parsers import Parser, ParserMethodWrapper  # ty: ignore[import-not-found]
+    from pydal.parsers.base import BasicParser, DateTimeParser  # ty: ignore[import-not-found]
+    from pydal.parsers.sqlite import SQLiteParser  # ty: ignore[import-not-found]
+    from pydal.representers import Representer  # ty: ignore[import-not-found]
 # Only one of these branches runs in a given environment; CI covers both by testing against both PyDAL layouts.
 elif PYDAL_BACKENDS_LAYOUT:  # pragma: no cover
-    from pydal.backend_base import BaseAdapter, SQLAdapter, SQLDialect
+    from pydal.backend_base import (
+        BaseAdapter,
+        BasicParser,
+        DateTimeParser,
+        DebugHandler,
+        Parser,
+        ParserMethodWrapper,
+        Representer,
+        SQLAdapter,
+        SQLDialect,
+    )
     from pydal.backends.postgres import PostgresDialect
-    from pydal.backends.sqlite import SQLiteDialect
+    from pydal.backends.sqlite import SQLite, SQLiteDialect, SQLiteParser
 else:  # pragma: no cover
-    from pydal.adapters.base import BaseAdapter, SQLAdapter
+    from pydal.adapters.base import BaseAdapter, DebugHandler, SQLAdapter
+    from pydal.adapters.sqlite import SQLite
     from pydal.dialects.base import SQLDialect
     from pydal.dialects.postgre import PostgreDialect as PostgresDialect
     from pydal.dialects.sqlite import SQLiteDialect
+    from pydal.parsers import Parser, ParserMethodWrapper
+    from pydal.parsers.base import BasicParser, DateTimeParser
+    from pydal.parsers.sqlite import SQLiteParser
+    from pydal.representers import Representer
+
+
+def from_pydal(cls: type) -> bool:
+    """Return True when `cls` is defined inside PyDAL rather than a custom subclass."""
+    return cls.__module__.startswith("pydal.")
+
+
+def binds_values(adapter: BaseAdapter) -> bool:
+    """Return True when `adapter` sends query values as bound SQL parameters."""
+    return bool(getattr(getattr(adapter, "compiler", None), "parameterize", False))
 
 
 def bound_parameters(sql: str) -> tuple[tuple[object, ...], ...]:
@@ -72,10 +102,20 @@ def inline_sql(adapter: BaseAdapter) -> Generator[None]:
 __all__ = [
     "PYDAL_BACKENDS_LAYOUT",
     "BaseAdapter",
+    "BasicParser",
+    "DateTimeParser",
+    "DebugHandler",
+    "Parser",
+    "ParserMethodWrapper",
     "PostgresDialect",
+    "Representer",
     "SQLAdapter",
     "SQLDialect",
+    "SQLite",
     "SQLiteDialect",
+    "SQLiteParser",
+    "binds_values",
     "bound_parameters",
+    "from_pydal",
     "inline_sql",
 ]

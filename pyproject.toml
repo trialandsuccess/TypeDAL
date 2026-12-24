@@ -225,7 +225,7 @@ exclude = ["venv", ".bak"]
 target-version = "py312"
 line-length = 120
 
-extend-exclude = ["*.bak/", "venv*/", "tests/", "example_*.py"]
+extend-exclude = ["*.bak/", "venv*/", "tests/", "benchmarks/", "example_*.py"]
 
 [tool.ty.src]
 include = ["src"]
@@ -235,7 +235,7 @@ python-version = "3.14"
 
 [[tool.ty.overrides]]
 # its type-checking imports only resolve with older PyDAL installed, so the ignores there are unused on that version
-include = ["src/typedal/pydal_compat.py"]
+include = ["src/typedal/pydal_compat.py", "src/typedal/parsing.py"]
 [tool.ty.overrides.rules]
 unused-ignore-comment = "ignore"
 
