@@ -24,7 +24,7 @@ from pydal.objects import LazySet
 from .asynchronous import run_async
 from .constants import JOIN_OPTIONS
 from .core import TypeDAL
-from .helpers import all_dict, classproperty, filter_out, throw
+from .helpers import all_dict, classproperty, filter_out, throw, to_snake
 from .pydal_compat import inline_sql
 from .serializers import as_json
 from .set_types import match_fields
@@ -86,6 +86,89 @@ def reorder_fields(
         new_order.extend(f for f in table._fields if f not in desired)
 
     table._fields = t.cast(SQLCallableList, new_order)
+
+
+def attach_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """
+    Set the (initial) value of a joined relationship.
+
+    A relationship can have the name of a reference column. The row then keeps the stored id (or ids), because
+    `update_record()` writes that.
+    """
+    row = record.__dict__.get("_row") if isinstance(record, _TypedTable) else None
+    if row is None or name not in row.__dict__:
+        record[name] = value
+        return
+
+    stored = row.__dict__[name]
+    record[name] = value
+    row.__dict__[name] = stored
+    record.__dict__.setdefault("_joined", {})[name] = [] if isinstance(value, list) else None
+
+
+def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
+    """Add a record to a joined relationship that holds a list, after `attach_joined`."""
+    record[name].append(value)
+    joined = record.__dict__.get("_joined")
+    if joined and joined.get(name) is not None:
+        joined[name].append(int(value))
+
+
+def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[int] | None]) -> None:
+    """
+    Copy changes made in place to a joined list (`post.tags.append(tag)`) to the ids in the row.
+
+    Ids that the join left out are not in that list, so they are kept.
+    """
+    for name, before in joined.items():
+        records, stored = record.__dict__.get(name), row.__dict__[name]
+        if before is None or records is stored or not isinstance(records, list):
+            # a single record, or a list that was replaced: assigning already updated the row
+            continue
+
+        ids = [int(related) for related in records]
+        if ids == before:
+            continue
+
+        left_out = {int(idx) for idx in stored or ()}.difference(before)
+        if left_out:
+            kept = [int(idx) for idx in stored if int(idx) in left_out or int(idx) in ids]
+            row.__dict__[name] = kept + [idx for idx in ids if idx not in kept]
+        else:
+            row.__dict__[name] = ids
+        joined[name] = ids
+
+
+def alias_table(table: Table, alias: str) -> Table:
+    """
+    `table.with_alias(alias)`, with the common filter and tenant that `table` has now.
+
+    PyDAL keeps every alias until the next commit or rollback and returns that copy when the name is used again. For a
+    joined relationship that happens by itself, and the copy would still filter on the tenant it was made for.
+    """
+    aliased = table.with_alias(alias)
+    if aliased is table or aliased is vars(table._db).get(alias):
+        # not an alias but a table, which PyDAL returns when it has this name
+        return aliased
+
+    if getattr(aliased, "_typedal_source", table) is not table:
+        # made from a table that was defined again since
+        delattr(table._db._aliased_tables, alias)
+        aliased = table.with_alias(alias)
+    setattr(aliased, "_typedal_source", table)
+
+    tenant = table._db._request_tenant
+    if tenant in table.fields:
+        aliased[tenant].default = table[tenant].default
+
+    if common_filter := table._common_filter:
+        # the filter is written for the table itself, so make it about the alias:
+        names = {table._tablename: aliased}
+        aliased._common_filter = lambda query: _rewrite_tables(common_filter(query), names)
+    else:
+        aliased._common_filter = None
+
+    return aliased
 
 
 def lookup_row(table: Table, values: AnyDict) -> Row | None:
@@ -154,14 +237,14 @@ class TableMeta(type):
         self._permissions = merge_permissions(permissions)
         self._upsert_hook_registrations = []
 
-    def _borrow(self, db: TypeDAL, table: Table) -> None:
+    def _borrow(self, db: TypeDAL, table: Table, permissions: Permissions | None) -> None:
         """
         Bind a collect_into target to the table of another model, or move it to the same table of another database.
 
         Not via __setattr__, which would copy the permissions of the target to that table.
         """
         type.__setattr__(self, "_relationships", self._relationships or {})
-        type.__setattr__(self, "_permissions", self._permissions or merge_permissions())
+        type.__setattr__(self, "_permissions", merge_permissions(permissions))
         type.__setattr__(self, "_upsert_hook_registrations", [])
         type.__setattr__(self, "_db", db)
         type.__setattr__(self, "_table", table)
@@ -240,6 +323,9 @@ class TableMeta(type):
         Allow dict notation to get a column of this table (-> Field instance).
         """
         table = self._ensure_table_defined()
+        if str(item).isdigit() or isinstance(item, dict):
+            # PyDAL looks up a row for these
+            require_permission(self._permissions, "read")
         return table[item]
 
     def __str__(self) -> str:
@@ -256,6 +342,15 @@ class TableMeta(type):
         Create a model instance from a pydal row.
         """
         return self(row)
+
+    def _find(self: t.Type[T_MetaInstance], row_or_id: t.Any) -> T_MetaInstance | None:
+        """
+        Load an instance without requiring the read permission, for methods that return the row they write.
+        """
+        if row_or_id is None or isinstance(row_or_id, (Row, TypedTable)):
+            return self(row_or_id)
+        row = self._ensure_table_defined()(row_or_id)
+        return self(row) if row else None
 
     def all(self: t.Type[T_MetaInstance]) -> "TypedRows[T_MetaInstance]":
         """
@@ -290,7 +385,7 @@ class TableMeta(type):
 
         result = table.insert(**fields)
         # it already is an int but mypy doesn't understand that
-        return self(result)
+        return t.cast(T_MetaInstance, self._find(result))
 
     def _insert(self, **fields: t.Any) -> str:
         table = self._ensure_table_defined()
@@ -340,6 +435,7 @@ class TableMeta(type):
         if not record:
             return self.insert(**values)
 
+        require_permission(self._permissions, "update")
         record.update_record(**values)
         return self(record)
 
@@ -373,7 +469,11 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         require_permission(self._permissions, "update")
         key = validate_upsert(table, key, values, self.__name__)
-        return self(execute_upsert(table, key, values).row)
+        result = execute_upsert(table, key, values)
+        if result.outcome == "unchanged":
+            # nothing was written, so this only read an existing row
+            require_permission(self._permissions, "read")
+        return self(result.row)
 
     def validate_and_insert(
         self: t.Type[T_MetaInstance],
@@ -388,7 +488,7 @@ class TableMeta(type):
         require_permission(self._permissions, "insert")
         result = table.validate_and_insert(**fields)
         if row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:
             return None, result.get("errors")
 
@@ -413,7 +513,7 @@ class TableMeta(type):
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -441,7 +541,7 @@ class TableMeta(type):
         if errors := result.get("errors"):
             return None, errors
         elif row_id := result.get("id"):
-            return self(row_id), None
+            return self._find(row_id), None
         else:  # pragma: no cover
             # update on query without result (shouldnt happen)
             return None, None
@@ -799,6 +899,7 @@ class TableMeta(type):
         Remove all data and reset index.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "delete")
         table.truncate(mode)
 
     def drop(self, mode: str = "") -> None:
@@ -844,6 +945,13 @@ class TableMeta(type):
         Load a csv file into the database.
         """
         table = self._ensure_table_defined()
+        require_permission(self._permissions, "insert")
+        if unique in table.fields and not permission_allowed(self._permissions, "update"):
+            transform = self._refuse_csv_updates(table, unique, transform)
+        if restore:
+            # existing rows are truncated first
+            require_permission(self._permissions, "delete")
+
         table.import_from_csv_file(
             csvfile,
             id_map=id_map,
@@ -859,6 +967,18 @@ class TableMeta(type):
             restore=restore,
             **kwargs,
         )
+
+    def _refuse_csv_updates(
+        self, table: Table, unique: str, transform: t.Callable[[AnyDict], AnyDict] | None
+    ) -> t.Callable[[AnyDict], AnyDict]:
+        """Extend a csv `transform` to refuse lines PyDAL would update: those with an existing `unique` value."""
+
+        def checked(line: AnyDict) -> AnyDict:
+            if unique in line and table._db(table[unique] == line[unique]).count():
+                require_permission(self._permissions, "update")
+            return transform(line) if transform else line
+
+        return checked
 
     def on(self, query: QueryLike) -> Expression:
         """
@@ -882,7 +1002,7 @@ class TableMeta(type):
             http://web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#One-to-mt.Any-relation
         """
         table = self._ensure_table_defined()
-        return t.cast(t.Type[T_MetaInstance], table.with_alias(alias))
+        return t.cast(t.Type[T_MetaInstance], alias_table(table, alias))
 
     def unique_alias(self: t.Type[T_MetaInstance]) -> t.Type[T_MetaInstance]:
         """
@@ -1223,12 +1343,22 @@ class _TypedTable(metaclass=TableMeta):
         if include_unreadable:
             return fields
 
-        for field_name in list(fields):
-            model_attr = full_dict.get(field_name, getattr(cls, field_name, None))
-            if hasattr(model_attr, "readable") and not getattr(model_attr, "readable"):
-                fields.pop(field_name, None)
+        return {field_name: field_type for field_name, field_type in fields.items() if cls._is_readable(field_name)}
 
-        return fields
+    @classmethod
+    def _is_readable(cls, field_name: str) -> bool:
+        """
+        Whether a field can be shown in dumps and schemas.
+
+        The setting of the database field counts, which can be changed at any time.
+        """
+        defined = next((vars(klass)[field_name] for klass in cls.__mro__ if field_name in vars(klass)), None)
+        if isinstance(defined, TypedField) and defined._field is None and not defined.kwargs.get("readable", True):
+            # not bound itself, for example on the target of a collect_into()
+            return False
+
+        field = getattr(cls._table, to_snake(field_name), None) if cls._table is not None else defined
+        return bool(getattr(field, "readable", True))
 
     @classmethod
     def _typedal_resolve_relationship_python_type(
@@ -1328,8 +1458,10 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         elif isinstance(row_or_id, Row):
             row = row_or_id
         elif row_or_id is not None:
+            require_permission(cls._permissions, "read")
             row = table(row_or_id, **filters)
         elif filters:
+            require_permission(cls._permissions, "read")
             row = lookup_row(table, filters)
         else:
             # dummy object
@@ -1688,7 +1820,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable.update(MyTable.id == 1, name="NewName") -> MyTable
         """
         # todo: update multiple?
-        if record := cls(query):
+        if record := cls._find(query):
             return record.update_record(**fields)
         else:
             return None
@@ -1703,8 +1835,16 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
     def _update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:
         require_permission(getattr(self, "_permissions", None), "update")
         row = self._ensure_matching_row()
+        joined: dict[str, list[int] | None] = self.__dict__.get("_joined", {})
+        if not fields:
+            _store_changed_lists(self, row, joined)
         new_row = row.update_record(**fields)
-        self._update(**new_row)
+        # only the data: the row also holds PyDAL's own update_record and delete_record, which would replace this
+        # instance's methods and so skip its permissions
+        data = dict(new_row).items()
+        data = [(key, val) for key, val in data if not (callable(val) or isinstance(val, LazySet))]
+        # joined records stay on the instance, unless this update replaced them
+        self._update(**{key: val for key, val in data if key in fields or key not in joined})
         return self
 
     def update_record(self: T_MetaInstance, **fields: t.Any) -> T_MetaInstance:  # pragma: no cover
@@ -2054,6 +2194,6 @@ _ROW_DATA_DESCRIPTORS = frozenset(
 
 # note: at the bottom to prevent circular import issues:
 from .fields import TypedField, is_typed_field  # noqa: E402
-from .query_builder import QueryBuilder  # noqa: E402
+from .query_builder import QueryBuilder, _rewrite_tables  # noqa: E402
 from .relationships import Relationship, resolve_relationship_type  # noqa: E402
 from .serializers.typescript import TypedDictRegistry  # noqa: E402

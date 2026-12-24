@@ -723,10 +723,6 @@ def test_orderby():
     base_qt = TestQueryTable.select(TestQueryTable.id, TestQueryTable.number)
 
     assert base_qt.count() == 5
-    assert base_qt._selectable_orderby_fields(None) == []
-
-    composite_fields = base_qt._selectable_orderby_fields(TestQueryTable.number | TestQueryTable.other)
-    assert composite_fields == [TestQueryTable.number, TestQueryTable.other]
 
     rows1 = base_qt.orderby(TestQueryTable.id).paginate(limit=3, page=1)
     rows2 = base_qt.select(orderby=TestQueryTable.id, limitby=(0, 3)).collect()

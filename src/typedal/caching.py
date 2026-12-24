@@ -11,6 +11,7 @@ import typing as t
 
 import dill
 from pydal.helpers.methods import delete_uploaded_files
+from pydal.objects import LazySet
 from pydal.objects import Table as PydalTable
 
 from .fields import TypedField
@@ -737,6 +738,29 @@ def calculate_stats(db: "TypeDAL") -> Stats[GenericStats]:
     }
 
 
+def _memoize_key(value: t.Any) -> str:
+    """
+    Describe an argument of a memoized function for its cache key.
+
+    Rows are described by their data and not just their id: the same row can be loaded with other fields, or with
+    other related rows (because of a common filter, for example).
+    """
+    if isinstance(value, TypedTable):
+        # dict() uses keys(), which includes the joined relationships, but also methods such as `update_record`
+        data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
+        return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
+    elif isinstance(value, TypedRows):
+        return f"{value.model}{_memoize_key([value.metadata.get('pagination'), *value])}"
+    elif isinstance(value, dict):
+        return "{%s}" % ", ".join(sorted(f"{key!r}: {_memoize_key(val)}" for key, val in value.items()))
+    elif isinstance(value, (list, tuple)):
+        return "[%s]" % ", ".join(_memoize_key(val) for val in value)
+    elif isinstance(value, (set, frozenset)):
+        return "{%s}" % ", ".join(sorted(_memoize_key(val) for val in value))
+    else:
+        return repr(value)
+
+
 def memoize[T: t.Any](
     db: "TypeDAL",
     func: FunctionWithMetadata[T],
@@ -779,7 +803,7 @@ def memoize[T: t.Any](
             deps.add((str(arg._table), arg.id))
 
     # Generate cache key
-    _, hashed_key = create_and_hash_cache_key(key, *[getattr(arg, "id", None) for arg in args], kwargs)
+    _, hashed_key = create_and_hash_cache_key(key, _memoize_key(args), _memoize_key(kwargs))
 
     # Try to load from cache
     cached = _load_memoize_from_cache(hashed_key, db)

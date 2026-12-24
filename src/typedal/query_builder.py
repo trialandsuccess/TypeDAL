@@ -41,7 +41,7 @@ from .helpers import (
 )
 from .pydal_compat import PYDAL_BACKENDS_LAYOUT, inline_sql
 from .set_types import as_query, is_raw_sql
-from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
+from .tables import TableMeta, TypedTable, _TypedTable, alias_table, stock_hydration
 from .types import (
     AnyDict,
     CacheMetadata,
@@ -174,6 +174,22 @@ def _walk_tables(node: object, tables: set[str], parents: dict[str, str]) -> set
     if len(found) > 1 and isinstance(node, Query) and getattr(node.op, "__name__", None) not in _BOOL_OPS:
         _link_tables(parents, found)
     return found
+
+
+def _tables_in(node: object, db: TypeDAL) -> t.Iterator[Table]:
+    """Every table that a query, a selected field or an option of a select refers to."""
+    if isinstance(node, (list, tuple, set)):
+        for item in node:
+            yield from _tables_in(item, db)
+    elif isinstance(node, Table):
+        yield node
+    elif isinstance(node, (SQLALL, Field)):
+        yield t.cast(Table, node._table)
+    elif isinstance(node, (Expression, Query)):
+        yield from _tables_in(node.first, db)
+        yield from _tables_in(node.second, db)
+    elif isinstance(node, str) and (match := REGEX_TABLE_DOT_FIELD.match(node)) and match[1] in db.tables:
+        yield db[match[1]]
 
 
 def _join_alias(key: str, relation: Relationship[t.Any]) -> str:
@@ -466,7 +482,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         cte_collector: t.Any = None,  # noqa ARG002 - inherit from Select
     ) -> tuple[list[t.Any], str]:
         """Provide pyDAL's Select protocol without changing QueryBuilder rendering."""
-        return [], self.to_sql()
+        # used as a subquery, which can reveal rows as well
+        query, select_args, select_kwargs = self._before_query({}, add_id=False)
+        self._require_read(query, select_args, *select_kwargs.values())
+        return [], str(self._get_db()(query)._select(*select_args, **select_kwargs))
 
     def __init__(
         self,
@@ -497,6 +516,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         self._permissions = merge_permissions(getattr(model, "_permissions", None), permissions)
         self.cross_joins = cross_joins or []
         self.deferred_queries = deferred_queries or []
+
+    def _require_read(self, *parts: t.Any) -> None:
+        """Require the read permission of this builder and of every (joined) table in these parts of its select."""
+        require_permission(self._permissions, "read")
+        for table in _tables_in(parts, self._get_db()):
+            # see TableMeta.__setattr__: the permissions of a model are on its table too, and an alias copies them
+            require_permission(getattr(table, "_permissions", None), "read")
 
     def _ensure_table_defined(self) -> Table:
         model = self.model
@@ -1093,7 +1119,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         other = relation.get_table(self._get_db())
         if other is parent or other is self.model or not relation.on or (own and _table_of(other)._tablename in own):
-            return other.with_alias(_join_alias(key, relation)), True
+            table = _table_of(other)
+            return t.cast(t.Type[TypedTable], alias_table(table, _join_alias(key, relation))), True
         return other, False
 
     def _collect_joined_tables(
@@ -1599,6 +1626,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         metadata: Metadata = self.metadata.copy()
 
         query, select_args, select_kwargs = self._before_query(metadata, add_id=add_id)
+        self._require_read(query, select_args, *select_kwargs.values())
 
         for fn_before in db._before_execute:
             fn_before(self)
@@ -1638,10 +1666,26 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         metadata: Metadata = self.metadata.copy()
 
-        if metadata.get("cache", {}).get("enabled") and (result := self._collect_cached(metadata, into)):
-            return result
+        # before looking in the cache, which can hold rows that may not be read here:
+        built: Metadata = {}
+        query, select_args, select_kwargs = self._before_query(built, add_id=add_id)
+        self._require_read(query, select_args, *select_kwargs.values())
 
-        query, select_args, select_kwargs = self._before_query(metadata, add_id=add_id)
+        if metadata.get("cache", {}).get("enabled"):
+            if _init:
+                # what `init` does to an instance can't be part of the key and isn't fully stored, so don't cache:
+                metadata["cache"] = metadata["cache"] | {"enabled": False}
+            elif result := self._collect_cached(metadata, into):
+                self._restrict_instances(result, into)
+                return result
+
+        metadata |= built
+
+        if (init := _init) and into is not self.model:
+
+            def _init(instance: _TypedTable, row: Row) -> None:
+                self._restrict_instances([instance], into)
+                init(instance, row)
 
         window_size = metadata.get("window_size", None)
         is_iterating = metadata.get("iterating", False)
@@ -1679,6 +1723,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             # assume structure of {'table': <data>} per row.
             # if that's not the case, return default behavior again
             typed_rows = self._collect_with_relationships(rows, metadata=metadata, _to=_to, _into=into, _init=_init)
+
+        self._restrict_instances(typed_rows, into)
 
         for fn_after in db._after_collect:
             fn_after(self, typed_rows, rows)
@@ -1718,7 +1764,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             is_model = target_db is not None and into in target_db._class_map.values()
             if target is None or (not is_model and str(target) == str(source)):
                 # only bound by collect_into, so it can follow to the same table of another database
-                into._borrow(db, source)
+                into._borrow(db, source, self.model._permissions)
                 return
 
         if target_db is db and str(target) == str(source):
@@ -1728,6 +1774,21 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             f"collect_into target '{into.__name__}' must be bound to table '{source}', got '{target}'"
             + ("" if target_db is db else " of another database"),
         )
+
+    def _restrict_instances(self, instances: t.Iterable[_TypedTable], into: t.Type[_TypedTable]) -> None:
+        """
+        Give the instances of a collect_into target the permissions of the table they come from.
+
+        The permissions of the target class don't have to match: it can be used for the same table on several databases.
+        """
+        if into is self.model:
+            return
+        permissions = merge_permissions(self.model._permissions)
+        if into in into._ensure_db()._class_map.values():
+            # a model with permissions of its own
+            permissions = merge_permissions(permissions, into._permissions)
+        for instance in instances:
+            instance.__dict__["_permissions"] = permissions
 
     def _collect_into_default_fields(self, into: t.Type[_TypedTable]) -> list[t.Any]:
         source = self.model._ensure_table_defined()
@@ -1825,52 +1886,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         return keys
 
-    def _selectable_orderby_fields(self, orderby: OrderBy | t.Iterable[OrderBy] | None) -> list[OrderBy]:
-        """Extract expressions that must be selected for a DISTINCT order by."""
-        if not orderby:
-            return []
-
-        if isinstance(orderby, (list, tuple, set)):
-            return [field for item in orderby for field in self._selectable_orderby_fields(item)]
-
-        if isinstance(orderby, str):
-            expression = orderby.rstrip()
-            for nulls_order in (" NULLS FIRST", " NULLS LAST"):
-                if expression.upper().endswith(nulls_order):
-                    expression = expression[: -len(nulls_order)].rstrip()
-                    break
-
-            expression_without_direction, _, direction = expression.rpartition(" ")
-            return [expression_without_direction if direction.upper() in {"ASC", "DESC"} else orderby]
-
-        if isinstance(orderby, Field):
-            return [orderby]
-
-        fields = []
-        first = getattr(orderby, "first", None)
-        second = getattr(orderby, "second", None)
-
-        if first is not None:  # pragma: no branch - an orderby expression with a second part has a first
-            fields.extend(self._selectable_orderby_fields(first))
-        if second is not None:
-            fields.extend(self._selectable_orderby_fields(second))
-
-        return fields
-
     def _select_distinct_ids_with_orderby_fields(self, query: Query, select_kwargs: SelectKwargs) -> str:
         db = self._get_db()
         model = self.model
         id_field = t.cast(TypedField[int], model.id)
-
-        # named, because a joined table's id can be among the orderby fields too:
-        select_args: list[OrderBy] = [t.cast(OrderBy, id_field.with_alias("typedal_paginate_id"))]
-        seen = {str(model.id)}
-
-        for field in self._selectable_orderby_fields(select_kwargs.get("orderby")):
-            key = str(field)
-            if key not in seen:
-                select_args.append(field)
-                seen.add(key)
 
         kwargs = select_kwargs.copy()
         limitby = kwargs.pop("limitby", None)
@@ -1879,9 +1898,11 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         sql_orderby = ", ".join(db._adapter.expand(field) for field in ordering)
         # Rank joined rows before reducing them to one entry per root. The first
         # occurrence in the requested ordering determines each root's page.
-        select_args.append(f"ROW_NUMBER() OVER (ORDER BY {sql_orderby}) AS typedal_paginate_position")
+        # The orderby fields are not selected themselves: PyDAL treats every selected string as raw SQL, so a value
+        # in an orderby expression (`~(Author.name == value)`) must only end up in the ORDER BY, which escapes it.
+        position = f"ROW_NUMBER() OVER (ORDER BY {sql_orderby}) AS typedal_paginate_position"
         kwargs["distinct"] = False
-        ids = db(query)._select(*select_args, **kwargs).rstrip(";")
+        ids = db(query)._select(id_field.with_alias("typedal_paginate_id"), position, **kwargs).rstrip(";")
         dialect = db._adapter.dialect
         id_column = dialect.quote("typedal_paginate_id")
         position_column = dialect.quote("typedal_paginate_position")
@@ -2099,6 +2120,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         if not (resolved.joined or options.get("join") or options.get("left")):
             self._validate_joins(query, [], [self.model.id], {}, resolved.joined)
+            self._require_read(query, distinct)
             return query, distinct
 
         # the left joins that the query or the counted field uses:
@@ -2108,12 +2130,14 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         left_joins = self._required_left_joins(names, joins.left)
         if left_joins or options.get("join"):
             joins.left = left_joins
+            self._require_read(query, distinct, joins.inner, joins.left)
             return self._count_sql_with_joins(db, query, distinct, joins, resolved.joined), distinct
 
         conditions: list[QueryLike] = [join.second for join in joins.inner if isinstance(join, Expression)]
         if all_left:
             conditions += joins.left_conditions
 
+        self._require_read(query, distinct, conditions)
         self._validate_joins(query, conditions, [self.model.id], {}, resolved.joined)
         for condition in conditions:
             query &= condition
@@ -2165,6 +2189,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         self._validate_joins(query, [], [self.model.id], {"join": joins.inner, "left": joins.left}, resolved.joined)
         for table in self.cross_joins:
             query &= table.id > 0
+        self._require_read(query, *options.values(), joins.inner, joins.left)
         if joins.inner:
             options["join"] = joins.inner
         if joins.left:
@@ -2181,6 +2206,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         query, select_args, select_kwargs = self._before_query({}, add_id=add_id)
         for option in ("limitby", "orderby", "orderby_on_limitby"):
             select_kwargs.pop(option, None)
+        self._require_read(query, select_args, *select_kwargs.values())
         fields = db._adapter.expand_all(select_args, {})
         # MySQL refuses two columns of the same name in a subquery
         named = [_with_name(field, f"typedal_{index}") for index, field in enumerate(fields)]

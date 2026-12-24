@@ -108,6 +108,14 @@ Permissions are currently available for:
 - `delete`
 
 Any permission you do not specify is treated as allowed by default.
+A denied operation raises a `PermissionError`, whether it is done via the model, a query, a `TypedRows` or a model instance.
+Without `read`, a table can't be used in another model's query either: not in a join (also when a relationship is loaded
+lazily, or by `.join()` without arguments), a filter, a selected field or a subquery. Methods that write a row, such as
+`insert()` and `update_or_insert()`, still return that row; `bulk_insert()` needs `read` as well.
+`truncate()` needs `delete`. `import_from_csv_file()` needs `insert`, `delete` when `restore=True`, and `update` for lines
+whose `unique` column (`uuid` by default) has a value that already exists, since those rows are updated.
+Permissions are part of TypeDAL's model API: use that for tables that have them. pyDAL-style access (`db.article`,
+`db(query)`, pyDAL rows), SQL from `.to_sql()` and schema changes such as `drop()` don't check them.
 Use this when a table should exist in the schema but should not be writable, or when you want to prevent reads from a given model entirely.
 
 ### Inheritance

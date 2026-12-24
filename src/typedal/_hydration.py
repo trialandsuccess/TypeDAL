@@ -12,6 +12,8 @@ from .tables import (
     TypedTable,
     _plain_storage,
     _TypedTable,
+    append_joined,
+    attach_joined,
     back_reference_names,
     drop_back_references,
     stock_hydration,
@@ -155,14 +157,11 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
 
 
 def _set_value(record: _TypedTable | Row, is_stock: bool, name: str, value: t.Any) -> None:
-    """`record[name] = value`; for a stock instance this does what TypedTable.__setattr__ does, only faster."""
-    if not is_stock:
-        record[name] = value
-        return
-    own = record.__dict__
-    own[name] = value
-    if name in own["_row"].__dict__:  # a reference: the related record replaces its id in the row too
-        own["_row"][name] = value
+    """`attach_joined(record, name, value)`, only faster for a stock instance where `name` is no reference column."""
+    if is_stock and name not in record.__dict__["_row"].__dict__:
+        record.__dict__[name] = value
+    else:
+        attach_joined(record, name, value)
 
 
 def _attach_relations(
@@ -197,7 +196,7 @@ def _attach_relations(
             _attach_relations(source, instance, node.is_stock, node.nested)
 
         if is_new and node.multiple:
-            (parent.__dict__ if parent_is_stock else parent)[node.column].append(instance)
+            append_joined(parent, node.column, instance)
         elif is_new:
             _set_value(parent, parent_is_stock, node.column, instance)
 

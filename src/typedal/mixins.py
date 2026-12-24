@@ -13,6 +13,7 @@ import warnings
 import weakref
 
 from pydal import DAL
+from pydal.helpers.classes import RecordOperator
 from pydal.validators import IS_NOT_IN_DB, ValidationError
 from slugify import slugify
 
@@ -20,8 +21,9 @@ from .core import TypeDAL
 from .fields import DatetimeField, StringField
 from .helpers import all_dict, filter_out
 from .relationships import Relationship, resolve_relationship_type
+from .rows import PaginatedRows, TypedRows
 from .tables import TableMeta, TypedTable, _TypedTable
-from .types import OpRow, Set, T_MetaInstance
+from .types import Field, OpRow, Reference, Row, Rows, Set, T_MetaInstance, Table
 
 
 class Mixin(_TypedTable, metaclass=TableMeta):
@@ -280,8 +282,8 @@ class _PydanticFields(t.NamedTuple):
 
     def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
         """Name and type of the fields that can be read right now."""
-        for field_name, (field_type, attribute) in self.fields.items():
-            if not getattr(attribute, "readable", True):
+        for field_name, (field_type, _) in self.fields.items():
+            if not model._is_readable(field_name):
                 continue
             if field_name not in self.checked:
                 model._ensure_pydantic_compatible_type(field_name, field_type)
@@ -295,6 +297,37 @@ _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tupl
 )
 
 
+def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
+    """`rows.as_dict()`, with every record as `_readable_dict` gives it."""
+    if isinstance(rows, TypedRows):
+        records = {idx: _readable_dict(record) for idx, record in rows.records.items()}
+        return {**rows.as_dict(), "data": records} if isinstance(rows, PaginatedRows) else records
+
+    tables = {field._table for field in rows.fields if isinstance(field, Field)}
+    table = tables.pop() if len(tables) == 1 else None
+    return {row["id"]: _readable_dict(row, table) for row in rows}
+
+
+def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict[str, t.Any]:
+    """`record.as_dict()` without the fields that have `readable=False`, also for the records inside it."""
+    data = record.as_dict()
+    for name in getattr(record, "_with", ()) if isinstance(record, TypedTable) else list(data):
+        value = record.get(name)
+        if isinstance(value, list):
+            data[name] = [_readable_dict(item) if isinstance(item, (TypedTable, Row)) else item for item in value]
+        elif isinstance(value, (TypedTable, Row)):
+            data[name] = _readable_dict(value)
+
+    if isinstance(record, TypedTable):
+        return {name: value for name, value in data.items() if type(record)._is_readable(name)}
+
+    if isinstance(operator := record.get("update_record"), RecordOperator):
+        # a selected row knows its table by name (an alias is gone after a commit)
+        table = getattr(operator.db, operator.tablename, table)
+    hidden = {field.name for field in table if not field.readable} if table is not None else set()
+    return {name: value for name, value in data.items() if name not in hidden}
+
+
 def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
     """Recursively convert pydantic-like values into plain JSON-compatible structures."""
     if values is None or type(values) in _DUMP_PRIMITIVES:
@@ -304,10 +337,17 @@ def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
         return {key: dump_pydantic(val, _shallow_nested) for key, val in values.items()}  # type: ignore
     if vtype is list or vtype is tuple or vtype is set:
         return [dump_pydantic(value, _shallow_nested) for value in values]  # type: ignore
-    if isinstance(values, PydanticMixin):
+    if isinstance(values, Reference):
+        # not joined, so only its id: the reference loads and keeps the whole row when a field of it is used
+        return int(values)  # type: ignore
+    elif isinstance(values, PydanticMixin):
         return values.model_dump(mode="json", _shallow=_shallow_nested)  # type: ignore
     elif isinstance(values, BaseModel):
         return values.model_dump(mode="json")  # type: ignore
+    elif isinstance(values, (TypedTable, Row)):
+        return dump_pydantic(_readable_dict(values), _shallow_nested)  # type: ignore
+    elif isinstance(values, Rows):
+        return dump_pydantic(_readable_rows(values), _shallow_nested)  # type: ignore
     elif callable(getattr(values, "as_dict", None)):
         return dump_pydantic(values.as_dict(), _shallow_nested)  # type: ignore
     elif callable(getattr(values, "as_list", None)):

@@ -326,6 +326,8 @@ Person.cache(ttl=60)
 
 Queries can be cached using the `.cache` operator. Cached rows are saved using `dill` in the `typedal_cache` table.
 It keeps track of dependencies to other tables. By default, this is all selected `id` columns (including joins).
+`collect_into(..., init=...)` always runs the query, since the effect of `init` can't be cached.
+
 You can specify specific id columns if you only want to have the cache depend on those.
 When some of the underlying data changes, the cache entry is invalidated and the data will be loaded fresh from the
 database when the query is next executed. When an `expire_at` or `ttl` is provided, data is also invalidated after that

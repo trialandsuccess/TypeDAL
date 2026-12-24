@@ -8,8 +8,10 @@ import functools
 import typing as t
 from decimal import Decimal, InvalidOperation
 
+from pydal.objects import Expression
+
 from .parsing import install_parse
-from .pydal_compat import BaseAdapter, SQLDialect
+from .pydal_compat import BaseAdapter, SQLAdapter, SQLDialect
 from .set_types import as_query, is_raw_sql
 from .updates import install_update
 from .upsert import install_upsert
@@ -86,6 +88,43 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
         compiler._adapt_for_bind = guarded
 
 
+def install_json_guard(adapter: SQLAdapter) -> None:
+    """
+    Escape strings that are compared with a json value.
+
+    PyDAL puts the string between quotes without escaping it (`_binary_cmp`, shared by `==`, `!=`, `<`, `>`, ...), both
+    for a json column and for a part of one (`json_key_value`, `json_path_value`). Patched on this dialect only.
+    """
+    dialect = adapter.dialect
+    compare = getattr(dialect, "_binary_cmp", None)
+    if compare is None:  # pragma: no cover - only on other PyDAL versions
+        return
+
+    def guarded(op: str, first: t.Any, second: t.Any, null_form: str | None, query_env: dict[str, t.Any]) -> str:
+        if first.type in ("json", "jsonb") and isinstance(second, str):
+            return f"({adapter.expand(first, query_env=query_env)} {op} {adapter.adapt(str(second))})"
+        return t.cast(str, compare(op, first, second, null_form, query_env))
+
+    setattr(dialect, "_binary_cmp", guarded)
+
+
+def install_join_filter_guard(adapter: SQLAdapter) -> None:
+    """
+    Apply the common and tenant filters of a joined table, whatever its ON condition is.
+
+    PyDAL only does that when the condition is a Query, so a raw one (`sql_expression()`) is turned into one.
+    """
+    dialect = adapter.dialect
+    on = dialect.on
+
+    def guarded(first: t.Any, second: t.Any, query_env: dict[str, t.Any] | None = None) -> str:
+        if isinstance(second, (Expression, str)):
+            second = as_query(adapter.db, second)
+        return t.cast(str, on(first, second, query_env=query_env or {}))
+
+    setattr(dialect, "on", guarded)
+
+
 def install_raw_condition_guard(adapter: BaseAdapter) -> None:
     """
     Keep a raw condition (`sql_expression()`) together when it is combined with another one, on this dialect only.
@@ -108,6 +147,9 @@ def install_raw_condition_guard(adapter: BaseAdapter) -> None:
 def install_extensions(adapter: BaseAdapter) -> None:
     """Install the guards, the upsert and affected-ID update extensions and the row parser on `adapter`."""
     install_decimal_guard(adapter)
+    if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
+        install_json_guard(adapter)
+        install_join_filter_guard(adapter)
     install_raw_condition_guard(adapter)
     install_upsert(adapter)
     install_update(adapter)

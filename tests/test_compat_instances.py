@@ -172,11 +172,6 @@ def test_methods_on_the_class_and_on_an_instance(idb: TypeDAL) -> None:
         fresh.as_dict()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="pre-existing: update_record copies PyDAL's RecordDeleter into the instance",
-)
 def test_delete_record_after_update_record(idb: TypeDAL) -> None:
     inst = first(InstThing)
     inst.update_record(name="saved")

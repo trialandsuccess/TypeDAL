@@ -27,6 +27,7 @@ from .types import (
     Rows,
     Set,
     T_MetaInstance,
+    require_permission,
 )
 
 
@@ -353,6 +354,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Update the current rows in the database with new_values.
         """
+        require_permission(self.model._permissions, "update")
         # cast to make mypy understand .id is a TypedField and not an int!
         table = t.cast(t.Type[TypedTable], self.model._ensure_table_defined())
 
@@ -364,6 +366,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
         """
         Delete the currently selected rows from the database.
         """
+        require_permission(self.model._permissions, "delete")
         # cast to make mypy understand .id is a TypedField and not an int!
         table = t.cast(t.Type[TypedTable], self.model._ensure_table_defined())
 
@@ -396,6 +399,8 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
 
         Using the querybuilder's .join() method is prefered!
         """
+        for selected in (field, *(fields or ())):
+            require_permission(getattr(getattr(selected, "_table", None), "_permissions", None), "read")
         # TypedField is an Expression, not a pydal Field, but carries the
         # .name/.tablename attributes join() actually reads.
         result = super().join(field, name, constraint, fields or [], orderby)  # ty: ignore[invalid-argument-type]
