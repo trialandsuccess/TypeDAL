@@ -7,38 +7,29 @@ import typing as t
 
 from configurablejson import ConfigurableJsonEncoder, JSONRule
 
+_DICT_METHODS = ("as_dict", "asdict", "_asdict", "_as_dict", "to_dict", "todict", "_todict", "_to_dict")
+
+
+def _default_encode(obj: t.Any) -> t.Any:
+    if type(obj) is set:
+        return list(obj)
+    for method_name in _DICT_METHODS:
+        if hasattr(obj, method_name):
+            return getattr(obj, method_name)()
+    if hasattr(obj, "__json__"):
+        return obj.__json__() if callable(obj.__json__) else obj.__json__
+    if hasattr(obj, "__dict__"):
+        return obj.__dict__
+    return str(obj)
+
 
 class SerializedJson(ConfigurableJsonEncoder):
     """
     Custom encoder class with slightly improved defaults.
     """
 
-    def _default(self, o: t.Any) -> t.Any:  # pragma: no cover
-        if hasattr(o, "as_dict"):
-            return o.as_dict()
-        elif hasattr(o, "asdict"):
-            return o.asdict()
-        elif hasattr(o, "_asdict"):
-            return o._asdict()
-        elif hasattr(o, "_as_dict"):
-            return o._as_dict()
-        elif hasattr(o, "to_dict"):
-            return o.to_dict()
-        elif hasattr(o, "todict"):
-            return o.todict()
-        elif hasattr(o, "_todict"):
-            return o._todict()
-        elif hasattr(o, "_to_dict"):
-            return o._to_dict()
-        elif hasattr(o, "__json__"):
-            if callable(o.__json__):
-                return o.__json__()
-            else:
-                return o.__json__
-        elif hasattr(o, "__dict__"):
-            return o.__dict__
-
-        return str(o)
+    def _default(self, o: t.Any) -> t.Any:
+        return _default_encode(o)
 
     @t.overload
     def rules(self, o: t.Any, with_default: t.Literal[False]) -> JSONRule | None:
@@ -71,4 +62,6 @@ def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str
     """
     Encode anything to JSON with some improved defaults.
     """
-    return json.dumps(something, indent=indent, cls=SerializedJson, **kw)
+    if "cls" not in kw and kw.get("default") is None:
+        kw["default"] = _default_encode
+    return json.dumps(something, indent=indent, **kw)

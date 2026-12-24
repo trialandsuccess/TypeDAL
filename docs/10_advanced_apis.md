@@ -228,6 +228,17 @@ typedal typescript.generate --output-file src/types/typedal.ts
 Configuration details for `typescript.generate` (including `typescript_output`) are documented in
 [7. Configuration](./7_configuration.md).
 
+## Performance
+
+TypeDAL makes common queries faster than plain PyDAL without any setup.
+
+- On PostgreSQL and SQLite 3.35+, `bulk_insert()` inserts rows in batches of up to 500. If one row in a batch fails,
+  none of the rows in that batch are inserted.
+- `first()` and `chunk()` skip the total row count, so they don't set `metadata["pagination"]`. Use `paginate()` when
+  you need pagination metadata.
+- Custom PyDAL subclasses fall back to PyDAL's normal path. Monkeypatching methods on PyDAL's built-in classes isn't
+  supported.
+
 ---
 
 Want the ORM without blocking the event loop?

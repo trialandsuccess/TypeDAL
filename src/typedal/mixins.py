@@ -10,8 +10,10 @@ import os
 import types
 import typing as t
 import warnings
+import weakref
 
 from pydal import DAL
+from pydal.helpers.classes import RecordOperator
 from pydal.validators import IS_NOT_IN_DB, ValidationError
 from slugify import slugify
 
@@ -19,8 +21,14 @@ from .core import TypeDAL
 from .fields import DatetimeField, StringField
 from .helpers import all_dict, filter_out
 from .relationships import Relationship, resolve_relationship_type
+from .rows import PaginatedRows, TypedRows
 from .tables import TableMeta, TypedTable, _TypedTable
-from .types import OpRow, Set, T_MetaInstance
+from .types import Field, OpRow, Reference, Row, Rows, Set, T_MetaInstance, Table
+
+_DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
+_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class Mixin(_TypedTable, metaclass=TableMeta):
@@ -106,7 +114,7 @@ class HAS_UNIQUE_SLUG(IS_NOT_IN_DB):
         """
         super().__init__(db, field, error_message)
 
-    def validate[T](self, original: T, record_id: t.Optional[int] = None) -> T:  # ty: ignore[invalid-method-override]
+    def validate[T](self, original: T, record_id: t.Optional[int] = None) -> T:  # ty: ignore[lost-keyword-for-regular-parameter]
         """
         Performs checks to see if the slug already exists for a different row.
         """
@@ -267,12 +275,71 @@ except ImportError:
     BaseModel = BaseModeProtocol
 
 
+class _PydanticFields(t.NamedTuple):
+    fields: dict[str, tuple[t.Any, t.Any]]  # maps each field name to its type and model attribute
+    relationship_names: frozenset[str]
+    checked: set[str]
+
+    def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
+        for field_name, (field_type, _) in self.fields.items():
+            # check each field's `readable` setting every time because it can change
+            if not model._is_readable(field_name):
+                continue
+            if field_name not in self.checked:
+                model._ensure_pydantic_compatible_type(field_name, field_type)
+                self.checked.add(field_name)
+            yield field_name, field_type
+
+
+def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
+    if isinstance(rows, TypedRows):
+        records = {idx: _readable_dict(record) for idx, record in rows.records.items()}
+        return {**rows.as_dict(), "data": records} if isinstance(rows, PaginatedRows) else records
+
+    tables = {field._table for field in rows.fields if isinstance(field, Field)}
+    table = tables.pop() if len(tables) == 1 else None
+    return {row["id"]: _readable_dict(row, table) for row in rows}
+
+
+def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict[str, t.Any]:
+    data = record.as_dict()
+    for name in getattr(record, "_with", ()) if isinstance(record, TypedTable) else list(data):
+        value = record.get(name)
+        if isinstance(value, list):
+            data[name] = [_readable_dict(item) if isinstance(item, (TypedTable, Row)) else item for item in value]
+        elif isinstance(value, (TypedTable, Row)):
+            data[name] = _readable_dict(value)
+
+    if isinstance(record, TypedTable):
+        return {name: value for name, value in data.items() if type(record)._is_readable(name)}
+
+    if isinstance(operator := record.get("update_record"), RecordOperator):
+        # use the table name stored on the row because a commit removes the alias
+        table = getattr(operator.db, operator.tablename, table)
+    hidden = {field.name for field in table if not field.readable} if table is not None else set()
+    return {name: value for name, value in data.items() if name not in hidden}
+
+
 def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
     """Recursively convert pydantic-like values into plain JSON-compatible structures."""
-    if isinstance(values, PydanticMixin):
+    if values is None or type(values) in _DUMP_PRIMITIVES:
+        return values
+    vtype = type(values)
+    if vtype is dict:
+        return {key: dump_pydantic(val, _shallow_nested) for key, val in values.items()}  # type: ignore
+    if vtype is list or vtype is tuple or vtype is set:
+        return [dump_pydantic(value, _shallow_nested) for value in values]  # type: ignore
+    if isinstance(values, Reference):
+        # Return only the reference ID so unjoined rows aren't lazy-loaded.
+        return int(values)  # type: ignore
+    elif isinstance(values, PydanticMixin):
         return values.model_dump(mode="json", _shallow=_shallow_nested)  # type: ignore
     elif isinstance(values, BaseModel):
         return values.model_dump(mode="json")  # type: ignore
+    elif isinstance(values, (TypedTable, Row)):
+        return dump_pydantic(_readable_dict(values), _shallow_nested)  # type: ignore
+    elif isinstance(values, Rows):
+        return dump_pydantic(_readable_rows(values), _shallow_nested)  # type: ignore
     elif callable(getattr(values, "as_dict", None)):
         return dump_pydantic(values.as_dict(), _shallow_nested)  # type: ignore
     elif callable(getattr(values, "as_list", None)):
@@ -348,29 +415,56 @@ class PydanticMixin(Mixin):
         return relationship_fields
 
     @classmethod
+    def _pydantic_fields_cached(
+        cls,
+        include_relationships: bool = False,
+        include_properties: bool = False,
+    ) -> _PydanticFields:
+        db = getattr(cls, "_db", None)
+        version = db._builder.models_version if db is not None else None
+        cached_version, by_options = _PYDANTIC_FIELDS_CACHE.get(cls, (None, None))
+        if by_options is None or cached_version is not version:
+            by_options = {}
+            _PYDANTIC_FIELDS_CACHE[cls] = version, by_options
+
+        options = (include_relationships, include_properties)
+        if (cached := by_options.get(options)) is not None:
+            return cached
+
+        full_dict = all_dict(cls)
+        fields = cls._collect_model_fields(
+            include_relationships=include_relationships,
+            include_properties=include_properties,
+            relationship_fields=cls._typedal_collect_relationship_fields(full_dict),
+            include_unreadable=True,
+        )
+        result = by_options[options] = _PydanticFields(
+            {
+                field_name: (field_type, full_dict.get(field_name, getattr(cls, field_name, None)))
+                for field_name, field_type in fields.items()
+            },
+            frozenset(cls.get_relationships()) if hasattr(cls, "get_relationships") else frozenset(),
+            set(),
+        )
+        return result
+
+    @classmethod
     def _pydantic_fields(
         cls,
         *,
         include_relationships: bool = False,
         include_properties: bool = False,
     ) -> dict[str, t.Any]:
-        full_dict = all_dict(cls)
-        relationship_fields = cls._typedal_collect_relationship_fields(full_dict)
-        fields = cls._collect_model_fields(
+        cached = cls._pydantic_fields_cached(
             include_relationships=include_relationships,
             include_properties=include_properties,
-            relationship_fields=relationship_fields,
         )
-
-        for field_name, field_type in fields.items():
-            cls._ensure_pydantic_compatible_type(field_name, field_type)
-
-        return fields
+        return dict(cached.readable(cls))
 
     @staticmethod
     def _make_instance_converter(model_cls: type, fields: dict[str, t.Any]) -> t.Callable[[t.Any], t.Any]:
         _PRIMITIVES = (str, float, bool, bytes)
-        relationship_names = set(model_cls.get_relationships()) if hasattr(model_cls, "get_relationships") else set()  # ty: ignore[call-non-callable]
+        relationship_names = set(model_cls.get_relationships()) if hasattr(model_cls, "get_relationships") else set()  # ty: ignore[not-callable]
 
         def convert(value: t.Any) -> t.Any:
             if isinstance(value, dict):
@@ -526,6 +620,7 @@ class PydanticMixin(Mixin):
                 handler=handler,
                 include_relationships=True,
                 include_properties=True,
+                _fields=fields,
                 _required_fields=property_names,
             ),
         )
@@ -542,15 +637,16 @@ class PydanticMixin(Mixin):
     def model_dump(self, mode: str = "python", *, _shallow: bool = False) -> dict[str, t.Any]:
         """Serialize this model to a dict, with optional shallow nested output."""
         cls = type(self)
-        relationship_names = set(cls.get_relationships())
-        data: dict[str, t.Any] = {}
-        for field_name in self._pydantic_fields(
+        cached = cls._pydantic_fields_cached(
             include_relationships=not _shallow,
             include_properties=not _shallow,
-        ):
+        )
+        own = self.__dict__
+        data: dict[str, t.Any] = {}
+        for field_name, _ in cached.readable(cls):
             # Only include relationship data that was already selected/joined.
             # This prevents model_dump from triggering lazy-loading queries.
-            if field_name in relationship_names and field_name not in self.__dict__:
+            if field_name in cached.relationship_names and field_name not in own:
                 continue
 
             data[field_name] = getattr(self, field_name, None)

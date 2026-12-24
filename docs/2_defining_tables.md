@@ -107,8 +107,47 @@ Permissions are currently available for:
 - `update`
 - `delete`
 
-Any permission you do not specify is treated as allowed by default.
-Use this when a table should exist in the schema but should not be writable, or when you want to prevent reads from a given model entirely.
+TypeDAL allows operations by default. Calling a denied operation raises `PermissionError`.
+Use permissions to make a table read-only or block reads entirely.
+
+| Operation                                                           | Required permissions                                                   |
+|---------------------------------------------------------------------|------------------------------------------------------------------------|
+| Join the table from another model or use it in a filter or subquery | `read`                                                                 |
+| `bulk_insert()`                                                     | `insert` and `read`                                                    |
+| `truncate()`                                                        | `delete`                                                               |
+| `import_from_csv_file()`                                            | `insert`, `update` for existing rows, and `delete` with `restore=True` |
+
+PyDAL-style access such as `db.article` and `db(query)` skips permission checks.
+
+### Inheritance
+
+A model or mixin can redeclare an inherited field. The new declaration replaces the entire inherited field, including
+options such as `readable=False` and `writable=False`:
+
+```python
+class Base(TypedTable):
+    name: str
+    score = TypedField(int, default=1)
+
+
+@db.define()
+class Child(Base):
+    name: str | None  # can be empty here
+    score = TypedField(int, default=2)
+```
+
+Since 7.0, redeclaring a field also updates its database column, including its type, `notnull`, and `length`.
+Repeat `readable=False` or `writable=False` on the new field if you want to keep them.
+
+### Unknown names
+
+Since 7.0, accessing a missing field like `MyTable.no_such_field` raises `AttributeError`.
+Use `hasattr(MyTable, name)` or `getattr(MyTable, name, None)` when a field is optional, such as in a shared mixin.
+
+### One model on several databases
+
+If you define `Person` on two databases, `Person.where(...)` uses the database where `Person` was defined last.
+Use `db1.person` directly for the first database, or define a separate model class per database.
 
 # Hooks
 

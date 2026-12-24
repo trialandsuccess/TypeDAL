@@ -314,8 +314,8 @@ from typedal.types import Field
 
 db = TypeDAL()
 
-reveal_type(db) # revealed: typedal.core.TypeDAL
-reveal_type(db.some_table) # revealed: pydal.objects.Table
+reveal_type(db)  # revealed: typedal.core.TypeDAL
+reveal_type(db.some_table)  # revealed: pydal.objects.Table
 reveal_type(db.some_table.some_field)  # revealed: pydal.objects.Field
 field: Field = db.some_table.some_field
 ```
@@ -326,7 +326,9 @@ field: Field = db.some_table.some_field
 from pydal import DAL  # type: ignore[import-untyped]
 from typedal.core import TypeDAL
 
+
 def accepts_pydal_dal(database: DAL) -> None: ...
+
 
 typedal = TypeDAL()
 accepts_pydal_dal(typedal)

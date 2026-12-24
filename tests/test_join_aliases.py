@@ -155,6 +155,7 @@ def test_custom_on_intermediate_join_filter_counts_and_paginates():
     db = TypeDAL("sqlite:memory")
 
     try:
+
         @db.define()
         class Parent(TypedTable):
             name: str
@@ -364,8 +365,10 @@ def test_cache_key_does_not_depend_on_alias_hashes():
     def build():
         # every join() clones the relationship, so each builder gets its own alias hashes;
         # 'replies' is joined without an alias, so Comment keeps its table name
-        return Article.join("replies", "critic").where(lambda article, critic: critic.name == "bob").where(
-            Comment.body == "meh"
+        return (
+            Article.join("replies", "critic")
+            .where(lambda article, critic: critic.name == "bob")
+            .where(Comment.body == "meh")
         )
 
     first, second = build(), build()

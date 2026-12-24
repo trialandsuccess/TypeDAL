@@ -21,6 +21,7 @@ from .fields import TypedField, is_typed_field
 from .helpers import (
     all_annotations,
     all_dict,
+    annotated_later,
     filter_out,
     instanciate,
     is_union,
@@ -48,7 +49,7 @@ class IS_IN_ENUM(Validator):
         self.etype = etype
         self.error_message = error_message
 
-    def validate(self, value: t.Any, _record_id: int | None = None) -> t.Any:  # ty: ignore[invalid-method-override]
+    def validate(self, value: t.Any, _record_id: int | None = None) -> t.Any:  # ty: ignore[lost-keyword-for-regular-parameter]
         """Validate and normalize an enum-compatible value."""
         if value not in self.etype:
             raise ValidationError(self.translator(self.error_message))
@@ -66,6 +67,8 @@ class TableDefinitionBuilder:
         """
         self.db = db
         self.class_map: dict[str, t.Type["TypedTable"]] = {}
+        # Replaced whenever a model is defined to invalidate model caches.
+        self.models_version = object()
 
     def define[T: t.Any](self, cls: t.Type[T], **kwargs: t.Unpack[DefineKwargs]) -> t.Type[T]:
         """Build and register a table from a TypedTable class."""
@@ -73,7 +76,9 @@ class TableDefinitionBuilder:
         full_dict = all_dict(cls)
         tablename = to_snake(cls.__name__)
         annotations = all_annotations(cls)
-        annotations |= {k: t.cast(type, v) for k, v in full_dict.items() if is_typed_field(v)}
+        annotations |= {
+            k: t.cast(type, v) for k, v in full_dict.items() if is_typed_field(v) and not annotated_later(cls, k)
+        }
         annotations = {k: v for k, v in annotations.items() if not k.startswith("_")}
 
         typedfields: dict[str, TypedField[t.Any]] = {
@@ -92,7 +97,13 @@ class TableDefinitionBuilder:
             setattr(cls, key, clone)
             typedfields[key] = clone
 
-        relationships = filter_out(full_dict, Relationship) | relationships | filter_out(other_kwargs, Relationship)  # type: ignore
+        inherited = {
+            # a subclass can replace an inherited relationship with a field of the same name
+            k: v
+            for k, v in filter_out(full_dict, Relationship).items()
+            if not (k in fields and annotated_later(cls, k))
+        }
+        relationships = inherited | relationships | filter_out(other_kwargs, Relationship)  # type: ignore
 
         reference_field_keys = [
             k for k, v in fields.items() if str(v.type).split(" ")[0] in ("list:reference", "reference")
@@ -121,6 +132,7 @@ class TableDefinitionBuilder:
             self.class_map[str(table)] = cls  # tablename - pydal name
             self.class_map[cls.__name__] = cls  # TableName - typedal name
             self.class_map[table._rname] = cls  # table_model - sql name
+            self.models_version = object()
             cls.__on_define__(self.db)
         else:
             warnings.warn(
@@ -129,12 +141,11 @@ class TableDefinitionBuilder:
             )
 
         if not tablename.startswith("typedal_") and cache_dependency:
-            from .caching import _remove_cache, _remove_cache_after_update, remove_cache_for_table
+            from .caching import AfterInsertCacheHook, AfterUpdateCacheHook, BeforeDeleteCacheHook
 
-            db = self.db
-            table._after_insert.append(lambda _row, _id: remove_cache_for_table(db, tablename))
-            table._after_update.append(lambda rows, _row: _remove_cache_after_update(db, rows, tablename))
-            table._before_delete.append(lambda s: _remove_cache(db, s, tablename))
+            table._after_insert.append(AfterInsertCacheHook(self.db, tablename))
+            table._after_update.append(AfterUpdateCacheHook(self.db, tablename))
+            table._before_delete.append(BeforeDeleteCacheHook(self.db, tablename))
 
         return cls
 

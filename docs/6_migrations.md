@@ -89,6 +89,9 @@ You can however overwrite the behavior as defined in the config. See all options
 typedal migrations.run --help
 ```
 
+`migrations.run` and `migrations.fake` ignore edwh-migrate environment variables such as `MIGRATE_URI`.
+Use TypeDAL's config or a flag.
+
 ## Related: TypeScript generation
 
 If you also want TypeScript types from your TypeDAL models, use:

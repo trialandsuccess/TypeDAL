@@ -11,9 +11,15 @@ db.person.insert(name="Bob")
 
 # typedal:
 Person.insert(name="Bob")
+
+# insert multiple rows at once:
+Person.bulk_insert([{"name": "Bob"}, {"name": "Alice"}])
 ```
 
 Where pydal returns the ID of the newly inserted row, TypeDAL will return a Person instance.
+
+`bulk_insert()` inserts a list of dicts and returns the new rows as `TypedRows`.
+See [Performance](./10_advanced_apis.md#performance) for batching details.
 
 ## Select
 
@@ -82,10 +88,18 @@ In pydal, this is the part that would be in `db(...)`.
 Can be used in multiple ways:
 
 - `.where(query)` -> with a direct query such as `query = (Table.id == 5)`
-- `.where(lambda table: table.id == 5)` -> with a query via a lambda
+- `.where(lambda table: table.id == 5)` -> with a lambda
 - `.where(id=5)` -> via keyword arguments
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
+
+A lambda can return `None` to skip the filter, or `False` to match no rows:
+
+```python
+Person.where(lambda person: person.name == name if name else None)
+```
+
+Any other return value that isn't a condition raises `ValueError`.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -167,6 +181,30 @@ This can be overwritten with the `method` keyword argument (left or inner)
 Person.join("articles", method="inner")  # will only yield persons that have related articles
 ```
 
+Every relationship nested under a left join also uses a left join. For example,
+`Person.join("articles.main_tag")` keeps persons without articles.
+
+Use `condition_and` to add a filter to a join, or `condition` to replace the relationship's condition.
+Both accept a lambda or a query. On a path like `"articles.comments"`, `condition_and` applies to the last
+relationship:
+
+```python
+Person.join("articles", condition_and=lambda person, article: article.published == True)
+Person.join("articles", condition_and=Article.published == True)  # the same
+Person.join("articles.comments", condition_and=lambda article, comment: comment.approved == True)
+```
+
+Calling `join()` on the same relationship again merges nested joins and keeps options you omit.
+Passing a new `condition_and` replaces the previous one:
+
+```python
+published = Person.join("articles", method="inner", condition_and=Article.published == True)
+published.join("articles.comments")  # still an inner join, with only published articles
+```
+
+You can combine `select(join=..., left=...)` with relationship joins. Plain table references in those conditions point
+to the joined relationship. If several relationships join the same table, TypeDAL raises `AliasedTableMismatchError`.
+
 For more details about relationships and joins, see [4. Relationships](./4_relationships.md).
 
 ### cross_join
@@ -221,6 +259,9 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
 
+On a query builder, `delete()` and `update()` affect only the rows within `limitby`, using the same `orderby` and
+inner joins as `collect()`. Both raise `ValueError` with `groupby` or `having`.
+
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.
 
@@ -271,6 +312,7 @@ Person.cache(ttl=60)
 
 Queries can be cached using the `.cache` operator. Cached rows are saved using `dill` in the `typedal_cache` table.
 It keeps track of dependencies to other tables. By default, this is all selected `id` columns (including joins).
+
 You can specify specific id columns if you only want to have the cache depend on those.
 When some of the underlying data changes, the cache entry is invalidated and the data will be loaded fresh from the
 database when the query is next executed. When an `expire_at` or `ttl` is provided, data is also invalidated after that
@@ -281,9 +323,9 @@ time.
 class ...
 ```
 
-In order to enable this functionality, TypeDAL adds a `before update` and `before delete` hook to your tables,
-which manages the dependencies. You can disable this behavior by passing `cache_dependency=False` to `db.define`.
-Be aware doing this might break some caching functionality!
+To support cache invalidation, TypeDAL adds `after_insert`, `after_update`, and `before_delete` hooks to your tables.
+You can disable these hooks by passing `cache_dependency=False` to `db.define`. Disabling the hooks may break some
+caching features.
 
 **Note:** For caching function results (instead of just query results),
 see [9. Function Memoization](./9_memoization.md).
@@ -314,7 +356,8 @@ Supported flags are `read`, `insert`, `update`, and `delete`.
 
 The Query Builder has a few operations that don't return a new builder instance:
 
-- count: get the number of rows this query matches
+- count: get the number of matching rows. With `groupby`, count groups passing `having`. With `distinct=True`, count
+  distinct rows.
 - collect: get a TypedRows result set of items matching your query, possibly with relationships loaded (if .join was
   used). TypedRows is almost the same as
   pydal [Rows](http://www.web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#select), except they can

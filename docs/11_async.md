@@ -191,11 +191,29 @@ otherwise be inherited by every child task, and two tasks interleaving statement
 connection is precisely the corruption a transaction exists to prevent. Children get their own
 worker, their own connection, and flat autocommit semantics.
 
-If you need concurrent work to share one transaction, do it the other way around: put the whole
-unit in one `run_sync` callback.
+If concurrent tasks need to share one transaction, put the work in one `run_sync()` callback or pass the open `session`
+and call `session.run_sync()` from each task:
 
-Nesting `db.session()` inside an existing session in the same task joins the outer one: one
-transaction, not two. There are no savepoints.
+```python
+async with db.session() as session:
+    await asyncio.gather(
+        session.run_sync(Author.insert, name="Alice"),
+        session.run_sync(Author.insert, name="Bob"),
+    )
+```
+
+Calls on the same session run one at a time and share one transaction. Wait for those tasks before the `async with`
+block exits. Entering a session from another task, or calling `run_sync()` outside its `async with` block, raises
+`RuntimeError`.
+
+Nesting `db.session()` or re-entering the same session in the same task joins the outer transaction. There are no
+savepoints.
+
+### Context variables
+
+Worker threads inherit the calling task's `ContextVar` values, so hooks, filters, and `run_sync()` callbacks can read
+them. Changes made inside a worker thread don't carry back to the calling task, so call `var.set(...)` in the task
+itself.
 
 ## Concurrency and connections
 
@@ -221,6 +239,20 @@ model py4web and web2py use.
 
 `await db.close_async()` stops the worker threads and closes their connections. `db.close()` does it
 too, so this is only needed when the database outlives its async usage.
+
+### Read-only workers
+
+On PostgreSQL with `psycopg2`, TypeDAL can run simple async reads on separate read-only autocommit connections.
+Read-only autocommit connections cut round trips on remote databases. The feature is off by default:
+
+```python
+db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
+```
+
+These connections are in addition to `async_workers`, so this example can open up to eight connections.
+Writes and all calls inside `db.session()` still use the regular workers.
+If a read query attempts a write on PostgreSQL, TypeDAL retries the query on a regular worker. Keep `.where()` lambdas
+free of side effects.
 
 ### SQLite
 

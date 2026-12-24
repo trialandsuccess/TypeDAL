@@ -7,6 +7,7 @@ from __future__ import annotations
 # noinspection PyUnusedImports
 import asyncio
 import datetime as dt
+import functools
 import sys
 import typing as t
 import warnings
@@ -14,13 +15,16 @@ from pathlib import Path
 from typing import Optional
 
 import pydal
+from pydal.base import TABLE_ARGS
 from pydal.helpers.classes import ExecutionHandler
 
 from .asynchronous import (
     AsyncSession,
     BlockingAccessHandler,
     ConnectionWorkerPool,
+    ReadWorker,
     current_session,
+    read_workers_supported,
     run_async,
 )
 from .config import LazyPolicy, TypeDALConfig, default_async_workers, load_config
@@ -33,6 +37,7 @@ from .helpers import (
     to_snake,
 )
 from .serializers.typescript import TypedDictRegistry
+from .set_types import is_raw_condition, set_for
 
 # noinspection PyUnusedImports
 from .types import CacheStatus, Expression, Field, Template, UpdateSet
@@ -63,6 +68,14 @@ def _expression_subclasses() -> t.Iterator[type[Expression]]:
                 stack.append(subclass)
 
     return iter(seen)
+
+
+@functools.cache
+def _own_attributes(cls: type) -> frozenset[str]:
+    """
+    Return public attribute names defined on `cls` that do not exist on `pydal.DAL`.
+    """
+    return frozenset(name for name in dir(cls) if not name.startswith("_") and not hasattr(pydal.DAL, name))
 
 
 def _purge_dialect_expressions(adapter: t.Any) -> None:
@@ -227,6 +240,7 @@ class TypeDAL(_TypeDALBase):
 
     # thread offload engine backing every `*_async` method (see typedal.asynchronous):
     _async_workers: ConnectionWorkerPool
+    _async_readers: ConnectionWorkerPool | None
 
     # pydal runs these around every statement; drop BlockingAccessHandler to disable the guard.
     execution_handlers: list[type[ExecutionHandler]] = [
@@ -266,6 +280,7 @@ class TypeDAL(_TypeDALBase):
         config: Optional[TypeDALConfig] = None,
         lazy_policy: LazyPolicy | None = None,
         async_workers: Optional[int] = None,  # default: `default_async_workers(pool_size)`
+        async_read_workers: Optional[int] = None,
     ) -> None:
         """
         Adds some internal tables after calling pydal's default init.
@@ -286,6 +301,7 @@ class TypeDAL(_TypeDALBase):
             pool_size=pool_size,
             lazy_policy=lazy_policy,
             async_workers=async_workers,
+            async_read_workers=async_read_workers,
         )
 
         if async_workers is None and derived_workers:
@@ -305,6 +321,7 @@ class TypeDAL(_TypeDALBase):
         # session that awaits another one (a child task, say) waits for a worker that is only
         # released when it itself finishes. no threads are started until the first async call.
         self._async_workers = ConnectionWorkerPool(self, config.async_workers)
+        self._async_readers = None
 
         if config.folder:
             Path(config.folder).mkdir(exist_ok=True)
@@ -337,8 +354,39 @@ class TypeDAL(_TypeDALBase):
 
         install_extensions(self._adapter)
 
+        if config.async_read_workers > 0 and read_workers_supported(self._adapter):
+            self._async_readers = ConnectionWorkerPool(
+                self, config.async_read_workers, worker_class=ReadWorker, name="typedal-async-read"
+            )
+
         if config.caching:
             define_cache_models(self)
+
+    def define_table(self, tablename: str, *fields: Field | Table | str, **kwargs: t.Any) -> Table:
+        """
+        Define a pydal table, allowing names that collide with TypeDAL attributes.
+
+        pydal rejects table names that already exist as attributes on the DAL instance. For names added by
+        TypeDAL, this defines the table and binds it to `db.<tablename>`, shadowing the attribute on this
+        instance only. TypeDAL calls its own methods via the class; callers can reach a shadowed method the
+        same way (e.g. `TypeDAL.session(db)`).
+        """
+        if not isinstance(tablename, str) or tablename in self.tables or tablename not in _own_attributes(type(self)):
+            # redefines pass through: pydal skips its attribute check for tables already in self.tables
+            return super().define_table(tablename, *fields, **kwargs)
+
+        # pydal's define_table checks, without hasattr(self, tablename):
+        if invalid_kwargs := set(kwargs) - TABLE_ARGS:
+            raise SyntaxError(f'invalid table "{tablename}" attributes: {invalid_kwargs}')
+        if not fields and "fields" in kwargs:
+            fields = kwargs["fields"]
+        if self._check_reserved:
+            self.check_reserved_keyword(tablename)
+
+        # define eagerly: lazy tables rely on __getattr__, which is bypassed when a class attribute exists
+        table = self.lazy_define_table(tablename, *fields, **kwargs)
+        self.tables.append(tablename)
+        return table
 
     def session(self) -> AsyncSession:
         """
@@ -391,11 +439,18 @@ class TypeDAL(_TypeDALBase):
 
         Only needed when the database outlives its async usage; `close()` does this too.
         """
-        await asyncio.get_running_loop().run_in_executor(None, self._async_workers.shutdown)
+        await asyncio.get_running_loop().run_in_executor(None, self._shutdown_async_workers)
+
+    def _shutdown_async_workers(self) -> None:
+        try:
+            self._async_workers.shutdown()
+        finally:
+            if self._async_readers is not None:
+                self._async_readers.shutdown()
 
     def close(self) -> None:
         """Close the database connection and unbind all defined TypedTable models."""
-        self._async_workers.shutdown()
+        self._shutdown_async_workers()
         adapter = self._adapter
         try:
             super().close()
@@ -451,11 +506,12 @@ class TypeDAL(_TypeDALBase):
         Try to define a model with migrate or fall back to fake migrate.
         """
         try:
-            return self.define(model, migrate=self._migrate)
+            return type(self).define(self, model, migrate=self._migrate)
         except Exception as e:
             # clean up:
             self.rollback()
-            if (tablename := self.to_snake(model.__name__)) and tablename in dir(self):  # pragma: no branch
+            # check instance attributes only so a matching class method is not passed to delattr
+            if (tablename := type(self).to_snake(model.__name__)) and tablename in vars(self):  # pragma: no branch
                 delattr(self, tablename)
 
             if verbose:
@@ -467,7 +523,7 @@ class TypeDAL(_TypeDALBase):
                 )
 
             # try again:
-            return self.define(model, migrate=self._migrate, fake_migrate=self._migrate, redefine=True)
+            return type(self).define(self, model, migrate=self._migrate, fake_migrate=self._migrate, redefine=True)
 
     default_kwargs: t.ClassVar[AnyDict] = {
         # fields are 'required' (notnull) by default:
@@ -562,8 +618,10 @@ class TypeDAL(_TypeDALBase):
 
     def where(self, query: T_Query | AnyDict | None = None, ignore_common_filters: bool | None = None) -> "UpdateSet":
         """Build a PyDAL Set with TypeDAL's affected-ID update callbacks."""
-        rows = super().where(query, ignore_common_filters=ignore_common_filters)
-        return UpdateSet(self, rows.query)
+        condition: t.Any = query
+        if not is_raw_condition(condition):
+            condition = super().where(query, ignore_common_filters=ignore_common_filters).query
+        return set_for(self, condition, ignore_common_filters)
 
     def __getitem__(self, key: str) -> "Table":
         """
@@ -727,7 +785,7 @@ class TypeDAL(_TypeDALBase):
             names = {
                 model.__name__
                 for table in tables
-                if (model := (self.find_model(table) if isinstance(table, str) else table))
+                if (model := (type(self).find_model(self, table) if isinstance(table, str) else table))
             }
 
             do_filter = lambda name: name in names  # noqa: E731

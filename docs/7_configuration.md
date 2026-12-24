@@ -31,6 +31,8 @@ async_workers = 4
   Can be overridden per relationship. See [4. Relationships](./4_relationships.md) for details.
 - **`async_workers`**: Worker threads (and thus connections) behind the async API
   (default: `max(4, pool_size)`). See [11. Async](./11_async.md).
+- **`async_read_workers`**: Extra read-only connections for async reads on PostgreSQL with `psycopg2` (default: `0`).
+  See [Read-only workers](./11_async.md#read-only-workers).
 
 ## Migrations
 
@@ -179,7 +181,8 @@ database = "psql://user:${DB_PASSWORD:defaultpass}@host:5432/database"
 DB_PASSWORD="secretpassword"
 ```
 
-Use `${VAR:default}` syntax. If `VAR` is not set, `default` is used.
+Use `${VAR:default}` in `pyproject.toml`. If `VAR` is not set, TypeDAL uses `default`.
+Variable interpolation works only in `pyproject.toml`, not in `.env`.
 
 ## TypeDAL() Constructor Options
 
@@ -216,6 +219,8 @@ Generate a config interactively:
 typedal setup        # full setup wizard
 typedal setup --minimal  # skip non-essential prompts
 ```
+
+`typedal setup` skips settings that are already in your environment or `.env`.
 
 View your current active configuration:
 

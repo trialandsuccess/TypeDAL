@@ -2,6 +2,42 @@
 
 <!--next-version-placeholder-->
 
+## v7.0.0 (2026-12-24)
+
+### Fix
+* **mixins:** leave out readable=False fields in model_dump() and schemas
+
+### Breaking Changes
+* **joins:** apply all join options, and count what a query returns
+* **async:** pass context variables to worker threads and join nested sessions
+* **cli:** use the project's own configuration
+
+### Documentation
+* **performance:** document bulk inserts and fast paths
+
+### Performance
+* **parse:** decide once per column how to parse selected rows
+
+## v6.1.4 (2026-12-17)
+
+### Fixes
+* **fields:** safely encode native timestamps
+* **pydal:** pin below 20261107.0 again; it inlines SQLCustomType values unquoted
+
+## v6.1.3 (2026-12-17)
+
+### Fix
+* **pydal:** support newer PyDAL releases
+
+## v6.1.2 (2026-12-14)
+
+### Fix
+* allow table names that clash with TypeDAL attributes such as `session`
+
+### Documentation
+* **style:** switch to a branded Material theme
+* **style:** increase readability on readthedocs theme
+
 ## v6.1.1 (2026-11-13)
 
 ### Fix

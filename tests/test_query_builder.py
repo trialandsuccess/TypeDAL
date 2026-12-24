@@ -111,6 +111,7 @@ def test_where_on_joined_table_resolves_to_its_alias():
         assert builder.count(distinct=TestQueryTable.id) == 1
         assert builder.paginate(limit=1).pagination["total_items"] == 1
 
+
 @pytest.mark.parametrize(
     "build",
     [
@@ -147,9 +148,7 @@ def test_explicit_cross_join_is_allowed():
 def test_explicit_cross_join_is_exempt_from_alias_mismatch():
     _setup_data()
     query = (
-        TestQueryTable.join("relations", method="inner")
-        .cross_join(TestRelationship)
-        .where(TestRelationship.value > 10)
+        TestQueryTable.join("relations", method="inner").cross_join(TestRelationship).where(TestRelationship.value > 10)
     )
 
     assert "CROSS JOIN" in query.to_sql()
@@ -723,10 +722,6 @@ def test_orderby():
     base_qt = TestQueryTable.select(TestQueryTable.id, TestQueryTable.number)
 
     assert base_qt.count() == 5
-    assert base_qt._selectable_orderby_fields(None) == []
-
-    composite_fields = base_qt._selectable_orderby_fields(TestQueryTable.number | TestQueryTable.other)
-    assert composite_fields == [TestQueryTable.number, TestQueryTable.other]
 
     rows1 = base_qt.orderby(TestQueryTable.id).paginate(limit=3, page=1)
     rows2 = base_qt.select(orderby=TestQueryTable.id, limitby=(0, 3)).collect()
@@ -775,6 +770,16 @@ def test_belongs_accepts_querybuilder_subquery():
     results = TestQueryTable.where(TestQueryTable.id.belongs(related_querytables)).orderby(TestQueryTable.id).collect()
 
     assert [row.number for row in results] == [1]
+
+
+def test_querybuilder_select_internals_match_to_sql():
+    # Newer pydal builds a belongs() subquery from these Select internals instead of QueryBuilder._compile:
+    builder = TestRelationship.select(TestRelationship.querytable, orderby=TestRelationship.value).where(
+        TestRelationship.value == 33
+    )
+
+    assert builder._db is db
+    assert str(db(builder._query)._select(*builder._qfields, **builder._attributes)) == builder.to_sql()
 
 
 def test_select_kwargs_use_rname_psql(dal_psql: TypeDAL):
@@ -1260,11 +1265,13 @@ def test_groupby_having_on_table_class():
 
     assert builder1.execute() == builder2.execute()
 
+
 class QueryCounter:
     count = 0
 
     def __call__(self, _):
         self.count += 1
+
 
 def test_window():
     _setup_data()
@@ -1284,7 +1291,6 @@ def test_window():
 
     expected_count = (TestRelationship.count() + window_size - 1) // window_size + 1
     assert expected_count == query_counter.count
-
 
     # test that table which has 'window' field has more prio than the method,
     # and QueryBuilder(Table).window() still works:
