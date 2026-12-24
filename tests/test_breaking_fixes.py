@@ -1,8 +1,10 @@
 """Fixes that existing code can notice; the docs mark each of them as BREAKING."""
 
 import asyncio
+import contextvars
 import sys
 import threading
+import time
 import typing as t
 from collections.abc import Iterator
 from pathlib import Path
@@ -10,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from src.typedal import TypeDAL, TypedTable, relationship
+from src.typedal.asynchronous import current_session
 
 
 @pytest.fixture
@@ -345,3 +348,155 @@ def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
         assert SharedView._db is db
         db.close()
     SharedView.unbind()
+
+
+# --- async ---
+
+current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user", default="nobody")
+
+
+@pytest.fixture
+def events(tmp_path: Path) -> Iterator[t.Any]:
+    db = TypeDAL("sqlite://events.db", folder=str(tmp_path), enable_typedal_caching=False, async_workers=1)
+
+    @db.define()
+    class CtxEvent(TypedTable):
+        tag: str
+        who: str | None
+
+    db.commit()
+    yield CtxEvent
+    db.close()
+
+
+def test_worker_threads_see_context_variables(events: t.Any) -> None:
+    db = events._db
+    events.before_insert(lambda row: row.__setitem__("who", current_user.get()))
+
+    async def main() -> None:
+        current_user.set("alice")
+        assert (await events.insert_async(tag="flat")).who == "alice"
+        async with db.session():
+            assert (await events.insert_async(tag="session")).who == "alice"
+            assert await db.run_sync(current_user.get) == "alice"
+        assert await db.run_sync(current_user.get) == "alice"
+
+        async def other() -> None:
+            current_user.set("bob")
+            await events.insert_async(tag="task")
+
+        await asyncio.create_task(other())
+        events._common_filter = lambda _: events.who == current_user.get()
+        assert [row.tag for row in await events.orderby(events.id).collect_async()] == ["flat", "session"]
+
+        # changes on the worker don't come back, and don't stay there
+        await db.run_sync(lambda: current_user.set("worker"))
+        assert current_user.get() == await db.run_sync(current_user.get) == "alice"
+
+    asyncio.run(main())
+    assert current_user.get() == "nobody"
+
+
+def test_entering_a_session_again_joins_it(events: t.Any) -> None:
+    db = events._db
+
+    async def save(session: t.Any, tag: str) -> None:
+        async with session:
+            await events.insert_async(tag=tag)
+
+    async def main() -> None:
+        session = db.session()
+        async with session:
+            await events.insert_async(tag="outer")
+            await save(session, "inner")
+            await save(session, "again")
+        assert len(db._async_workers._idle) == 1
+        # used nested first, and by itself afterwards
+        async with db.session():
+            await save(session, "nested")
+        await save(session, "alone")
+        with pytest.raises(RuntimeError):
+            async with session:
+                await save(session, "rolled back")
+                raise RuntimeError
+        assert len(db._async_workers._idle) == 1
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    db.rollback()
+    assert [row.tag for row in events.orderby(events.id)] == ["outer", "inner", "again", "nested", "alone"]
+
+
+def test_a_joined_session_uses_the_outer_one(events: t.Any) -> None:
+    db = events._db
+
+    async def main() -> None:
+        async with db.session() as outer:
+            inner = db.session()
+            async with inner:
+                await inner.run_sync(events.insert, tag="kept")
+                await inner.commit()
+                await inner.run_sync(events.insert, tag="undone")
+                await inner.rollback()
+            assert outer._worker is None and inner._worker is None
+            await inner_and_outer(inner)
+        assert len(db._async_workers._idle) == 1
+
+    async def inner_and_outer(session: t.Any) -> None:
+        async with session as joined:
+            assert joined is not session
+            # on a worker thread there is no session to join
+            assert await db.run_sync(lambda: current_session(db)) is None
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    db.rollback()
+    assert [row.tag for row in events.collect()] == ["kept"]
+
+
+def test_a_session_is_for_one_database(two_dbs: tuple[TypeDAL, TypeDAL]) -> None:
+    first, second = two_dbs
+
+    async def main() -> None:
+        async with first.session() as session:
+            assert current_session(first) is session
+            assert current_session(second) is None
+
+    asyncio.run(main())
+
+
+def test_a_session_belongs_to_one_task(events: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = events._db
+
+    async def enter(session: t.Any) -> None:
+        async with session:
+            await events.insert_async(tag="never")
+
+    async def main() -> None:
+        session = db.session()
+        async with session:
+            await events.insert_async(tag="mine")
+            with pytest.raises(RuntimeError, match="in use by another task"):
+                await asyncio.create_task(enter(session))
+
+            commit = db.commit
+            started = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def slow_commit() -> None:
+                loop.call_soon_threadsafe(started.set)
+                time.sleep(0.1)
+                commit()
+
+            async def enter_while_committing() -> None:
+                await started.wait()
+                await enter(session)
+
+            monkeypatch.setattr(db, "commit", slow_commit)
+            late = asyncio.create_task(enter_while_committing())
+        monkeypatch.undo()
+        with pytest.raises(RuntimeError, match="in use by another task"):
+            await late
+        assert len(db._async_workers._idle) == 1
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    db.rollback()
+    assert [row.tag for row in events.collect()] == ["mine"]

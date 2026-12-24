@@ -431,10 +431,14 @@ def current_session(db: "TypeDAL") -> "AsyncSession | None":
     if sessions is None:
         return None
     binding = sessions.get(id(db))
-    if binding is None or binding.task is not asyncio.current_task():
+    if binding is None:
+        return None
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no event loop: a worker thread, which sees the context of its caller
         return None
 
-    return binding.session
+    return binding.session if binding.task is task else None
 
 
 class AsyncSession:
@@ -450,18 +454,23 @@ class AsyncSession:
         self._db = db
         self._worker: ConnectionWorker | None = None
         self._token: contextvars.Token[dict[int, SessionBinding]] | None = None
-        self._joined = False
+        # one entry per `async with`: the session of the outer block it joined (possibly this same one), if any
+        self._joined: list[AsyncSession | None] = []
 
     async def __aenter__(self) -> "AsyncSession":
         """Bind this session to the current task, or join an outer one for the same database."""
         if outer := current_session(self._db):
             # nested `async with db.session()` in one task: one transaction, not two.
-            self._joined = True
+            self._joined.append(outer)
             return outer
+
+        if self._joined:
+            raise RuntimeError("This session is in use by another task; open one with db.session() in every task")
 
         sessions = dict(ACTIVE_SESSIONS.get({}))
         sessions[id(self._db)] = SessionBinding(self, asyncio.current_task())
         self._token = ACTIVE_SESSIONS.set(sessions)
+        self._joined.append(None)
         return self
 
     async def __aexit__(
@@ -471,7 +480,8 @@ class AsyncSession:
         tb: TracebackType | None,
     ) -> None:
         """Settle the transaction (commit, or rollback when the block raised) and unbind."""
-        if self._joined:
+        if self._joined[-1] is not None:
+            self._joined.pop()
             return
 
         try:
@@ -488,6 +498,8 @@ class AsyncSession:
             if self._token is not None:  # pragma: no branch - defensive, exit always follows enter
                 ACTIVE_SESSIONS.reset(self._token)
                 self._token = None
+            # only now, so no other task can enter this session while it is being settled:
+            self._joined.pop()
 
     async def run_sync[**P, T](self, fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         """
@@ -495,17 +507,29 @@ class AsyncSession:
 
         It shares the session's connection and transaction.
         """
+        if (outer := self._outer) is not None:
+            return await outer.run_sync(fn, *args, **kwargs)
         if (worker := self._worker) is None:
             worker = await self._acquire()
         call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
-        return await worker.run(call)
+        return await worker.run(_in_context(call))
+
+    @property
+    def _outer(self) -> "AsyncSession | None":
+        """Another session this one has joined, which then has the connection and the transaction."""
+        outer = self._joined[-1] if self._joined else None
+        return None if outer is self else outer
 
     async def commit(self) -> None:
         """Commit this transaction and release the worker. A no-op if nothing ran yet."""
+        if (outer := self._outer) is not None:
+            return await outer.commit()
         await self._settle(self._db.commit)
 
     async def rollback(self) -> None:
         """Roll back this transaction and release the worker. A no-op if nothing ran yet."""
+        if (outer := self._outer) is not None:
+            return await outer.rollback()
         await self._settle(self._db.rollback)
 
     async def _acquire(self) -> ConnectionWorker:
@@ -570,6 +594,11 @@ class AsyncSession:
         self._db._async_workers._discard_elsewhere(worker)
 
 
+def _in_context[T](call: t.Callable[[], T]) -> t.Callable[[], T]:
+    """Let `call` see the caller's context variables on the worker thread, as `asyncio.to_thread` does."""
+    return functools.partial(contextvars.copy_context().run, call)
+
+
 async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """
     Run a sync callable on a worker thread: the primitive every `*_async` method is built on.
@@ -582,7 +611,7 @@ async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, 
     if session := current_session(db):
         return await session.run_sync(call)
 
-    return await asyncio.wrap_future(db._async_workers.submit(functools.partial(run_and_commit, db, call)))
+    return await asyncio.wrap_future(db._async_workers.submit(functools.partial(run_and_commit, db, _in_context(call))))
 
 
 async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -600,7 +629,7 @@ async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.a
 
     call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
     try:
-        return await asyncio.wrap_future(readers.submit(functools.partial(run_read_only, db, call)))
+        return await asyncio.wrap_future(readers.submit(functools.partial(run_read_only, db, _in_context(call))))
     except Exception as e:
         if getattr(e, "pgcode", None) != READ_ONLY_REFUSED:
             raise
