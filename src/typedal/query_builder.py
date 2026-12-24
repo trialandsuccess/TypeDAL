@@ -39,7 +39,7 @@ from .helpers import (
     prepare_select,
     throw,
 )
-from .pydal_compat import inline_sql
+from .pydal_compat import PYDAL_BACKENDS_LAYOUT, inline_sql
 from .set_types import as_query, is_raw_sql
 from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
 from .types import (
@@ -1350,14 +1350,18 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             return [table.on(condition)]
 
         names = {link._tablename for link in links}
-        if names & _walk_tables(used, set(), {}):
+        if PYDAL_BACKENDS_LAYOUT or names & _walk_tables(used, set(), {}):
             # The link table itself is asked for as well (`where(Tagged.kind == "x")`), and pydal looks for it in the
             # names of the joins. So it needs a join of its own, like in an `on=` relationship.
+            # Newer PyDAL always gets that, since it can't translate the join of _join_through.
             parts = _and_parts(condition)
             near = [part for part in parts if _is_about(part, names | entry.around)]
             far = [part for part in parts if not _is_about(part, names | entry.around)]
             if len(links) == 1 and near and far:
-                return [links[0].on(_all_of(near)), table.on(_all_of(far))]
+                split = [copy.copy(_all_of(near)), copy.copy(_all_of(far))]
+                for part in split:
+                    part.ignore_common_filters = not use_common_filters(condition)
+                return [links[0].on(split[0]), table.on(split[1])]
             return [table.on(condition)]
 
         return [_join_through(table, links, condition)]

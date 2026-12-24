@@ -363,7 +363,10 @@ def test_common_filters_of_a_link_table(db: TypeDAL) -> None:
         query.ignore_common_filters = True
         return query
 
-    assert related(Tag.join("articles", condition=unfiltered), "articles") == ARTICLES
+    everything = Tag.join("articles", condition=unfiltered)
+    assert related(everything, "articles") == ARTICLES
+    # also when the link table is used in the rest of the query
+    assert related(everything.orderby(Tagged.id), "articles") == ARTICLES
 
 
 def test_subselects_next_to_a_link_table(db: TypeDAL) -> None:
