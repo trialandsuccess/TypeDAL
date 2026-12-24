@@ -161,10 +161,6 @@ Behavior notes:
 - `update_or_insert(...)` returns the resulting instance.
 - `validate_and_*` methods return `(instance_or_none, errors_or_none)`.
 
-If a table has a column named `key`, `Setting(key="theme")` looks up the row whose `key` is `"theme"`.
-`update_or_insert(key=...)`, `update_or_insert({"key": ...})` and `validate_and_update({"key": ...})` also treat `key`
-as a column name. Use `Setting(1)` to look up a row by its ID.
-
 ## Reordering table fields
 
 You can reorder fields on a defined table with `reorder_fields`:
@@ -232,36 +228,17 @@ typedal typescript.generate --output-file src/types/typedal.ts
 Configuration details for `typescript.generate` (including `typescript_output`) are documented in
 [7. Configuration](./7_configuration.md).
 
-## Performance and fast paths
+## Performance
 
-The fast paths below only run on PyDAL's own classes. You can still customise PyDAL by registering your own adapter,
-dialect, parser or representer class, or with your own `Row`, `Rows` or `Set` class: TypeDAL then uses the regular path.
-Replacing methods of PyDAL's own classes or objects at runtime (monkeypatching) isn't supported: the fast paths can skip them.
+TypeDAL makes common queries faster than plain PyDAL without any setup.
 
-TypeDAL speeds up several common PyDAL paths automatically and falls back to PyDAL's default implementation whenever a table, adapter, parser, or model is customized.
-
-### Batched `bulk_insert`
-
-On PostgreSQL and SQLite 3.35+, `Model.bulk_insert(items)` sends multi-row `INSERT ... RETURNING *` statements in batches of up to 500 rows (or 1 MiB / `SQLITE_LIMIT_SQL_LENGTH`). It skips the follow-up `SELECT` and checks whether cache invalidation is needed once per call instead of once per row.
-
-`Model.bulk_insert(items)` falls back to PyDAL's row-by-row loop when batching could change behavior. This includes backends without `RETURNING`, autocommit connections, custom adapters, handlers or table classes, custom `SQLCustomType` fields (TypeDAL's timestamp, point and UUID fields still support batching), `_on_insert_error`, keyed tables (`primarykey=[...]`), and callable or SQL expression values. It also falls back for tables with triggers, self-referencing foreign keys, RLS, rules, `CHECK` constraints, `ON CONFLICT` clauses, or database defaults on omitted columns.
-
-As in PyDAL, `after_insert` hooks run for each row after all rows have been inserted. TypeDAL selects the new rows again if there is an `after_insert` hook, a collect hook, a common filter, or a `request_tenant` field. It also tries to select them if reading isn't permitted, which raises an error as before. In all other cases, TypeDAL returns the rows directly from the `INSERT`, with empty `metadata` because no query ran.
-
-With batching enabled, if any row fails, the entire batch fails and inserts no rows.
-
-### Cache invalidation probing
-
-On a write, TypeDAL uses `LIMIT 1` to check `typedal_cache_dependency` before deleting from `typedal_cache`. If no cache entries depend on the written table, it skips the `DELETE`, so triggers on `typedal_cache` do not fire for that invalidation. Custom filters, `request_tenant`, or delete hooks on the cache tables disable this check.
-
-### Faster reads, joins, and hydration
-
-- For results with at least 3 rows of plain fields, `fast_parse` plans column conversions once per query on stock `SQLAdapter`s. It falls back to PyDAL's `parse` for smaller results, expressions, or custom adapters, parsers, or `Row` classes. Changing `filter_out` or a parser entry during a select is unsupported.
-- `QueryBuilder.delete()` and delete cache hooks fetch matching IDs directly instead of building intermediate `Row` objects.
-- Plain `TypedRows.from_rows()` and joined relationship hydration construct stock `TypedTable` instances directly from `Row` storage without going through metaclass lookups or `__setattr__`.
-- On stock adapters, `collect()` builds its SQL once instead of twice for `metadata["sql"]`. When building 500 or more rows, `collect()` pauses Python's cyclic garbage collector with `gc.disable()`. The collector keeps running while the query waits for the database, and another thread cannot extend the pause. If you already disabled the collector, it stays disabled.
-- `first()`, `chunk()`, and their async counterparts apply `LIMIT`/`OFFSET` directly, so they skip the `COUNT` query that `paginate()` runs. With `.cache()`, they count matching rows because the cache key includes the count. Use `paginate()` if you need `metadata["pagination"]`. `chunk()` no longer includes it, and `first()` passes plain `TypedRows` without pagination metadata to `after_collect` hooks.
-- `exists()` stops at the first match instead of counting all of them, unless the query filters on a left-joined table.
+- On PostgreSQL and SQLite 3.35 or later, `bulk_insert()` inserts rows in batches of up to 500. If any row fails,
+  TypeDAL inserts none of the rows in that batch.
+- `first()` and `chunk()` skip the count of all matching rows and omit `metadata["pagination"]`.
+  `paginate()` includes it.
+- You can still register your own PyDAL adapter, dialect, parser or representer, or use your own `Row`, `Rows` or
+  `Set` class. TypeDAL then uses PyDAL's slower code. TypeDAL may bypass methods on PyDAL's classes, so it doesn't
+  support replacing them at runtime (monkeypatching).
 
 ---
 

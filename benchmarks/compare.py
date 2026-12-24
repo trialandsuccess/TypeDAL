@@ -17,6 +17,7 @@ def _key(r: dict[str, t.Any]) -> tuple[str, str, str, int]:
 
 
 def mann_whitney_p(a: list[float], b: list[float]) -> float:
+    """Return the two-sided Mann-Whitney U p-value using a normal approximation that adjusts for ties."""
     n1, n2 = len(a), len(b)
     if n1 < 2 or n2 < 2:
         return 1.0
@@ -113,6 +114,10 @@ def compare(base_path: str, cand_path: str) -> str:
 
 
 def summary(path: str) -> str:
+    """
+    Summarize one result file by showing each result's median time and comparing it with the matching plain pydal
+    median.
+    """
     data = load(path)
     rows = {_key(r): r for r in data["results"]}
     lines = [f"# Summary of `{path}`\n", "ratio = variant median / pydal median (1.00 = same cost as plain pydal)\n"]

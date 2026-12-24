@@ -138,17 +138,14 @@ These hooks are used internally for dependency tracking but are exposed for debu
 
 When you call `db.memoize(func, *args, **kwargs)`:
 
-1. TypeDAL computes a cache key from the function and its arguments. For row arguments, it uses their data, including
-   joined relationships. If the result also depends on something else, such as the current user or tenant, pass that as
-   an argument or include it in `key=`.
+1. TypeDAL computes a cache key from the function and its arguments. If the result also depends on something else,
+   such as the current user, pass that as an argument or include it in `key=`.
 2. If a valid cached result exists, it's returned with `status="cached"`
 3. Otherwise, the function is executed while tracking all database operations
 4. The result is cached along with the IDs of all rows accessed
 5. When any tracked row changes, the cache entry is invalidated
 
-Memoization uses the `typedal_cache` and `typedal_cache_dependency` tables, just like query-level caching. On a write,
-TypeDAL checks whether any cached entry depends on the table being written to. If none do, it skips the cache
-invalidation delete. See [Cache invalidation probing](./10_advanced_apis.md#cache-invalidation-probing).
+Memoization uses the `typedal_cache` and `typedal_cache_dependency` tables, just like query-level caching.
 
 ## Disabling Dependency Tracking
 

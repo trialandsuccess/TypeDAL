@@ -179,11 +179,6 @@ aliases under the hood, which prevents conflicts when joining the same table mul
 A relationship with `on` uses a left join by default. Since 7.0, if you request an inner join with `join="inner"` or
 `.join("tags", method="inner")`, every join in the relationship's list uses an inner join, so only matching rows remain.
 
-A left join with a `condition` through a pivot table keeps rows without a match, even if the pivot table is empty.
-
-`Tagged.join("tag.posts")` loads all posts for the tag. This applies when a `condition` or `condition_and` compares the
-query's starting table with both sides of the join.
-
 ## Lazy Loading and Explicit Relationships
 
 ### Lazy Policy
@@ -210,9 +205,8 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
-The policy also applies when a relationship and a table that references the current table share a name, such as
-`sidekick` in the example above. Use `hero._row.sidekick` to get PyDAL's `Set` of referencing rows. If no relationship
-has that name, you can use `hero.sidekick`.
+The policy also applies to `hero.sidekick` from the example above. To get PyDAL's `Set` of rows that refer to this
+hero, use `hero._row.sidekick`.
 
 ### Explicit Relationships
 

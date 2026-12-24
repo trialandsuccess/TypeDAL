@@ -31,6 +31,10 @@ def build_stock_instance[T_Table: _TypedTable](
     storage: dict[str, t.Any],
     hidden: tuple[str, ...] = (),
 ) -> T_Table:
+    """
+    Create a `TypedTable` instance from a plain `Row` and its field dictionary without calling the model's constructor.
+    Pass the result of `back_reference_names` as `hidden`.
+    """
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
     own["_row"] = inner_row
@@ -69,6 +73,7 @@ def hydrate_plain_rows(
     model: type[T_MetaInstance],
     get_id: t.Callable[[Row, type[T_MetaInstance]], int],
 ) -> dict[int, T_MetaInstance]:
+    """Convert single-table results from a standard `Rows` object to model instances and return `{id: instance}`."""
     target_model._ensure_table_defined()
     raw_records = rows.records
     records: dict[int, T_MetaInstance] = {}
@@ -201,6 +206,10 @@ def collect_joined_records[T_Table: _TypedTable](
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
 ) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
+    """
+    Return model instances with related records and lists of joined rows as `(records, raw_per_id)`, both keyed by main
+    table row ID.
+    """
     records: dict[int, T_Table] = {}
     raw_per_id: dict[int, list[Row]] = defaultdict(list)
 

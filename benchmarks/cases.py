@@ -86,6 +86,7 @@ def expected_full(posts: list[dict[str, t.Any]], only_published: bool = False) -
 
 
 def consume_full(rows: t.Iterable[t.Any]) -> tuple[t.Any, ...]:
+    """Read every field of every post."""
     return _post_sums(
         (
             r.id,
@@ -108,6 +109,7 @@ def same_sums(got: tuple[t.Any, ...], want: tuple[t.Any, ...]) -> bool:
 
 
 def table_stats(db: DAL) -> tuple[int, int, int, int]:
+    """Return the post count, the sum of post IDs, the sum of views, and the published post count directly from SQL."""
     row = db.executesql(
         'SELECT COUNT(*), COALESCE(SUM("id"), 0), COALESCE(SUM("views"), 0), '
         'COALESCE(SUM(CASE WHEN "published" = \'T\' THEN 1 ELSE 0 END), 0) FROM "bench_post";'
@@ -121,11 +123,13 @@ def prep_seed(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
 
 
 def prep_seed_double(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
+    """Seed 2n posts, exactly n of them published."""
     authors, posts = schema.seed(db, 2 * n)
     return {"n": n, "authors": authors, "posts": posts, "db": db}
 
 
 def prep_insert(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
+    """Seed only the authors. The timed operation inserts the posts."""
     n_authors = schema.n_authors_for(n)
     schema.seed(db, 0, n_authors=n_authors)
     return {"n": n, "posts": schema.post_rows(n, n_authors), "db": db}

@@ -197,19 +197,19 @@ unit in one `run_sync` callback.
 Nesting `db.session()` inside an existing session in the same task joins the outer one: one
 transaction, not two. There are no savepoints.
 
-Entering the same session object again joins the outer block in the same way. This also applies if you pass the session
-as an argument to a helper that enters it. Only one task can use a session object at a time. Entering it in another task
-raises a `RuntimeError`.
-
-Writes in the inner block are committed at the end of the outer block.
+You can pass a session to a helper that enters it again without starting a new transaction.
+A session belongs to one task. Entering it from another task raises a `RuntimeError`.
 
 ### Context variables
 
-Code that runs on a worker thread sees the caller's `ContextVar` values, as with `asyncio.to_thread()`. This applies to
-hooks, common filters, `where()` lambdas and `run_sync()` callbacks.
+Hooks, filters and functions you pass to `run_sync()` run on a separate thread. They can read the calling task's
+`ContextVar`s. Setting a `ContextVar` on that thread leaves the calling task's value unchanged:
 
-The worker discards any values set during the call, even if the next call uses the same session. For example,
-`await db.run_sync(user.set, "alice")` has no effect on later calls. Set the value in the calling task.
+```python
+await db.run_sync(user.set, "alice")
+```
+
+To change the value in the calling task, call `user.set("alice")` there.
 
 ## Concurrency and connections
 
@@ -238,15 +238,21 @@ too, so this is only needed when the database outlives its async usage.
 
 ### Read-only workers
 
-On PostgreSQL, TypeDAL can run simple async reads on extra connections that can only read. This makes them faster when the database runs on another machine: each read takes one trip to the database instead of three. It is off by default. Turn it on with `async_read_workers`:
+On PostgreSQL, TypeDAL can run simple async reads on extra read-only connections. Each read takes one round trip
+instead of three, which makes reads faster when the database runs on another machine. This is off by default.
+Enable it with `async_read_workers`:
 
 ```python
 db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
 ```
 
-This needs `psycopg2`; with other databases or drivers the setting does nothing. The extra connections come on top of the ordinary ones, so this example can open up to eight. Writes and everything inside `db.session()` keep using the ordinary workers.
+TypeDAL uses this setting only with PostgreSQL and `psycopg2`. The read-only connections are in addition to the
+regular connections, so this example can open up to eight connections. Writes and all operations inside
+`db.session()` still use the regular workers.
 
-A `SELECT` can still write, for example by calling `nextval()`. The read-only connection then refuses it, and TypeDAL runs the query again on an ordinary worker. That means a lambda you pass to `.where()` may run twice, so don't give it side effects.
+A `SELECT` can write, for example by calling `nextval()`. If it tries to write, the read-only connection rejects it
+and TypeDAL retries the query on a regular worker. Avoid side effects in lambdas you pass to `.where()` because
+TypeDAL may run them twice.
 
 ### SQLite
 

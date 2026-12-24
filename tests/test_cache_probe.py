@@ -71,9 +71,7 @@ def test_writes_without_cache_entries_only_probe(pdb: t.Any, statements: list[st
 
     assert cache_statements(statements) == []
     probes = [s for s in statements if "typedal_cache_dependency" in s]
-    assert (
-        len(probes) == 6
-    )
+    assert len(probes) == 6
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == ["a2", "d", "e", "f"]
 
 

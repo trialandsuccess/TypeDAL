@@ -107,16 +107,17 @@ Permissions are currently available for:
 - `update`
 - `delete`
 
-Any permission you do not specify is treated as allowed by default. A denied operation raises a `PermissionError`,
-whether you use the model, a query, a `TypedRows` or a model instance. Without `read` permission, another model's query
-can't use the table in a join, filter, selected field or subquery. This includes joins that load a relationship lazily
-and `.join()` without arguments. Methods that write a row, such as `insert()` and `update_or_insert()`, still return
-that row. `bulk_insert()` also needs `read`. `truncate()` needs `delete`. `import_from_csv_file()` needs `insert`, and
-`delete` when `restore=True`. It needs `update` for lines whose `unique` column (`uuid` by default) has a value that
-already exists, because it updates those rows. Use TypeDAL's model API for tables with permissions. pyDAL-style access
-(`db.article`, `db(query)`, pyDAL rows), SQL from `.to_sql()` and schema changes such as `drop()` don't check
-permissions. Use this when a table should exist in the schema but should not be writable, or when you want to prevent
-reads from a given model entirely.
+TypeDAL allows operations by default. If you deny an operation, attempting it raises a `PermissionError`.
+You can use permissions to make a table read-only or prevent reads entirely.
+
+| Operation | Required permissions |
+|---|---|
+| Join the table from another model or use it in a filter or subquery | `read` |
+| `bulk_insert()` | `insert` and `read` |
+| `truncate()` | `delete` |
+| `import_from_csv_file()` | `insert`, `update` for existing rows, and `delete` with `restore=True` |
+
+PyDAL-style access such as `db.article` and `db(query)` doesn't check permissions.
 
 ### Inheritance
 
@@ -147,13 +148,9 @@ or `getattr(MyTable, name, default)` to supply a default. In shared code such as
 
 ### One model on several databases
 
-A model class belongs to the database that defined it last. For an earlier database, the table (`db1.person`), queries
-(`db1(...)`) and row methods `update_record()` and `delete_record()` still use that earlier database. Other row
-operations that go through the model, such as loading a relationship or calling `render()`, use the database that
-defined the model last.
-
-Writes through the table of an earlier database also go to that database. For example, `db1.person.insert()` writes to
-`db1`.
+If you define the same model on two databases, `Person.where(...)` uses the database where you last defined it.
+To use the first database, access its table directly with `db1.person.insert(...)` or
+`db1(db1.person.name == "Alice").select()`. If you need both databases often, use a separate class for each.
 
 # Hooks
 

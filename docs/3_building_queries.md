@@ -18,7 +18,8 @@ Person.bulk_insert([{"name": "Bob"}, {"name": "Alice"}])
 
 Where pydal returns the ID of the newly inserted row, TypeDAL will return a Person instance.
 
-`bulk_insert()` inserts multiple rows and returns a `TypedRows` set of the new instances. On PostgreSQL and SQLite 3.35+, it batches plain inserts in `INSERT ... RETURNING *` statements instead of using PyDAL's row-by-row loop. See [Performance and fast paths](./10_advanced_apis.md#performance-and-fast-paths) for fallback rules.
+`bulk_insert()` inserts several rows at once and returns the new rows as `TypedRows`.
+See [Performance](./10_advanced_apis.md#performance) for details.
 
 ## Select
 
@@ -87,19 +88,19 @@ In pydal, this is the part that would be in `db(...)`.
 Can be used in multiple ways:
 
 - `.where(query)` -> with a direct query such as `query = (Table.id == 5)`
-- `.where(lambda table: table.id == 5)` -> Use a lambda to return a query condition. Return `None` to omit the
-  condition.
+- `.where(lambda table: table.id == 5)` -> with a lambda
 - `.where(id=5)` -> via keyword arguments
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
 
-The result of a `.where()` lambda determines how the query filters rows.
+If a lambda returns `None`, TypeDAL skips the filter. If it returns `False`, no rows match.
 
-- Return `None` to skip the condition. To filter only when `flag` is set, use
-  `lambda row: row.x == 1 if flag else None`.
-- Return `False` to match no rows.
-- Return a condition to filter by it. Other values, such as an empty string, `0`, an empty list or a string with SQL,
-  raise a `ValueError`. For raw SQL, use `db.sql_expression()`.
+```python
+Person.where(lambda person: person.name == name if name else None)
+```
+
+Any other return value must be a condition. An empty string, a string containing SQL or any other invalid value
+raises a `ValueError`.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -166,10 +167,6 @@ Person.where(expr).collect()
 ```
 
 Expressions can be used in `where()`, `select()`, `orderby()`, and other query methods.
-
-TypeDAL wraps a raw expression in parentheses when it combines the expression with other conditions. For example,
-`.where(owner=1).where(db.sql_expression("a OR b"))` means `owner = 1 AND (a OR b)`. The same applies to `update()`,
-`delete()`, `condition_and=` and `db(query & expression)`.
 
 ### join
 
@@ -318,7 +315,6 @@ Person.cache(ttl=60)
 
 Queries can be cached using the `.cache` operator. Cached rows are saved using `dill` in the `typedal_cache` table.
 It keeps track of dependencies to other tables. By default, this is all selected `id` columns (including joins).
-`collect_into(..., init=...)` always runs the query, since the effect of `init` can't be cached.
 
 You can specify specific id columns if you only want to have the cache depend on those.
 When some of the underlying data changes, the cache entry is invalidated and the data will be loaded fresh from the
@@ -331,9 +327,8 @@ class ...
 ```
 
 To support cache invalidation, TypeDAL adds `after_insert`, `after_update`, and `before_delete` hooks to your tables.
-When no cache entries depend on a table, writes to that table skip the delete that invalidates those entries. You can
-disable these hooks by passing `cache_dependency=False` to `db.define`. Disabling the hooks may break some caching
-features.
+You can disable these hooks by passing `cache_dependency=False` to `db.define`. Disabling the hooks may break some
+caching features.
 
 **Note:** For caching function results (instead of just query results),
 see [9. Function Memoization](./9_memoization.md).
@@ -385,12 +380,6 @@ The Query Builder has a few operations that don't return a new builder instance:
 - delete: instead of selecting rows, delete those matching the current query (see [Delete](#delete))
 
 Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first()` on a model (e.g. `User.all()`).
-
-`count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct` and the joins in
-`select(join=..., left=...)` into account. If you use `count(distinct=<field>)` with `groupby` or `having`, it raises a
-`ValueError`.
-
-If no rows match, `rows.find()` and `rows.exclude()` return an empty result.
 
 #### Chunking and windowed iteration
 
@@ -483,12 +472,6 @@ row = rows.first()
 assert isinstance(row, PublicUser)
 assert "password_hash" not in row
 ```
-
-With `.cache()`, `init` runs only for rows fetched from the database. The cache stores the rows as `init` left them.
-
-You can use a target that isn't defined on a database for the same table on several databases. `View.where()` and
-`View.count()` use the database where you last used the target. `update_record_async()` and `delete_record_async()`
-always use the database that returned the row. Using a model from another database as a target raises a `ValueError`.
 
 ## Update
 

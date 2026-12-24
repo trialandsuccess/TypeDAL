@@ -281,6 +281,7 @@ class _PydanticFields(t.NamedTuple):
     checked: set[str]  # fields whose types have passed the Pydantic compatibility check
 
     def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
+        """Yield the name and type of each currently readable field."""
         for field_name, (field_type, _) in self.fields.items():
             if not model._is_readable(field_name):
                 continue

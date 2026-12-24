@@ -71,6 +71,7 @@ def pg_stop() -> None:
 
 
 def pg_recreate_databases(uri: str) -> dict[str, t.Any]:
+    """Drop and recreate the benchmark databases so each run starts with empty databases."""
     import psycopg2
 
     conn = psycopg2.connect(f"{uri.rstrip('/')}/postgres")
