@@ -14,24 +14,20 @@ BASE_TIME = dt.datetime(2024, 1, 1)
 BODY = " ".join(["lorem ipsum dolor sit amet"] * 8)
 
 
-def make_models() -> tuple[type[TypedTable], type[TypedTable]]:
-    """Create fresh model classes for each TypeDAL instance. Cold-path benchmarks redefine the classes."""
+class BenchAuthor(TypedTable):
+    name: str
+    email: str
+    posts = relationship(list["BenchPost"], condition=lambda author, post: author.id == post.author, join="left")
 
-    class BenchAuthor(TypedTable):
-        name: str
-        email: str
-        posts = relationship(list["BenchPost"], condition=lambda author, post: author.id == post.author, join="left")
 
-    class BenchPost(TypedTable):
-        title: str
-        body = TextField()
-        views: int
-        score: float
-        published: bool
-        created_at: dt.datetime
-        author: BenchAuthor
-
-    return BenchAuthor, BenchPost
+class BenchPost(TypedTable):
+    title: str
+    body = TextField()
+    views: int
+    score: float
+    published: bool
+    created_at: dt.datetime
+    author: BenchAuthor
 
 
 def define_pydal(db: DAL) -> None:

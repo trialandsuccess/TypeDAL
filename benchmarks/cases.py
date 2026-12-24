@@ -24,6 +24,7 @@ from typedal import TypeDAL
 from typedal.rows import TypedRows
 
 from . import schema
+from .schema import BenchAuthor, BenchPost
 
 # cap per-row cases by backend because they scale linearly. They run one statement per row (pydal `bulk_insert` loops
 # too), and on postgres each row takes a network round trip.
@@ -35,8 +36,6 @@ class Ctx:
     backend: str
     pdb: DAL
     tdb: TypeDAL
-    Author: t.Any
-    Post: t.Any
     uris: dict[str, str]
     folders: dict[str, str]
 
@@ -229,7 +228,7 @@ def join_many_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
 
 def join_many_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
     count = ids = names = n_authors = 0
-    for author in ctx.Author.join("posts").collect():
+    for author in BenchAuthor.join("posts").collect():
         n_authors += 1
         for post in author.posts:
             count += 1
@@ -253,7 +252,7 @@ def join_one_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
 
 def join_one_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
     count = ids = names = 0
-    for post in ctx.Post.join("author").collect():
+    for post in BenchPost.join("author").collect():
         count += 1
         ids += post.id
         names += len(post.author.name)
@@ -262,7 +261,7 @@ def join_one_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
 
 def prep_hydrate(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
     s = prep_seed(ctx, db, n)
-    s["raw"] = ctx.Post.select().execute()
+    s["raw"] = BenchPost.select().execute()
     return s
 
 
@@ -301,7 +300,7 @@ def verify_updated(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
 
 def prep_update_records(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
     s = prep_seed(ctx, db, n)
-    s["records"] = list(db(db.bench_post).select()) if db is ctx.pdb else list(ctx.Post.collect())
+    s["records"] = list(db(db.bench_post).select()) if db is ctx.pdb else list(BenchPost.collect())
     db.commit()
     return s
 
@@ -327,7 +326,7 @@ def verify_deleted(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
 
 
 def prep_nothing(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    return {"n": n, "models": schema.make_models()}
+    return {"n": n}
 
 
 def connect_define_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
@@ -338,15 +337,17 @@ def connect_define_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
 
 def connect_define_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
     db = schema.new_typedal(ctx.uris["typedal"], ctx.folders["typedal"])
-    author, post = s["models"]
-    db.define(author)
-    db.define(post)
+    db.define(BenchAuthor)
+    db.define(BenchPost)
     return db
 
 
 def verify_connected(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
     check("bench_post" in got.tables and "bench_author" in got.tables, "tables not defined")
     got.close()
+    if db is ctx.tdb:
+        db.define(BenchAuthor, redefine=True, migrate=False)
+        db.define(BenchPost, redefine=True, migrate=False)
 
 
 # --- registry --------------------------------------------------------------------------------
@@ -366,8 +367,8 @@ CASES: list[Case] = [
         {
             "pydal": lambda c, s: consume_full(c.pdb(c.pdb.bench_post).select()),
             "mixed": lambda c, s: consume_full(c.tdb(c.tdb.bench_post).select()),
-            "typedal_execute": lambda c, s: consume_full(c.Post.select().execute()),
-            "typedal": lambda c, s: consume_full(c.Post.collect()),
+            "typedal_execute": lambda c, s: consume_full(BenchPost.select().execute()),
+            "typedal": lambda c, s: consume_full(BenchPost.collect()),
         },
         verify_full,
     ),
@@ -380,7 +381,9 @@ CASES: list[Case] = [
             "pydal": lambda c, s: _columns_sums(
                 c.pdb(c.pdb.bench_post).select(c.pdb.bench_post.id, c.pdb.bench_post.title, c.pdb.bench_post.views)
             ),
-            "typedal": lambda c, s: _columns_sums(c.Post.select(c.Post.id, c.Post.title, c.Post.views).collect()),
+            "typedal": lambda c, s: _columns_sums(
+                BenchPost.select(BenchPost.id, BenchPost.title, BenchPost.views).collect()
+            ),
         },
         verify_columns,
     ),
@@ -391,8 +394,8 @@ CASES: list[Case] = [
         prep_seed_double,
         {
             "pydal": lambda c, s: consume_full(c.pdb(c.pdb.bench_post.published == True).select()),  # noqa: E712
-            "mixed": lambda c, s: consume_full(c.Post.where(c.tdb.bench_post.published == True).collect()),  # noqa: E712
-            "typedal": lambda c, s: consume_full(c.Post.where(c.Post.published == True).collect()),  # noqa: E712
+            "mixed": lambda c, s: consume_full(BenchPost.where(c.tdb.bench_post.published == True).collect()),  # noqa: E712
+            "typedal": lambda c, s: consume_full(BenchPost.where(BenchPost.published == True).collect()),  # noqa: E712
         },
         verify_filtered,
     ),
@@ -403,7 +406,7 @@ CASES: list[Case] = [
         prep_seed,
         {
             "pydal": lambda c, s: _by_id_sums(c.pdb.bench_post(i) for i in range(1, s["n"] + 1)),
-            "typedal": lambda c, s: _by_id_sums(c.Post(i) for i in range(1, s["n"] + 1)),
+            "typedal": lambda c, s: _by_id_sums(BenchPost(i) for i in range(1, s["n"] + 1)),
         },
         verify_by_id,
         max_n=LOOP_CAP,
@@ -429,7 +432,7 @@ CASES: list[Case] = [
         "hydrate",
         "Turn N already-fetched pydal rows into model instances (TypedRows.from_rows), no query",
         prep_hydrate,
-        {"typedal": lambda c, s: consume_full(TypedRows.from_rows(s["raw"], c.Post))},
+        {"typedal": lambda c, s: consume_full(TypedRows.from_rows(s["raw"], BenchPost))},
         verify_full,
     ),
     Case(
@@ -440,7 +443,7 @@ CASES: list[Case] = [
         {
             "pydal": lambda c, s: _commit(c.pdb, c.pdb.bench_post.bulk_insert(s["posts"])),
             "mixed": lambda c, s: _commit(c.tdb, c.tdb.bench_post.bulk_insert(s["posts"])),
-            "typedal": lambda c, s: _commit(c.tdb, c.Post.bulk_insert(s["posts"])),
+            "typedal": lambda c, s: _commit(c.tdb, BenchPost.bulk_insert(s["posts"])),
         },
         verify_inserted,
         mutating=True,
@@ -453,7 +456,7 @@ CASES: list[Case] = [
         prep_insert,
         {
             "pydal": lambda c, s: insert_loop(c.pdb.bench_post.insert, c.pdb, s["posts"]),
-            "typedal": lambda c, s: insert_loop(c.Post.insert, c.tdb, s["posts"]),
+            "typedal": lambda c, s: insert_loop(BenchPost.insert, c.tdb, s["posts"]),
         },
         verify_inserted,
         mutating=True,
@@ -466,7 +469,7 @@ CASES: list[Case] = [
         prep_insert,
         {
             "pydal": lambda c, s: insert_loop(c.pdb.bench_post.validate_and_insert, c.pdb, s["posts"]),
-            "typedal": lambda c, s: insert_loop(c.Post.validate_and_insert, c.tdb, s["posts"]),
+            "typedal": lambda c, s: insert_loop(BenchPost.validate_and_insert, c.tdb, s["posts"]),
         },
         verify_validated,
         mutating=True,
@@ -488,7 +491,7 @@ CASES: list[Case] = [
             ),
             "typedal": lambda c, s: _commit(
                 c.tdb,
-                c.Post.where(c.Post.published == True).update(views=c.Post.views + 1),  # noqa: E712
+                BenchPost.where(BenchPost.published == True).update(views=BenchPost.views + 1),  # noqa: E712
             ),
         },
         verify_updated,
@@ -515,7 +518,7 @@ CASES: list[Case] = [
         {
             "pydal": lambda c, s: _commit(c.pdb, c.pdb(c.pdb.bench_post.published == True).delete()),  # noqa: E712
             "mixed": lambda c, s: _commit(c.tdb, c.tdb(c.tdb.bench_post.published == True).delete()),  # noqa: E712
-            "typedal": lambda c, s: _commit(c.tdb, c.Post.where(c.Post.published == True).delete()),  # noqa: E712
+            "typedal": lambda c, s: _commit(c.tdb, BenchPost.where(BenchPost.published == True).delete()),  # noqa: E712
         },
         verify_deleted,
         mutating=True,

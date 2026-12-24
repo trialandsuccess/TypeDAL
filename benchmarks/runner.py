@@ -54,12 +54,11 @@ def make_ctx(backend: str, pg_uri: str | None, workdir: Path) -> Ctx:
     pdb = schema.new_pydal(uris["pydal"], folders["pydal"])
     schema.define_pydal(pdb)
     tdb = schema.new_typedal(uris["typedal"], folders["typedal"])
-    author, post = schema.make_models()
-    tdb.define(author)
-    tdb.define(post)
+    tdb.define(schema.BenchAuthor)
+    tdb.define(schema.BenchPost)
     pdb.commit()
     tdb.commit()
-    return Ctx(backend, pdb, tdb, author, post, uris, folders)
+    return Ctx(backend, pdb, tdb, uris, folders)
 
 
 def _stats(samples_ns: list[int]) -> dict[str, float]:

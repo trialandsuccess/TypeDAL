@@ -19,7 +19,7 @@ or adjust a run. Set `BENCH_PG_URI` (or `--pg-uri`) to use another server. The b
 
 ## Schema and data
 
-The benchmark defines the same two tables in pydal (`schema.define_pydal`) and as TypeDAL models (`schema.make_models`):
+The benchmark defines the same two tables in pydal (`schema.define_pydal`) and as TypeDAL models (`schema.BenchAuthor`, `schema.BenchPost`):
 
 - `bench_author(name, email)`, with a `posts` one-to-many relationship in TypeDAL
 - `bench_post(title, views:int, score:double, published:bool, created_at:datetime, author:reference, body:text)`
