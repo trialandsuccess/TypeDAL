@@ -280,14 +280,14 @@ class TableMeta(type):
 
         table = self._ensure_table_defined()
         require_permission(self._permissions, "insert")
-        # rows straight from the insert are only the same as a collect() if that may read and nothing hooks into it
+        # rows returned by the insert match collect() only if reads are allowed and collect() has no hooks
         can_read = permission_allowed(self._permissions, "read")
         result = bulk_insert_rows(table, items, return_rows=can_read)
         if isinstance(result, Rows):
             return TypedRows.from_rows(result, self)
         if result is None:
             result = table.bulk_insert(items)
-        # selected again, so values set by the database (defaults, triggers) are there
+        # select the rows again to include values set by database defaults or triggers
         return self.where(lambda row: row.id.belongs(result)).collect()
 
     def update_or_insert(
@@ -1271,12 +1271,12 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
             MyTable(MyTable.id == 1)
         """
         if _type_getattribute(type(cls), "__getattribute__") is _META_GETATTRIBUTE:
-            # past TableMeta's column lookup (field names can't start with "_"): this runs for every hydrated row
+            # skip TableMeta's column lookup for every hydrated row because field names can't start with "_"
             ensure = _type_getattribute(cls, "_ensure_table_defined")
             if getattr(ensure, "__func__", None) is _ENSURE_TABLE and ensure.__self__ is cls:
-                table = _type_getattribute(cls, "_table") or ensure()  # what TableMeta's own version does
+                table = _type_getattribute(cls, "_table") or ensure()  # same logic as TableMeta's _ensure_table_defined
             else:
-                table = ensure()  # a model's own version
+                table = ensure()  # call the model's _ensure_table_defined override
         else:
             table = cls._ensure_table_defined()  # a metaclass with its own lookup
         if isinstance(row_or_id, TypedTable):
@@ -1306,13 +1306,13 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         )
         own = inst.__dict__
         if direct:
-            own["_row"] = row  # what __setattr__ does while there is no row yet
+            own["_row"] = row  # same as __setattr__ while the instance has no row yet
         else:
             inst._row = t.cast(Row, row)
 
         storage = row.__dict__ if type(row) is Row and type(row.__dict__) is dict else None
         if storage is not None and "id" in storage and _plain_storage(storage):
-            # pydal's own Row whose keys() and row[key] just read row.__dict__
+            # for a stock pydal Row, keys() and row[key] read directly from row.__dict__
             own.update(storage)
         elif hasattr(row, "id"):
             own.update(row)
@@ -1843,7 +1843,7 @@ TypedRow = TypedTable
 
 
 def store_instance_methods(instance: TypedTable, storage: dict[str, t.Any]) -> None:
-    """`_setup_instance_methods` straight into the instance's __dict__; __setattr__ does no more for callables."""
+    """Store the instance methods directly in the instance's __dict__, as __setattr__ does for callables."""
     storage["as_dict"] = instance._as_dict
     storage["__json__"] = storage["as_json"] = instance._as_json
     storage["as_xml"] = instance._as_xml
@@ -1853,7 +1853,7 @@ def store_instance_methods(instance: TypedTable, storage: dict[str, t.Any]) -> N
 
 
 def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
-    """Whether a pydal Row with this __dict__ maps each of its keys to storage[key] (as rows from a select do)."""
+    """Check whether a pydal Row with this __dict__ resolves every key to storage[key], as rows from a select do."""
     return (
         "_extra" not in storage  # row[key] would look in _extra first
         and "keys" not in storage  # dict.update(row) would call this instead of Row.keys
@@ -1862,7 +1862,7 @@ def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
     )
 
 
-# what pydal's Row.as_dict does with a value, for the exact types in an ordinary row
+# how pydal's Row.as_dict handles values of the exact types found in ordinary rows
 _AS_DICT_KEEPS = frozenset(
     {types.NoneType, str, int, float, bool, list, dict, dt.date, dt.datetime, dt.time}  # as they are
 )
@@ -1872,7 +1872,7 @@ _ROW_AS_DICT = Row.as_dict  # as it was at import
 
 
 def row_as_dict(row: Row) -> AnyDict:
-    """`row.as_dict()`, in one pass when the row holds nothing but the types above."""
+    """Return the same result as `row.as_dict()` in one pass when the row holds only the types listed above."""
     storage = row.__dict__
     if type(row) is not Row or Row.as_dict is not _ROW_AS_DICT or not _plain_storage(storage):
         return row.as_dict()
@@ -1902,12 +1902,12 @@ _PLAIN_INSTANCE_METHODS: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakK
 
 
 def _plain_instance_methods(cls: type) -> bool:
-    """Whether storing the instance methods in the instance's __dict__ is all setattr would do (once per class)."""
+    """Check whether setattr would only store the instance methods in the instance's __dict__ (once per class)."""
     try:
         return _PLAIN_INSTANCE_METHODS[cls]
     except KeyError:
         plain = _PLAIN_INSTANCE_METHODS[cls] = not any(
-            # a __setattr__ behind TypedTable's (a mixin) is called by it for every assignment
+            # TypedTable.__setattr__ calls a mixin's __setattr__ later in the MRO for every assignment
             ("__setattr__" in vars(klass) and klass is not TypedTable and klass is not object)
             # a data descriptor (e.g. a property) of that name on the model would receive the assignment instead
             or any(
@@ -1920,12 +1920,12 @@ def _plain_instance_methods(cls: type) -> bool:
         return plain
 
 
-# what a model can define to run its own code while rows become instances
+# hooks a model can define to run its own code during row hydration
 _HYDRATION_HOOKS = ("__new__", "__init__", "__setattr__", "__setitem__", "_setup_instance_methods", "from_row")
 
 
 def _hydration_hook(cls: type, name: str) -> t.Any:
-    """What `cls` runs for this hook now; `from_row` comes from TableMeta and is bound to the class."""
+    """Return the current implementation of the hook on `cls`. TableMeta binds `from_row` to the class."""
     found = _type_getattribute(cls, name)
     return getattr(found, "__func__", found)
 
@@ -1936,13 +1936,13 @@ _STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDicti
 
 
 def stock_hydration(cls: type) -> bool:
-    """Whether instances of this model are built by TypeDAL's own code only."""
-    # decided once per class, apart from hooks that were replaced later (on the model or on TypedTable)
+    """Check whether this model uses only TypeDAL's own code to build instances."""
+    # cache the initial check per class and check for replaced hooks on the model or TypedTable each time
     return _defined_with_stock_hydration(cls) and all(_hydration_hook(cls, name) is hook for name, hook in _STOCK_HOOKS)
 
 
 def _defined_with_stock_hydration(cls: type) -> bool:
-    """Whether neither the model nor any of its bases, mixins included, defines its own way to build instances."""
+    """Check whether the model and all its bases, including mixins, use default instance construction."""
     try:
         return _STOCK_HYDRATION[cls]
     except KeyError:
@@ -1962,7 +1962,7 @@ def _defined_with_stock_hydration(cls: type) -> bool:
 # TableMeta's own _ensure_table_defined, as it was at import (see TypedTable.__new__)
 _ENSURE_TABLE = TableMeta._ensure_table_defined
 _META_GETATTRIBUTE = TableMeta.__getattribute__
-# names a Row's attribute lookup resolves on its class before its own storage (__class__, __dict__, ...)
+# names that Row looks up on the class before checking instance storage (__class__, __dict__, ...)
 _ROW_DATA_DESCRIPTORS = frozenset(
     name
     for klass in Row.__mro__

@@ -1,4 +1,4 @@
-"""first()/chunk() without a count, collect() building its SQL once, and the garbage collector pause around it."""
+"""Tests that first() and chunk() skip the count and that collect() builds SQL once and pauses garbage collection."""
 
 import asyncio
 import gc
@@ -43,7 +43,7 @@ def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:  # noqa: F811
 
 @pytest.fixture
 def statements(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Every statement sent to the database from here on."""
+    """Record every statement sent to the database from this point on."""
     sent: list[str] = []
     execute = type(pdb._adapter).execute
     monkeypatch.setattr(
@@ -54,7 +54,7 @@ def statements(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 @pytest.fixture
 def sql_builds(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """One entry per SELECT statement pydal builds."""
+    """Record one entry per SELECT statement pydal builds."""
     built: list[int] = []
     build = type(pdb._adapter)._select_wcols
     monkeypatch.setattr(
@@ -165,7 +165,7 @@ def test_prepare_select_gives_pydals_sql_and_rows(pdb: t.Any) -> None:
 
 
 def metadata_sql(db: t.Any, query: t.Any, fields: list[t.Any], attributes: dict[str, t.Any]) -> str:
-    """The SQL pydal reports having run for this select."""
+    """Return the SQL pydal reports running for this select."""
     db(query).select(*fields, **attributes)
     return t.cast(str, db._lastsql[0])
 
@@ -219,7 +219,7 @@ def test_sqlite_for_update_is_left_to_pydal(pdb: t.Any, statements: list[str]) -
     table = pdb.path_owner
     sql, run = prepare_select(pdb(table.id > 0), [table.ALL], {"for_update": True})
     assert not statements
-    # pydal's SQLite select opens the transaction itself; what it does next (here: SQL SQLite rejects) is pydal's
+    # pydal opens the SQLite transaction as part of the select, then issues the SQL that SQLite rejects here
     with pytest.raises(sqlite3.OperationalError):
         run()
     assert statements == ["BEGIN IMMEDIATE TRANSACTION;", sql]
@@ -255,7 +255,7 @@ def test_collect_hydrates_with_the_collector_paused(
 def test_init_callbacks_run_with_the_collector_on(
     pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """They are the application's code and can take any time."""
+    """Application code can take any amount of time to run."""
     gc.enable()
     monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 1)
     during: list[bool] = []
@@ -309,7 +309,7 @@ def test_nested_pauses_resume_once(gc_state: None) -> None:
     with paused_gc(GC_PAUSE_MIN_ROWS):
         with paused_gc(GC_PAUSE_MIN_ROWS):
             assert not gc.isenabled()
-        assert not gc.isenabled()  # the inner block found it off and leaves it off
+        assert not gc.isenabled()  # the inner block starts and ends with garbage collection disabled
     assert gc.isenabled()
 
 
@@ -320,7 +320,11 @@ def test_few_rows_do_not_pause_the_collector(gc_state: None) -> None:
 
 
 def test_a_pause_is_not_extended_by_other_threads(gc_state: None) -> None:
-    """Under constant load there is always another thread building rows: the collector has to run in between."""
+    """
+    Under constant load, there is always another thread building rows.
+
+    The collector still needs to run between threads' pauses.
+    """
     gc.enable()
     first_entered, second_entered, first_exited = threading.Event(), threading.Event(), threading.Event()
     seen_by_second: list[bool] = []

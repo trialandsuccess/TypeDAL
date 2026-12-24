@@ -299,25 +299,25 @@ def match_strings(patterns: list[str] | str, string_list: list[str]) -> list[str
 
 
 def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) -> list[t.Any]:
-    """A select processor returning the first column's raw values: for `select("id")` exactly what its Rows hold."""
+    """Return the first column's raw values. For `select("id")`, these are exactly the values its Rows hold."""
     return [row[0] for row in rows]
 
 
-# methods a select goes through on its way to the processor; an instance-level override of any of them is custom
+# these methods run before the select processor. Any instance-level override makes the select custom.
 _SELECT_PATH = ("select", "_select", "_select_wcols", "_select_aux", "expand_all", "rowslice")
-# pydal's own BaseAdapter.parse, kept as it was at import so a later patch of it is noticed too
+# save pydal's original BaseAdapter.parse at import to detect later patches
 _STOCK_BASE_PARSE = BaseAdapter.parse
-# pydal's own select, as it was at import: the two steps prepare_select takes apart
+# save pydal's stock select methods at import. prepare_select separates SQL construction from execution.
 _SET_SELECT = PydalSet.select
 _SET_UNDER_SELECT = PydalSet._select
 _ADAPTER_SELECT = SQLAdapter.select
 _ADAPTER_UNDER_SELECT = SQLAdapter._select
-# SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling the one above
+# SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling SQLAdapter.select
 _SQLITE_SELECT = SQLite.select
 
 
 def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t.Any]) -> bool:
-    """Whether `selection.select` runs exactly the steps `prepare_select` takes itself."""
+    """Check whether `selection.select` runs exactly the same steps as `prepare_select`."""
     set_class, adapter_class = type(selection), type(adapter)
     adapter_select = adapter_class.select
     return (
@@ -331,7 +331,8 @@ def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t
         and vars(selection).keys().isdisjoint(("select", "_select"))
         and vars(adapter).keys().isdisjoint(_SELECT_PATH)
         and not attributes.get("cache")
-        and not binds_values(adapter)  # the SQL to run then has no values in it, unlike the SQL to show
+        # with bound values, the SQL to run has placeholders and the SQL to show has the values
+        and not binds_values(adapter)
     )
 
 
@@ -339,12 +340,11 @@ def prepare_select(
     selection: t.Any, fields: t.Sequence[t.Any], attributes: t.Mapping[str, t.Any]
 ) -> tuple[str, t.Callable[[], t.Any]]:
     """
-    The SQL of `selection.select(*fields, **attributes)` and a function that runs it.
+    Return the SQL for `selection.select(*fields, **attributes)` and a function that runs it.
 
-    pydal's select builds its SQL and executes it in one go, so asking for the SQL as well (`_select`) builds it
-    twice. Where the select is pydal's own code, the same steps are taken here with the SQL built once; anything
-    custom (a Set or adapter with its own select, pydal's `cache` option, SQLite's `for_update`) is asked twice, as
-    before.
+    pydal's select builds and executes SQL in one call. Calling `_select` as well builds the SQL twice. For stock
+    selects, this function follows the same steps and builds the SQL once. With a custom select on the Set or adapter,
+    pydal's `cache` option, or SQLite's `for_update`, it still calls `_select` and `select` separately.
     """
     adapter = selection.db._adapter
     if not _stock_select(selection, adapter, attributes):
@@ -365,7 +365,7 @@ def prepare_select(
 
 
 def plain_rows(selection: t.Any) -> bool:
-    """Whether this Set selects with pydal's own code and classes, so `first_column` gives what its Rows would."""
+    """Check whether the Set selects with pydal's own code, so `first_column` gives the same values as its Rows."""
     db = selection.db
     adapter = db._adapter
     return (

@@ -1,5 +1,5 @@
 """
-Row parsing on a TypeDAL database must match plain PyDAL for every field type, NULLs and select shape.
+TypeDAL must parse rows the same way as plain PyDAL for every field type, including NULL values, and every select shape.
 
 The reference is a plain `pydal.DAL` on the same database with the same table definitions (cloned field by field).
 """
@@ -43,7 +43,7 @@ class CompatItem(TypedTable):
 
 
 def define_pydal_tables(db: DAL, log: list[t.Any]) -> None:
-    """Every PyDAL field type, with filter_out on several types and a custom type that logs its decoder."""
+    """Define tables with every PyDAL field type, some with filter_out, and a custom type that logs decoder calls."""
     custom = SQLCustomType(
         type="string",
         native="text",

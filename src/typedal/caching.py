@@ -200,12 +200,16 @@ def _determine_dependencies(instance: TypedRows[t.Any], rows: Rows, depends_on: 
     return _get_dependency_ids(rows, dependency_keys)
 
 
-# stock pydal `delete` implementations, kept as they were at import so a later patch or override disables the probe
+# save the stock pydal `delete` implementations at import time so a later patch or override disables the probe
 _STOCK_DELETES = (SQLAdapter.delete, SQLite.delete)
 
 
 def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
-    """SQL returning a row when any cache entry depends on `table`, or None when only the regular path is exact."""
+    """
+    Return SQL that yields a row if any cache entry depends on `table`.
+
+    Return None if only the regular path can check dependencies accurately.
+    """
     adapter = db._adapter
     if not isinstance(adapter, SQLAdapter) or type(adapter).delete not in _STOCK_DELETES or "delete" in vars(adapter):
         # non-SQL adapters can't run raw SQL, and custom `delete` overrides may have their own side effects
@@ -219,17 +223,20 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
         or any(hook is not delete_uploaded_files for hook in cache_table._before_delete)
         or cache_table._after_delete
     ):
-        # filters see other predicates on the regular path, and its cache delete runs these hooks: don't second-guess
+        # skip the probe because filters see different predicates on the regular path and the cache delete runs these
+        # hooks
         return None
 
-    # with TypeDAL's own `where` and pydal's own select the statement only depends on the two tables: built once
+    # build the statement once with TypeDAL's own `where` and pydal's own select because it depends only on the two
+    # tables
     remember = _stock_query_building(db)
     known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
     if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
         return found[2]
 
-    # otherwise built per call through db.where, as the regular path's queries are (an override may depend on
-    # context); same shape as its first statement (cache ids via a dependency subquery), so the same locks
+    # otherwise, build the probe SQL on each call through `db.where`, as the regular path does, because an override may
+    # depend on context. The probe takes the same locks because it follows the first statement's structure (cache ids
+    # via a dependency subquery)
     where = getattr(db, "where", None)
     if isinstance(where, PydalTable) or not callable(where):
         # a user table or non-callable named "where" shadows DAL.where on the instance
@@ -241,13 +248,13 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     return sql
 
 
-# adapter methods the probe's SQL is built with; an instance-level override of any of them is custom
+# adapter methods that build the probe's SQL. Any instance-level override of these methods counts as custom.
 _SELECT_BUILDING = ("_select", "_select_wcols", "_select_aux")
 
 
 def _stock_query_building(db: "TypeDAL") -> bool:
-    """Whether `db.where(...)._select(...)` gives the same SQL for the same tables every time."""
-    from .core import STOCK_WHERE  # here: core imports this module
+    """Check whether `db.where(...)._select(...)` always produces the same SQL for the same tables."""
+    from .core import STOCK_WHERE  # import locally because core imports this module
 
     adapter = db._adapter
     return (
@@ -259,7 +266,11 @@ def _stock_query_building(db: "TypeDAL") -> bool:
 
 
 def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:
-    """Whether any cache entry may depend on `table`; False means invalidating it would change nothing."""
+    """
+    Check whether any cache entry may depend on `table`.
+
+    Return False if invalidating entries for the table would have no effect.
+    """
     sql = _dependency_probe_sql(db, table)
     if sql is None:
         return True
@@ -331,10 +342,10 @@ def _remove_cache(db: "TypeDAL", s: Set, tablename: str) -> None:
     """
     Used as the table._before_delete for every TypeDAL table (on by default).
     """
-    # the id lookup comes first (as before), so the probe runs at the point the cache delete used to: same locks
+    # look up ids first, as before, so the probe runs where the cache delete used to run and takes the same locks
     if plain_rows(s):
         indeces = t.cast(list[int], s.select("id", processor=first_column))
-    else:  # custom set, adapter, Row or Rows: let them build the ids, as before
+    else:  # for a custom set, adapter, Row or Rows, build the ids from the selected rows, as before
         indeces = s.select("id").column("id")
     if has_cache_dependencies(db, tablename):
         _remove_cache_entries(db, indeces, tablename)
@@ -362,13 +373,13 @@ class _CacheInvalidationHook:
     __slots__ = ("db", "tablename")
 
     def __init__(self, db: "TypeDAL", tablename: str) -> None:
-        """Bind the hook to its database and (pydal) table name."""
+        """Bind the hook to its database and pydal table name."""
         self.db = db
         self.tablename = tablename
 
 
 class AfterInsertCacheHook(_CacheInvalidationHook):
-    """table._after_insert: a new row may match any cached query of its table."""
+    """Handles `table._after_insert` because a new row may match any cached query for its table."""
 
     __slots__ = ()
 
@@ -378,7 +389,7 @@ class AfterInsertCacheHook(_CacheInvalidationHook):
 
 
 class AfterUpdateCacheHook(_CacheInvalidationHook):
-    """table._after_update: invalidate the cache entries of the updated rows."""
+    """Handles `table._after_update` by invalidating cache entries that depend on the updated rows."""
 
     __slots__ = ()
 
@@ -388,12 +399,12 @@ class AfterUpdateCacheHook(_CacheInvalidationHook):
 
 
 class BeforeDeleteCacheHook(_CacheInvalidationHook):
-    """table._before_delete: invalidate the cache entries of the rows about to be deleted."""
+    """Handles `table._before_delete` by invalidating cache entries that depend on the rows about to be deleted."""
 
     __slots__ = ()
 
     def __call__(self, s: Set) -> None:
-        """Invalidate cache entries depending on the rows in `s` (returns None, so the delete goes on)."""
+        """Invalidate cache entries that depend on the rows in `s`. Return None so the delete proceeds."""
         _remove_cache(self.db, s, self.tablename)
 
 

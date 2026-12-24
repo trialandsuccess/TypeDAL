@@ -1,4 +1,4 @@
-"""Behaviour that the performance work changed by accident at some point; each of these has to stay as in 6.1."""
+"""The performance work accidentally changed these behaviours. Each must match 6.1."""
 
 import datetime as dt
 import decimal
@@ -139,7 +139,7 @@ def test_cached_joins_keep_their_conditions_apart(db: t.Any) -> None:
         return sorted(post.title for author in builder.cache().collect() for post in author.posts)
 
     everything = ["a0", "a1", "a2", "b0", "b1", "b2"]
-    for _ in range(2):  # stored, then from the cache
+    for _ in range(2):  # cache results, then read them back
         assert titles(None) == everything
         assert titles(lambda author, post: post.title == "a1") == ["a1"]
         assert titles(lambda author, post: post.title == "b2") == ["b2"]
@@ -200,7 +200,9 @@ def test_cached_joins_keep_inner_and_left_apart(db: t.Any, methods: tuple[t.Any,
 
 
 def assert_cached_apart(first: t.Callable[[], t.Any], second: t.Callable[[], t.Any]) -> None:
-    """Each gives the same when cached (stored, then loaded) as without a cache, whichever came first."""
+    """
+    Check both call orders. Each call must match its uncached result when storing it and when loading it from the cache.
+    """
     expected = [first(), second()]
     assert expected[0] != expected[1]
     db = RegPost._db
@@ -248,7 +250,7 @@ def test_cached_queries_can_ignore_common_filters(db: t.Any) -> None:
         return run
 
     only_two = lambda _: table.id <= 2  # noqa: E731
-    # where() combines the query with the builder's own, which has filters; replace that to really ignore them
+    # where() combines the new query with the builder's existing query. Replace the existing query to drop its filters.
     assert_cached_apart(with_filter(table, only_two, get(False)), with_filter(table, None, get(False)))
 
     builder = RegPost.where(table.id > 0)
@@ -332,7 +334,7 @@ def test_datetime_strings_parse_as_in_pydal(db: t.Any, raw: str) -> None:
 
 
 class RegNoisy(TypedTable):
-    """Not hydrated by the fast path, since it has its own __setattr__."""
+    """The model's own __setattr__ requires the regular hydration path."""
 
     name: str
     author: RegAuthor
@@ -354,7 +356,7 @@ def test_joins_with_a_customised_model(db: t.Any) -> None:
         assert [noisy.name for noisy in RegAuthor.where(name="a").join("noisy").first().noisy] == ["n"]
     finally:
         del RegAuthor._relationships["noisy"]
-    # pickled instances of it get their methods back through its own __setattr__ too
+    # unpickling RegNoisy also restores its instance methods through its own __setattr__
     assert pickle.loads(pickle.dumps(RegNoisy(1))).as_dict()["name"] == "n"  # noqa: S301
 
 
@@ -501,7 +503,7 @@ def test_a_field_made_readable_is_checked_for_pydantic(db: t.Any) -> None:
     @db.define()
     class RegUnfit(TypedTable, PydanticMixin):
         name: str
-        author = TypedField(RegAuthor, readable=False)  # that model has no PydanticMixin
+        author = TypedField(RegAuthor, readable=False)  # RegAuthor has no PydanticMixin
 
     author = RegUnfit._table.author
     assert list(RegUnfit._pydantic_fields()) == ["id", "name"]
@@ -542,7 +544,7 @@ def test_a_model_with_its_own_setitem_sees_relationships(db: t.Any) -> None:
 
 @pytest.mark.parametrize("model", [TypedTable, RegPost])
 def test_hooks_replaced_later_are_used(db: t.Any, monkeypatch: pytest.MonkeyPatch, model: t.Any) -> None:
-    assert len(RegPost.collect()) == 6  # decides how this model is hydrated
+    assert len(RegPost.collect()) == 6  # the first collection determines the model's hydration path
     seen: list[str] = []
     setup = TypedTable._setup_instance_methods
     monkeypatch.setattr(model, "_setup_instance_methods", lambda self: seen.append("setup") or setup(self))

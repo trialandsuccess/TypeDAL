@@ -230,14 +230,14 @@ On PostgreSQL, a flat read normally takes three round trips (`BEGIN`, `SELECT`, 
 db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
 ```
 
-Only flat `collect_async()`, `first_async()`, `count_async()`, `exists_async()`, `execute_async()`, and `chunk_async()` pages use this pool, and only when nothing custom runs: no `for_update`, cache, collect/execute hooks, custom execution handlers, `_init`/`_to`/`processor`/`filter_out`, virtual fields, or custom model hydration. Everything else (including `db.session()` and all writes) uses the ordinary workers.
+Only flat reads through `collect_async()`, `first_async()`, `count_async()`, `exists_async()`, `execute_async()`, and pages from `chunk_async()` can use this pool. These reads use the ordinary workers if they use `for_update`, caching, collect or execute hooks, custom execution handlers, `_init`/`_to`/`processor`/`filter_out`, virtual fields, or custom model hydration. All other operations, including `db.session()` and all writes, also use the ordinary workers.
 
 If a `SELECT` attempts a write (for example via `nextval()`), PostgreSQL rejects it with SQLSTATE `25006` and TypeDAL retries the call on an ordinary worker. Any lambda passed to `.where()` may run twice in that case.
 
 Notes:
 - Requires PostgreSQL with `psycopg2` (ignored on other backends).
 - Opens up to `async_workers + async_read_workers` connections total.
-- Useful mainly when the database is on another host (saving round trips).
+- Saving round trips helps most when the database runs on another host.
 
 ### SQLite
 

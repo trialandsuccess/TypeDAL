@@ -1,4 +1,4 @@
-"""Model instances and TypedRows built the cheaper way are the same as before, also for unusual rows and models."""
+"""Faster hydration produces the same model instances and TypedRows as before, even for unusual rows and models."""
 
 import typing as t
 from pathlib import Path
@@ -26,7 +26,7 @@ class HydMixedIn(TypedTable, LoggingMixin):
 
 
 class Recording:
-    """A data descriptor: object.__setattr__ hands it the value instead of writing the instance dict."""
+    """A data descriptor that receives the value from object.__setattr__ in place of a write to the instance dict."""
 
     def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
@@ -56,7 +56,7 @@ class HydOwnTable(TypedTable):
 
     @classmethod
     def _ensure_table_defined(cls) -> t.Any:
-        return HydOther._table  # a model's own version: honoured by the constructor
+        return HydOther._table  # the constructor honours the model's own _ensure_table_defined
 
 
 class HydMovesId(TypedTable):
@@ -85,7 +85,7 @@ def hdb(tmp_path: Path) -> t.Iterator[TypeDAL]:
 
 
 def describe(inst: t.Any) -> list[t.Any]:
-    """The instance __dict__ with bound methods reduced to their function (two instances never share them)."""
+    """Return the instance __dict__ with bound methods reduced to their function, since instances never share those."""
     return [(k, getattr(v, "__func__", v), getattr(v, "__self__", inst) is inst) for k, v in inst.__dict__.items()]
 
 
@@ -98,7 +98,8 @@ def test_a_mixin_setattr_after_typedtable_sees_the_methods(hdb: TypeDAL) -> None
 def test_a_data_descriptor_gets_the_method(hdb: TypeDAL) -> None:
     inst = HydDescriptor.first()
     assert "as_xml" not in inst.__dict__
-    assert inst.__dict__["_recorded_as_xml"] == inst._as_xml  # stored by the descriptor, as setattr would
+    # the descriptor stored the value as it would during setattr
+    assert inst.__dict__["_recorded_as_xml"] == inst._as_xml
     assert inst.as_dict()["name"] == "x"
 
 
@@ -182,7 +183,11 @@ def test_table_lookups_that_lead_elsewhere(hdb: TypeDAL, monkeypatch: pytest.Mon
 
 
 class SwapRow(Row):
-    """A row whose truth check swaps the model's backing row (assignment must use the row read after it)."""
+    """
+    Checking this row's truth value swaps the model's backing row.
+
+    Assignment must read the backing row again after the check.
+    """
 
     holder: t.ClassVar[list[t.Any]] = []
 
@@ -211,7 +216,7 @@ class KeysDict(dict):  # type: ignore[type-arg]
 def test_row_storage_that_is_not_a_plain_dict(hdb: TypeDAL) -> None:
     row = Row()
     row.__dict__ = KeysDict(id=1, name="a")
-    assert "name" not in HydPlain(row).__dict__  # dict.update(row) followed its keys(), as before
+    assert "name" not in HydPlain(row).__dict__  # dict.update(row) used the row's keys(), as before
 
 
 def test_from_rows_looks_up_get_id_per_row(hdb: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,5 +1,5 @@
 """
-Shared pieces for the compatibility tests that pin baseline behaviour before the performance work.
+Helpers for compatibility tests that pin behaviour before the performance work.
 """
 
 import typing as t
@@ -28,7 +28,7 @@ def compat_uri(request: pytest.FixtureRequest, tmp_path: Path) -> str:
 
 
 def is_postgres(db: t.Any) -> bool:
-    """True when `db` talks to PostgreSQL."""
+    """Return whether `db` uses PostgreSQL."""
     return db._dbname == "postgres"
 
 
@@ -39,7 +39,7 @@ def make_db(uri: str, folder: Path, cls: type[TypeDAL] = TypeDAL, **kwargs: t.An
 
 
 def drop_all(db: t.Any) -> None:
-    """Drop every table `db` defined (PostgreSQL keeps them between tests in a module), then close it."""
+    """Drop every table `db` defined (PostgreSQL keeps them between tests in a module), then close `db`."""
     try:
         db.rollback()
         if is_postgres(db):
@@ -51,7 +51,7 @@ def drop_all(db: t.Any) -> None:
 
 
 def norm(value: t.Any) -> t.Any:
-    """Reduce a parsed value to plain data that two databases can be compared on, keeping types and key order."""
+    """Convert a parsed value to plain data for comparison across databases, preserving types and key order."""
     if isinstance(value, Rows):
         return {
             "type": type(value).__name__,
@@ -67,6 +67,6 @@ def norm(value: t.Any) -> t.Any:
     if isinstance(value, (list, tuple)):
         return [type(value).__name__, [norm(v) for v in value]]
     if callable(value) or hasattr(value, "query"):
-        # RecordUpdater, LazySet, Method fields and so on: compared by type here, exercised by their own tests
+        # compare RecordUpdater, LazySet, Method fields and similar values by type here. Their own tests exercise them.
         return ("<callable>", type(value).__name__)
     return (type(value).__name__, repr(value))

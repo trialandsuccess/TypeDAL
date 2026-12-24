@@ -1,7 +1,8 @@
 """
 Cached queries must return what the database holds after every kind of write, on SQLite and PostgreSQL.
 
-Pins the cache invalidation behaviour before the dependency probe (performance step 1) changes how it runs.
+These tests pin cache invalidation behaviour before the dependency probe (performance step 1) changes how invalidation
+runs.
 """
 
 import asyncio
@@ -21,7 +22,7 @@ from .compat_support import compat_uri, drop_all, is_postgres, make_db
 __all__ = ["compat_uri"]
 
 
-# module level, because the cache stores rows with `dill`:
+# define these models at module level because the cache stores rows with `dill`
 class CachePet(TypedTable):
     name: str
     code = TypedField(str, unique=True, notnull=False)
@@ -44,7 +45,8 @@ CACHE_MODELS = (CacheOwner, CachePet, CacheOther)
 
 @pytest.fixture
 def cdb(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
-    # a cache hit sets instance methods on the model class (pre-existing), so undo that after each test:
+    # restore the model classes after each test because cache hits set instance methods on them (pre-existing
+    # behaviour):
     snapshot = {model: set(model.__dict__) for model in CACHE_MODELS}
     db = make_db(compat_uri, tmp_path, enable_typedal_caching=True)
     try:
@@ -79,7 +81,7 @@ def cached_owner_pets() -> list[tuple[str, list[str]]]:
 
 
 def hit_statuses() -> list[str | None]:
-    """Cache status of the collect() queries warm() runs: "cached" on a hit."""
+    """Return the cache status for each collect() query that warm() runs. A hit returns "cached"."""
     names = CachePet.where(CachePet.id > 0).cache().collect()
     owners = CacheOwner.join("pets").orderby(CacheOwner.id).cache().collect()
     return [names.metadata["cache"]["status"], owners.metadata["cache"]["status"]]
@@ -173,7 +175,7 @@ def test_hook_that_reads_the_cache_during_bulk_insert(cdb: TypeDAL) -> None:
     finally:
         CachePet._after_insert.pop()
 
-    # PyDAL inserts every row before it runs the after_insert hooks, and the cache is right afterwards:
+    # PyDAL inserts every row before running the after_insert hooks. The cache matches the database afterwards:
     assert seen == [73, 73, 73, 75, 75]
     assert warm() == truth(cdb)
 
@@ -188,7 +190,7 @@ def test_common_filter_on_the_written_table(cdb: TypeDAL) -> None:
     finally:
         cdb.cache_pet._common_filter = None
 
-    # only tenant 1 rows were touched; the cache must see exactly that:
+    # the write affected only tenant 1's rows. The cached results must reflect that:
     assert warm() == truth(cdb)
     assert sum(n.startswith("p") for n in cached_names()) == 35
 
@@ -202,18 +204,18 @@ def test_common_filter_limits_what_a_delete_invalidates(cdb: TypeDAL) -> None:
     tenant_names(1)
     cdb.cache_pet._common_filter = lambda query: cdb.cache_pet.tenant == 1
     try:
-        cdb(cdb.cache_pet.name.like("p%")).delete()  # a raw Set: only the cache hook picks the ids
+        cdb(cdb.cache_pet.name.like("p%")).delete()  # for a raw Set, only the cache hook selects the ids
     finally:
         cdb.cache_pet._common_filter = None
 
     zero, zero_status = tenant_names(0)
     one, one_status = tenant_names(1)
-    assert (len(zero), zero_status) == (35, "cached")  # tenant 0 rows were hidden, so their entry survives
+    assert (len(zero), zero_status) == (35, "cached")  # tenant 0's cache entry remains because the filter hid its rows
     assert (one, one_status) == ([], "fresh")
 
 
 def test_common_filter_on_the_dependency_table(cdb: TypeDAL) -> None:
-    # cache_other has no writes yet, so whatever a write learns about its dependencies is learnt under the filter:
+    # cache_other has no prior writes, so the first write checks its dependencies with the filter active:
     def cached_others() -> list[str]:
         return sorted(o.name for o in CacheOther.where(CacheOther.id > 0).cache().collect())
 
@@ -228,7 +230,7 @@ def test_common_filter_on_the_dependency_table(cdb: TypeDAL) -> None:
     finally:
         dependency_table._common_filter = None
 
-    # the filter is gone, so the next write must see the dependency as it is now:
+    # with the filter removed, the next write must find the dependency:
     CacheOther.insert(name="h2")
     assert cached_others() == ["h0", "h1", "h2"]
 
@@ -306,7 +308,7 @@ def test_writes_on_another_connection_invalidate(compat_uri: str, tmp_path: Path
         assert writer.stdout.readline().strip() == "ok"
 
     try:
-        # the writer first writes while nothing is cached, so it must not remember "nothing to invalidate":
+        # the cache is empty during the writer's first write. Later writes must check for entries again:
         send("insert x0")
         cdb.commit()
         for command in ("delete p00", "update p01 x2", "insert x1"):
@@ -336,7 +338,7 @@ def test_writes_on_another_connection_invalidate(compat_uri: str, tmp_path: Path
 def test_classmethod_update_after_a_cache_hit(cdb: TypeDAL) -> None:
     assert CachePet.update(CachePet.name == "p04", name="q4") is not None  # works before any cache hit
     warm()
-    assert hit_statuses() == ["cached", "cached"]  # the hit replaces CachePet.update with the instance variant
+    assert hit_statuses() == ["cached", "cached"]  # the cache hit replaces CachePet.update with the instance method
 
     CachePet.update(CachePet.name == "p05", name="q5")
     assert warm() == truth(cdb)
@@ -398,7 +400,7 @@ def test_cached_limited_reads_still_use_the_cache(cdb: TypeDAL) -> None:
     assert statuses() == ["fresh", "fresh"]
     assert statuses() == ["cached", "cached"]
 
-    # a page of paginate() has its own entry, since it holds the page numbers too
+    # a page returned by paginate() has its own cache entry because it includes page numbers
     page = pets_of_tenant(1).cache().paginate(limit=20)
     assert page.metadata["cache"]["status"] == "fresh"
     assert page.pagination["total_items"] == 35

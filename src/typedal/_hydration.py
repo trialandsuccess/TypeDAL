@@ -28,7 +28,8 @@ def build_stock_instance[T_Table: _TypedTable](
     own = instance.__dict__
     own["_row"] = inner_row
     own.update(storage)
-    # store_instance_methods, written out: this runs once per row, and the call alone is a tenth of the hydration time
+    # inline store_instance_methods because it runs once per row and the call alone accounts for a tenth of hydration
+    # time
     own["as_dict"] = instance._as_dict
     own["__json__"] = own["as_json"] = instance._as_json
     own["as_xml"] = instance._as_xml
@@ -87,17 +88,17 @@ def hydrate_plain_rows(
 
 @dataclass(slots=True)
 class _RelationPlan:
-    """What is fixed for one (possibly nested) relationship during a joined collect(), and what it has seen so far."""
+    """Store the plan and track instances seen for one relationship, possibly nested, during a joined collect()."""
 
     column: str
     alias_key: str
     fallback_name: str
-    model: type[_TypedTable] | None  # None: a plain pydal table, whose Rows are used as they are
+    model: type[_TypedTable] | None  # None means a plain pydal table whose Rows are used as they are
     is_stock: bool
     multiple: bool
     nested: tuple[_RelationPlan, ...]
-    # id(parent record): {relation id: instance}. By object, not by row id: the same row (e.g. an author) reached
-    # through different parents is a separate instance for each of them.
+    # Use id(parent record) as the key for each {relation id: instance} mapping. The same row (e.g. an author) gets a
+    # separate instance for each parent object that references it.
     seen_by_parent: dict[int, dict[t.Any, _TypedTable | Row]]
 
 
@@ -141,13 +142,13 @@ def _hydrate_maybe_stock[T_Table: _TypedTable](
 
 
 def _set_value(record: _TypedTable | Row, is_stock: bool, name: str, value: t.Any) -> None:
-    """`record[name] = value`; for a stock instance this does what TypedTable.__setattr__ does, only faster."""
+    """Assign with `record[name] = value`. For stock instances, use a faster equivalent of TypedTable.__setattr__."""
     if not is_stock:
         record[name] = value
         return
     own = record.__dict__
     own[name] = value
-    if name in own["_row"].__dict__:  # a reference: the related record replaces its id in the row too
+    if name in own["_row"].__dict__:  # for a reference, replace the id with the related record in the row too
         own["_row"][name] = value
 
 
@@ -162,7 +163,7 @@ def _attach_relations(
         alias = node.alias_key
         relation_data = source[alias] if alias in source else source.get(node.fallback_name)
         if not relation_data or (relation_id := relation_data.id) is None:
-            continue  # the left join found nothing
+            continue  # the left join found no matching row
 
         seen = node.seen_by_parent[id(parent)]
         instance = seen.get(relation_id)
@@ -174,9 +175,11 @@ def _attach_relations(
             seen[relation_id] = instance
 
         if node.nested:
-            # also for a known instance: this row can hold new data for its relationships (e.g. a second article)
+            # check nested relationships even for an existing instance because this row may contain new related data
+            # (e.g. a second article)
             if is_new:
-                own = instance.__dict__  # not setattr or getattr, which would trigger the relationship descriptors
+                # access __dict__ directly because setattr or getattr would trigger the relationship descriptors
+                own = instance.__dict__
                 for child in node.nested:
                     own.setdefault(child.column, [] if child.multiple else None)
             _attach_relations(source, instance, node.is_stock, node.nested)
@@ -196,7 +199,7 @@ def collect_joined_records[T_Table: _TypedTable](
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
 ) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
-    """Hydrate joined rows into `(records, raw_per_id)`, both by the id of the main table's row."""
+    """Hydrate joined rows into `(records, raw_per_id)`, both keyed by the main table's row id."""
     records: dict[int, T_Table] = {}
     raw_per_id: dict[int, list[Row]] = defaultdict(list)
 
@@ -206,11 +209,11 @@ def collect_joined_records[T_Table: _TypedTable](
         into._ensure_table_defined()
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    # `init` is the caller's own code, which could take any time: no pause around that
+    # skip the GC pause when the caller provides `init`, which can take any amount of time
     with paused_gc(0 if init else len(rows)):
         for row in rows.records if type(rows) is Rows else rows:
-            # one joined row: {joined table: its columns}. pydal's own Row is read through its __dict__, which is
-            # much faster than Row's lookups and the same as long as there is no `_extra`.
+            # each joined row has the form {joined table: its columns}. Reading a stock pydal Row through its __dict__
+            # is much faster than Row lookups and gives the same results when there is no `_extra`.
             source: dict[str, t.Any] | Row = row
             if type(row) is Row and "_extra" not in row.__dict__:
                 source = row.__dict__

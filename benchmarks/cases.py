@@ -1,17 +1,17 @@
 """
 Official benchmark cases.
 
-Every case has an untimed `prepare` (fresh, deterministic database state), one timed callable per
-API variant, and an untimed `verify` that fails the run when the result is wrong.
+Each case uses an untimed `prepare` to set up a fresh, deterministic database state, one timed callable per API variant,
+and an untimed `verify` to fail the run if the result is wrong.
 
 Variants:
 - pydal:           a plain `pydal.DAL` instance (reference baseline, own database)
 - mixed:           the TypeDAL instance used with pydal syntax (`db.table`, `db(query).select()`)
 - typedal:         the TypeDAL model API
-- typedal_execute: TypeDAL's query builder returning raw pydal rows (`.execute()`), i.e. without hydration
+- typedal_execute: TypeDAL's query builder returning raw pydal rows (`.execute()`) without hydration
 
-Results of reads are consumed (every selected column of every row is read) inside the timed region,
-so deferring work until access cannot hide its cost.
+Read cases access every selected column of every row inside the timed region, so the measurement includes any work
+deferred until access.
 """
 
 import math
@@ -25,8 +25,8 @@ from typedal.rows import TypedRows
 
 from . import schema
 
-# per-row cases (one statement per row; pydal bulk_insert is a loop too) stop at this size per backend:
-# they scale linearly, and on postgres every row is a network round trip
+# cap per-row cases by backend because they scale linearly. They run one statement per row (pydal `bulk_insert` loops
+# too), and on postgres each row takes a network round trip.
 LOOP_CAP = {"sqlite": 10_000, "postgres": 1_000}
 
 
@@ -114,7 +114,7 @@ def same_sums(got: tuple[t.Any, ...], want: tuple[t.Any, ...]) -> bool:
 
 
 def table_stats(db: DAL) -> tuple[int, int, int, int]:
-    """(count, sum(id), sum(views), published count) straight from SQL."""
+    """Return the row count, sum(id), sum(views), and published post count directly from SQL."""
     row = db.executesql(
         'SELECT COUNT(*), COALESCE(SUM("id"), 0), COALESCE(SUM("views"), 0), '
         'COALESCE(SUM(CASE WHEN "published" = \'T\' THEN 1 ELSE 0 END), 0) FROM "bench_post";'
@@ -131,13 +131,13 @@ def prep_seed(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
 
 
 def prep_seed_double(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    """2n posts of which exactly n are published."""
+    """Seed 2n posts, exactly n of them published."""
     authors, posts = schema.seed(db, 2 * n)
     return {"n": n, "authors": authors, "posts": posts, "db": db}
 
 
 def prep_insert(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    """Authors only; the timed part inserts the posts."""
+    """Seed only the authors. The timed operation inserts the posts."""
     n_authors = schema.n_authors_for(n)
     schema.seed(db, 0, n_authors=n_authors)
     return {"n": n, "posts": schema.post_rows(n, n_authors), "db": db}
@@ -224,7 +224,7 @@ def join_many_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
         count += 1
         ids += r.bench_post.id
         names += len(r.bench_author.name)
-    return (count, ids, names, None)  # flat rows: no per-author grouping in pydal
+    return (count, ids, names, None)  # pydal returns flat rows without grouping by author
 
 
 def join_many_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
