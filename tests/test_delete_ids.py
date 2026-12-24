@@ -110,7 +110,7 @@ def test_custom_parsing_still_builds_the_ids(tmp_path: Path, monkeypatch: pytest
 
         assert db(db.delete_item.name == "a").delete() == 1
         assert sorted(r.name for r in query.collect()) == ["b", "c"]  # the cache hook found the dependency
-        assert DeleteItem.where(name="b").delete() == [20]  # and the custom parsing built the returned id
+        assert DeleteItem.where(name="b").delete() == [20]  # custom parsing produced the returned id
     finally:
         db.close()
 
@@ -139,7 +139,7 @@ def test_plain_rows_only_for_pydals_own_adapters(tmp_path: Path, monkeypatch: py
     db = make_db(f"sqlite://{tmp_path / 'sub.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(DeleteItem)
-        assert not plain_rows(db(db.delete_item))  # a subclass outside pydal may change anything on the way
+        assert not plain_rows(db(db.delete_item))  # a subclass outside pydal may change any step of row processing
     finally:
         db.close()
 

@@ -5,7 +5,7 @@ import gc
 import threading
 import typing as t
 
-# building fewer rows than this creates too little garbage-collector work to be worth switching it off
+# building fewer rows than this gives the garbage collector too little work to justify pausing it
 GC_PAUSE_MIN_ROWS = 500
 _GC_PAUSE = threading.Lock()
 
@@ -13,21 +13,21 @@ _GC_PAUSE = threading.Lock()
 @contextlib.contextmanager
 def paused_gc(row_count: int) -> t.Generator[None, None, None]:
     """
-    Keep Python's cyclic garbage collector from running while `row_count` rows are built, if that's a lot of them.
+    Pause Python's cyclic garbage collector while building `row_count` rows if the count is high enough.
 
-    Building many rows allocates far more objects than it frees, which makes the collector walk the growing result
-    over and over without finding anything. Reference counting goes on as usual, and cycles made in the block are
-    found by the first collection after it.
+    Building many rows allocates far more objects than it frees. The collector repeatedly scans the growing result
+    without finding anything to collect. Reference counting continues as usual. The first collection after the block
+    finds any cycles created inside it.
 
-    The collector is shared by all threads, so a pause has to end soon even when other threads keep starting new
-    ones: only one block at a time can pause it, and blocks that start meanwhile don't extend that pause. For the same
+    All threads share the collector, so each pause must end promptly even if other threads keep starting new blocks.
+    Only one block can pause the collector at a time. Blocks that start during the pause don't extend it. For the same
     reason, don't wait for anything (such as the database) inside the block. A collector that was off stays off.
     """
     if row_count < GC_PAUSE_MIN_ROWS or not _GC_PAUSE.acquire(blocking=False):
         yield
         return
 
-    was_enabled = gc.isenabled()  # nobody else pauses it now, so off means the application wants it off
+    was_enabled = gc.isenabled()  # no other block is pausing it, so if it is off, the application turned it off
     try:
         gc.disable()
         yield

@@ -1,4 +1,4 @@
-"""Summaries and baseline-vs-candidate comparison of result files."""
+"""Summarize result files and compare baseline and candidate results."""
 
 import json
 import math
@@ -116,7 +116,7 @@ def compare(base_path: str, cand_path: str) -> str:
 
 
 def summary(path: str) -> str:
-    """One result file: medians per cell plus each variant's cost relative to plain pydal."""
+    """Summarize one result file with medians per cell and each variant's cost relative to plain pydal."""
     data = load(path)
     rows = {_key(r): r for r in data["results"]}
     lines = [f"# Summary of `{path}`\n", "ratio = variant median / pydal median (1.00 = same cost as plain pydal)\n"]

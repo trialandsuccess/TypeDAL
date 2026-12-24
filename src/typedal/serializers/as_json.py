@@ -11,7 +11,7 @@ _DICT_METHODS = ("as_dict", "asdict", "_asdict", "_as_dict", "to_dict", "todict"
 
 
 def _default_encode(obj: t.Any) -> t.Any:
-    """Turn anything json can't encode itself into something it can."""
+    """Convert objects that json can't encode directly into values it can encode."""
     if type(obj) is set:
         return list(obj)
     for method_name in _DICT_METHODS:
@@ -59,7 +59,7 @@ class SerializedJson(ConfigurableJsonEncoder):
         return _rules.get(_type, JSONRule(transform=self._default) if with_default else None)
 
 
-# as they were at import, to notice an application's own version
+# save the original encoder methods at import time to detect application overrides
 _STOCK_ENCODER = (SerializedJson._default, SerializedJson.rules)
 
 
@@ -69,7 +69,7 @@ def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str
     """
     if "cls" not in kw and kw.get("default") is None:
         if (SerializedJson._default, SerializedJson.rules) == _STOCK_ENCODER:
-            kw["default"] = _default_encode  # does the same, and without a `cls` json can use its C encoder
+            kw["default"] = _default_encode  # same encoding behaviour, with no `cls` so json can use its C encoder
         else:
             kw["cls"] = SerializedJson
     return json.dumps(something, indent=indent, **kw)

@@ -58,12 +58,12 @@ else:  # pragma: no cover
 
 
 def is_pydal_adapter(cls: type) -> bool:
-    """Whether this adapter class is one of PyDAL's own, rather than an application's."""
+    """Check whether the adapter class comes from PyDAL itself."""
     return cls.__module__.startswith(("pydal.adapters.", "pydal.backends."))
 
 
 def binds_values(adapter: BaseAdapter) -> bool:
-    """Whether the SQL this adapter builds has placeholders instead of values, see `bound_parameters`."""
+    """Check whether the adapter uses SQL placeholders for values. See `bound_parameters`."""
     return bool(getattr(getattr(adapter, "compiler", None), "parameterize", False))
 
 

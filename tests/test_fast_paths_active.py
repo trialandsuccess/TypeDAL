@@ -1,9 +1,9 @@
 """
-Canary: on a stock pydal adapter every fast path is switched on.
+Canary test for whether every fast path runs on a stock pydal adapter.
 
-Each fast path first checks that pydal's own code is in use and silently falls back when it is not, so a pydal
-release that moves or renames what those checks look at would turn them all off without failing any other test.
-If this fails after a pydal upgrade, update the checks (see `pydal` in pyproject.toml), not this test.
+Each fast path checks for stock pydal code and falls back silently if the check fails. A pydal release that moves or
+renames the code those checks rely on could disable every fast path while the other tests still pass. If this fails
+after a pydal upgrade, keep this test as written and update the checks (see `pydal` in pyproject.toml).
 """
 
 import typing as t
@@ -39,7 +39,7 @@ def test_fast_paths_are_active_on_stock_adapters(cdb: t.Any, monkeypatch: pytest
     adapter = cdb._adapter
     table = cdb.canary_thing
 
-    # bulk insert: the adapter and the table allow multi-row statements, and one is sent
+    # the adapter and table support multi-row inserts, and bulk insert sends one multi-row statement
     assert _can_batch(table)
     assert _plain_table(table, [[(table.name, "x"), (table.amount, 1)]])
     statements: list[str] = []
@@ -52,7 +52,7 @@ def test_fast_paths_are_active_on_stock_adapters(cdb: t.Any, monkeypatch: pytest
     assert len(rows) == 5
     assert len(inserts) == 1 and " RETURNING " in inserts[0]
 
-    # row parsing: installed, considered stock, and an ordinary select plans its columns
+    # the installed row parser passes the stock check and builds a column plan for an ordinary select
     assert getattr(adapter.parse, "__func__", None) is parsing.fast_parse
     assert parsing._stock(adapter)
     planned: list[int] = []
@@ -61,14 +61,14 @@ def test_fast_paths_are_active_on_stock_adapters(cdb: t.Any, monkeypatch: pytest
     selected = cdb(table).select()
     assert planned
 
-    # delete: ids are fetched without building Row objects
+    # delete fetches ids without building Row objects
     assert plain_rows(cdb(table))
 
-    # cache invalidation: writes probe first instead of always deleting
+    # writes probe for cache dependencies before deciding whether to delete cache entries
     assert _dependency_probe_sql(cdb, "canary_thing") is not None
-    assert _stock_query_building(cdb)  # and its SQL is built once per table
+    assert _stock_query_building(cdb)  # the probe SQL is built once per table
 
-    # hydration: TableMeta's lookup is recognised and a selected Row's storage can be copied as it is
+    # hydration recognises TableMeta's lookup and can copy a selected Row's storage directly
     assert type.__getattribute__(type(CanaryThing), "__getattribute__") is tables._META_GETATTRIBUTE
     storage = selected[0].__dict__
     assert type(selected[0]) is Row and type(storage) is dict

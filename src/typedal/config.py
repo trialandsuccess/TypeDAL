@@ -43,7 +43,7 @@ class TypeDALConfig(TypedConfig):
     connection: str = "default"
     lazy_policy: LazyPolicy = "tolerate"
     async_workers: int = ASYNC_WORKER_FLOOR  # load_config raises this to max(floor, pool_size)
-    async_read_workers: int = 0  # extra connections that only read (PostgreSQL with psycopg2); 0 is off
+    async_read_workers: int = 0  # extra read-only connections (PostgreSQL with psycopg2). Set to 0 to disable.
 
     # pydal2sql:
     input: str = ""

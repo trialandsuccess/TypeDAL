@@ -1,4 +1,4 @@
-"""The row parser TypeDAL installs (typedal.parsing) gives exactly what pydal's own `adapter.parse` gives."""
+"""The row parser TypeDAL installs (typedal.parsing) returns exactly the same results as pydal's own `adapter.parse`."""
 
 import datetime as dt
 import decimal
@@ -33,7 +33,7 @@ def db(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
 
 
 def describe(value: t.Any) -> t.Any:
-    """A comparable description of a parsed value: exact type plus contents."""
+    """Return the parsed value's exact type and contents in a form that can be compared."""
     if isinstance(value, Row):
         return ("Row", [(key, describe(item)) for key, item in value.__dict__.items()])
     if isinstance(value, LazySet):
@@ -52,12 +52,13 @@ def describe_rows(rows: Rows) -> t.Any:
 
 
 def assert_same_parse(db: TypeDAL, rows: Rows, **options: t.Any) -> None:
-    """Parse the raw rows of a select with pydal's parse and with fast_parse (per-column path), and compare."""
+    """Compare pydal's parse and the fast_parse per-column path on the same raw select rows."""
     adapter = db._adapter
     assert adapter.parse.__func__ is fast_parse  # installed on this adapter
     raw, fields, colnames = rows.response, rows.fields, rows.colnames
     if 0 < len(raw) < parsing._PLAN_MIN_ROWS:
-        raw = list(raw) * parsing._PLAN_MIN_ROWS  # tiny results go to pydal's loop; compare the per-column path
+        # pydal's loop handles small results. Repeat the rows to test the per-column path.
+        raw = list(raw) * parsing._PLAN_MIN_ROWS
     expected = SQLAdapter.parse(adapter, raw, fields, colnames, **options)
     actual = fast_parse(adapter, raw, fields, colnames, **options)
     assert describe_rows(actual) == describe_rows(expected)
@@ -96,7 +97,7 @@ def define_everything(db: TypeDAL) -> None:
         Field("upload", "upload"),
         Field("secret", "password"),
         Field("custom", doubled),
-        # neon's failure cases: filter_out gets NULL as None, and the value after the type's own parser
+        # neon's failure cases: filter_out receives NULL as None and other values after the field type's parser runs
         Field("out_ratio", "double", filter_out=filter_out),
         Field("out_flag", "boolean", filter_out=filter_out),
         Field("out_amount", "integer", filter_out=filter_out),
@@ -155,7 +156,7 @@ def test_all_field_types(db: TypeDAL) -> None:
     assert_same_parse(db, db(thing).select())
     assert_same_parse(db, db(thing).select(), cacheable=True)
     assert_same_parse(db, db(thing).select(), blob_decode=False)
-    assert_same_parse(db, db(db.owner).select())  # referenced table: lazy sets
+    assert_same_parse(db, db(db.owner).select())  # selecting from the referenced table produces lazy sets
     assert_same_parse(db, db(thing.id < 0).select())  # no rows
     rows = db(thing).select(orderby=thing.id)
     assert [r.out_ratio for r in rows] == [("out", 2.5), ("out", 0.0), ("out", None)]
@@ -173,10 +174,10 @@ def test_select_paths_use_fast_parse(db: TypeDAL, monkeypatch: pytest.MonkeyPatc
     plan = parsing._column_plan
     monkeypatch.setattr(parsing, "_column_plan", lambda *a: planned.append(1) or plan(*a))
     db(db.thing).select()
-    assert planned  # three rows of table fields: the per-column path
+    assert planned  # three rows of table fields use the per-column path
     planned.clear()
     db(db.thing.name == "full").select()
-    assert not planned  # one row: pydal's own loop
+    assert not planned  # one row uses pydal's own loop
 
 
 def test_small_results_skip_the_stock_check(db: TypeDAL, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -187,11 +188,11 @@ def test_small_results_skip_the_stock_check(db: TypeDAL, monkeypatch: pytest.Mon
     monkeypatch.setattr(parsing, "_stock", lambda adapter: checked.append(1) or stock(adapter))
 
     assert norm(db(db.thing.name == "full").select()) == expected
-    assert not checked  # one row (a select by id): straight to pydal's parse
+    assert not checked  # a single row (as in a select by id) goes straight to pydal's parse
     db(db.thing).select()
-    assert checked  # enough rows to plan for
+    assert checked  # enough rows to build a column plan
 
-    # rows passed by keyword are not measured up front and still get pydal's loop
+    # the parser skips the upfront row count for keyword arguments and uses pydal's loop
     fields = [db.thing.id, db.thing.name]
     by_keyword = db._adapter.parse(rows=[(1, "a")], fields=fields, colnames=[str(f) for f in fields])
     assert [r.name for r in by_keyword] == ["a"]
@@ -201,7 +202,7 @@ def test_partial_and_joined_selects(db: TypeDAL) -> None:
     define_everything(db)
     thing, owner, note = db.thing, db.owner, db.note
     assert_same_parse(db, db(thing).select(thing.id, thing.name))
-    assert_same_parse(db, db(thing).select(thing.name, thing.flag))  # no id: no record operators
+    assert_same_parse(db, db(thing).select(thing.name, thing.flag))  # without an id, the row has no record operators
     assert_same_parse(db, db(thing).select(thing.name, thing.name))  # the same column twice
     assert_same_parse(db, db(thing).select(thing.ALL, owner.ALL, left=owner.on(thing.owner == owner.id)))
     assert_same_parse(db, db(owner).select(owner.ALL, thing.ALL, left=thing.on(thing.owner == owner.id)))
@@ -231,7 +232,7 @@ def test_nested_select(db: TypeDAL) -> None:
 
 
 class StrCustomType(SQLCustomType, str):
-    """An SQLCustomType that is also a str: its decoder still runs, as in pydal."""
+    """An SQLCustomType that is also a str. Its decoder still runs, as in pydal."""
 
     def __new__(cls, **_kwargs: t.Any) -> "StrCustomType":
         return str.__new__(cls, "string")
@@ -256,7 +257,7 @@ def test_renamed_primary_key(db: TypeDAL) -> None:
         db.keyed.insert(name=name)
     rows = db(db.keyed).select()
     assert_same_parse(db, rows)
-    assert [r.id for r in rows] == [r.ident for r in rows]  # pydal's backward compatible alias
+    assert [r.id for r in rows] == [r.ident for r in rows]  # pydal's backward-compatible alias
 
 
 def test_old_style_virtualfields(db: TypeDAL) -> None:
@@ -274,7 +275,11 @@ def test_old_style_virtualfields(db: TypeDAL) -> None:
 
 
 def test_exception_groups_from_virtual_fields_propagate(db: TypeDAL) -> None:
-    """Pydal only skips a virtual field on a plain AttributeError or KeyError, not on a group holding one."""
+    """
+    Pydal skips a virtual field only for a plain AttributeError or KeyError.
+
+    An exception group containing either error propagates.
+    """
 
     def raise_group(_row: t.Any) -> t.Any:
         raise ExceptionGroup("virtual", [KeyError("x")])
@@ -299,7 +304,7 @@ def test_exception_groups_from_virtual_fields_propagate(db: TypeDAL) -> None:
     for name in "abc":
         db.methods.insert(name=name)
     assert_same_parse(db, db(db.methods).select())
-    assert "skipped" not in db(db.methods).select().first()  # a plain KeyError skips it, as in pydal
+    assert "skipped" not in db(db.methods).select().first()  # a plain KeyError skips the virtual method, as in pydal
     db.methods._virtual_methods[0].handler = grouped
     with pytest.raises(ExceptionGroup):
         db(db.methods).select()
@@ -478,7 +483,7 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
         patch.setattr(cls, "parse", lambda self, rows, *a, **kw: parse(self, list(reversed(rows)), *a, **kw))
         assert names() == ["c", "b", "a"]
         assert not plain_rows(db(db.item))
-    with monkeypatch.context() as patch:  # the parser's parse on this instance
+    with monkeypatch.context() as patch:  # a parse override on this parser instance
         patch.setattr(adapter.parser, "parse", lambda value, _fit, _ft: f"<{value}>")
         assert names() == ["<a>", "<b>", "<c>"]
     with monkeypatch.context() as patch:  # a parser class with its own dispatch
@@ -486,7 +491,7 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
             type(adapter.parser), "parse", lambda _self, value, _fit, ft: value.upper() if ft == "string" else value
         )
         assert names() == ["A", "B", "C"]
-    with monkeypatch.context() as patch:  # no parser of pydal's
+    with monkeypatch.context() as patch:  # a custom parser unrelated to pydal's parser class
         patch.setattr(
             adapter, "parser", type("OwnParser", (), {"parse": lambda _self, value, _fit, _ft: f"[{value}]"})()
         )
@@ -504,9 +509,10 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
         call = ParserMethodWrapper._call
         patch.setattr(ParserMethodWrapper, "_call", lambda self, value, ft: call(self, value, ft) * 2)
         patch.setitem(adapter.parser.registered, "wrapped_later", ParserMethodWrapper(adapter.parser, lambda _p, v: v))
-        patch.setattr(db.item.name, "_itype", "wrapped_later")  # its wrapper was made after the patch
+        # this parser entry uses a wrapper created after the patch
+        patch.setattr(db.item.name, "_itype", "wrapped_later")
         assert names() == ["aa", "bb", "cc"]
-    with monkeypatch.context() as patch:  # a later parse override called the way pydal calls it, with keywords
+    with monkeypatch.context() as patch:  # a later parse override called with keyword arguments, as in pydal
         parse = cls.parse
 
         def keyword_parse(
@@ -522,7 +528,7 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
 
         patch.setattr(cls, "parse", keyword_parse)
         assert names() == ["a", "b", "c"]
-    with monkeypatch.context() as patch:  # a later parse that is a classmethod: bound to the class, as in pydal
+    with monkeypatch.context() as patch:  # a later parse override uses a classmethod bound to the class, as in pydal
         stock_parse = cls.parse
 
         @classmethod  # type: ignore[misc]
@@ -537,7 +543,7 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
         def __call__(self, rows: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
             return SQLAdapter.parse(adapter, rows[:1], *args, **kwargs)
 
-    with monkeypatch.context() as patch:  # a later parse that is a plain callable object: not bound at all
+    with monkeypatch.context() as patch:  # a later parse override uses a plain callable object with no binding
         patch.setattr(cls, "parse", CallableParse())
         assert names() == ["a"]
 
@@ -563,7 +569,7 @@ def test_customisations_made_after_install(db: TypeDAL, monkeypatch: pytest.Monk
         patch.setattr(adapter.parser, "registered", registry)
         assert names() == ["A", "B", "C"]
     assert names() == ["a", "b", "c"]
-    assert plain_rows(db(db.item))  # TypeDAL's own parser still counts as pydal's
+    assert plain_rows(db(db.item))  # the plain-row check treats TypeDAL's parser as stock pydal
 
 
 def test_install_leaves_custom_adapters_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -582,10 +588,10 @@ def test_install_leaves_custom_adapters_alone(tmp_path: Path, monkeypatch: pytes
     db = make_db(f"sqlite://{tmp_path / 'plain.db'}", tmp_path, enable_typedal_caching=False)
     try:
         installed = db._adapter.parse
-        install_parse(db._adapter)  # twice: keeps the first
+        install_parse(db._adapter)  # a second call keeps the parser installed by the first
         assert db._adapter.parse is installed
         del db._adapter.parse
-        install_parse(object.__new__(BaseAdapter))  # not an SQL adapter: nothing to do
+        install_parse(object.__new__(BaseAdapter))  # installation only applies to SQL adapters
         assert db._adapter.parse.__func__ is BaseAdapter.parse
         assert isinstance(db._adapter.parser, Parser)
     finally:

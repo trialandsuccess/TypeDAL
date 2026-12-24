@@ -274,14 +274,14 @@ _DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
 
 
 class _PydanticFields(t.NamedTuple):
-    """What a model dumps, apart from `readable`, which can change at any time."""
+    """The fields a model can dump, without `readable`, which can change at any time."""
 
     fields: dict[str, tuple[t.Any, t.Any]]  # name -> (type, attribute on the model)
     relationship_names: frozenset[str]
     checked: set[str]  # fields whose type is known to work with pydantic
 
     def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
-        """Name and type of the fields that can be read right now."""
+        """Yield the name and type of each currently readable field."""
         for field_name, (field_type, _) in self.fields.items():
             if not model._is_readable(field_name):
                 continue
@@ -291,7 +291,7 @@ class _PydanticFields(t.NamedTuple):
             yield field_name, field_type
 
 
-# model -> (the version of the database's models this is for, {options: fields})
+# for each model, cache the database's model version and a mapping of options to fields
 _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -432,7 +432,7 @@ class PydanticMixin(Mixin):
         version = db._builder.models_version if db is not None else None
         cached_version, by_options = _PYDANTIC_FIELDS_CACHE.get(cls, (None, None))
         if by_options is None or cached_version is not version:
-            # what the types resolve to depends on the database and on the models defined on it
+            # type resolution depends on the database and the models defined on it
             by_options = {}
             _PYDANTIC_FIELDS_CACHE[cls] = version, by_options
 

@@ -114,12 +114,12 @@ class ResolvedQuery(t.NamedTuple):
 
 
 def _alias_paths(joined: list[JoinedTable]) -> dict[str, str]:
-    """Alias name -> the relationship path it stands for."""
+    """Map alias names to their relationship paths."""
     return {entry.table._tablename: f"<{entry.path}>" for entry in joined if entry.aliased}
 
 
 def _replace_names(node: t.Any, names: dict[str, str]) -> str:
-    """`node` as SQL, with other table names."""
+    """Render `node` as SQL and replace table names."""
     sql = str(node)
     for name, replacement in names.items():
         sql = sql.replace(name, replacement)
@@ -1062,7 +1062,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         selection = db(query)
         if plain_rows(selection):
             removed_ids = t.cast(list[int], selection.select("id", processor=first_column))
-        else:  # custom set, adapter, Row or Rows: let them build the ids, as before
+        else:  # for a custom set, adapter, Row or Rows, build the ids from the selected rows, as before
             removed_ids = [_.id for _ in selection.select("id")]
         if db(query).delete():
             # success!
@@ -1580,9 +1580,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     def _cache_key_query(self) -> str:
         """
-        The query as it runs, with alias names (which contain a per-process hash) replaced by relationship paths.
+        Return the query SQL with relationship paths in place of alias names, which contain a per-process hash.
 
-        It includes the common and tenant filters pydal adds, since those can differ per request.
+        Include the common and tenant filters pydal adds at execution time, since they can differ per request.
         """
         resolved = self._resolve()
         query = resolved.query
@@ -1595,14 +1595,18 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return _replace_names(query, _alias_paths(resolved.joined))
 
     def _cache_key_options(self) -> AnyDict:
-        """The select options; the cache key ignores the order of a list, which matters for `orderby`."""
+        """Return the select options with `orderby` list order preserved, since the cache key ignores list order."""
         options: AnyDict = {**self.select_kwargs}
         if isinstance(orderby := options.get("orderby"), (list, tuple)):
             options["orderby"] = " then ".join(map(str, orderby))
         return options
 
     def _cache_key_joins(self) -> list[str]:
-        """The joins with their conditions: two builders can join the same relationship with another `condition_and`."""
+        """
+        Return joins with their conditions.
+
+        Builders can join the same relationship with different `condition_and` values.
+        """
         if not self.relationships:
             return []
 
@@ -1817,7 +1821,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if type(rows) is Rows and rows.compact and isinstance(field, (Field, TypedField)):
             tablename, name = str(field._table), field.name
             with contextlib.suppress(KeyError, AttributeError):
-                # what Rows.column gives, without building a compact Row and looking the column up in it per value
+                # return the same values as Rows.column without building a compact Row or looking up the column on it
+                # for each value
                 return [row.__dict__[tablename].__dict__[name] for row in rows.records]
 
         return rows.column(field)
@@ -2254,10 +2259,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         db = self._get_db()
         query, _ = self.__count(db)
         if isinstance(query, str) or not isinstance(self.model, TableMeta):
-            # a count that needs its own SQL, or a plain pydal table (which may not have an id)
+            # use count() if the count needs its own SQL or the table is a plain pydal table (which may lack an id)
             return bool(self.count())
 
-        # unlike a count, this stops at the first match
+        # limit the query to the first match to avoid counting all matches
         return bool(db(query).select(self.model.id, limitby=(0, 1), orderby_on_limitby=False, processor=first_column))
 
     def __pagination_count(self) -> int:
@@ -2276,10 +2281,10 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return self.__execute_count(db, query, distinct)
 
     def __limit(self, limit: int, page: int = 1) -> "QueryBuilder[T_MetaInstance]":
-        """The rows of one page, without counting how many pages there are (see __paginate for that)."""
+        """Limit the query to one page without counting pages (see __paginate for the count)."""
         metadata: Metadata = {}
         if (cache := self.metadata.get("cache")) and cache.get("enabled"):
-            # part of the cache key, so the page is loaded again when another number of rows matches:
+            # include the matching row count in the cache key so the page reloads when the count changes
             metadata["cache"] = cache | {"matching_rows": self.__pagination_count()}
 
         return self._extend(select_kwargs={"limitby": (limit * (page - 1), limit * page)}, metadata=metadata)
@@ -2361,7 +2366,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         Also adds paginate, since it would be a waste to select more rows than needed.
         """
         require_permission(self._permissions, "read")
-        # not paginate(): that counts every matching row first, which only a cached query needs (see __limit)
+        # use __limit because paginate() counts all matching rows first and only cached queries need that count
         row = self.__limit(1).collect(verbose=verbose).first()
         if not row:
             return None
@@ -2403,11 +2408,11 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         to: t.Any = None,
     ) -> bool:
         """
-        Whether running this builder sends SELECTs only and runs no application code but that of building the query.
+        Check whether the builder sends only SELECTs and runs application code only to build the query.
 
-        That is what a read worker (see `run_read_async`) can serve, and what can be run a second time unnoticed if
-        the database refuses a statement there. Anything that may write or that someone could observe twice goes the
-        ordinary way: caching, collect and execute hooks, `init` callbacks, custom `_to`/`processor`/`filter_out`,
+        A read worker (see `run_read_async`) can run such a query, and it can run again without observable effects if
+        the database rejects a statement there. Anything that may write, or that someone could observe twice, takes the
+        normal path: caching, collect and execute hooks, `init` callbacks, custom `_to`, `processor` or `filter_out`,
         models that build their own instances, `for_update`, pydal's `cache` option and custom execution handlers.
         """
         db = self._get_db()
@@ -2459,7 +2464,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         init: t.Callable[..., None] | None = None,
         to: t.Any = None,
     ) -> t.Callable[P, t.Awaitable[T]]:
-        """`run_async` bound to this builder's database, by way of a read worker where `_only_reads` allows it."""
+        """Bind `run_async` to the builder's database and use a read worker when `_only_reads` allows it."""
         run = run_read_async if self._only_reads(into, init, to) else run_async
         return functools.partial(run, self._get_db(), fn)
 

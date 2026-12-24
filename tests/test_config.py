@@ -178,7 +178,7 @@ def test_async_workers_from_env(at_temp_dir, monkeypatch):
 
 
 def test_async_read_workers_is_off_unless_configured(at_temp_dir, monkeypatch):
-    """Read-only workers are opt-in: 0 by default, and settable like any other option."""
+    """Read-only workers are opt-in. The option defaults to 0 and works like any other configuration option."""
     assert load_config(_use_pyproject=False).async_read_workers == 0
 
     Path("pyproject.toml").write_text(

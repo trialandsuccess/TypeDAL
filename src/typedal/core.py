@@ -321,7 +321,7 @@ class TypeDAL(_TypeDALBase):
         # session that awaits another one (a child task, say) waits for a worker that is only
         # released when it itself finishes. no threads are started until the first async call.
         self._async_workers = ConnectionWorkerPool(self, config.async_workers)
-        self._async_readers = None  # needs the adapter: see the end of __init__
+        self._async_readers = None  # the read worker pool needs the adapter. See the end of `__init__`.
 
         if config.folder:
             Path(config.folder).mkdir(exist_ok=True)
@@ -804,7 +804,7 @@ TypeDAL.representers.setdefault("rows_render", default_representer)
 
 # note: these imports exist at the bottom of this file to prevent circular import issues:
 
-# TypeDAL's own `where`, as it was at import: a subclass or patch replacing it is noticed (see caching)
+# save TypeDAL's own `where` at import time so caching can detect a subclass override or patch
 STOCK_WHERE = TypeDAL.where
 
 from .fields import *  # noqa: E402 F403 # isort: skip ; to fill globals() scope

@@ -18,7 +18,7 @@ Person.bulk_insert([{"name": "Bob"}, {"name": "Alice"}])
 
 Where pydal returns the ID of the newly inserted row, TypeDAL will return a Person instance.
 
-`bulk_insert()` inserts multiple rows and returns a `TypedRows` set of the new instances. On PostgreSQL and SQLite 3.35+, plain inserts run as batched `INSERT ... RETURNING *` statements instead of PyDAL's row-by-row loop; see [Performance and fast paths](./10_advanced_apis.md#performance-and-fast-paths) for fallback rules.
+`bulk_insert()` inserts multiple rows and returns a `TypedRows` set of the new instances. On PostgreSQL and SQLite 3.35+, it batches plain inserts in `INSERT ... RETURNING *` statements instead of using PyDAL's row-by-row loop. See [Performance and fast paths](./10_advanced_apis.md#performance-and-fast-paths) for fallback rules.
 
 ## Select
 
@@ -338,9 +338,10 @@ time.
 class ...
 ```
 
-In order to enable this functionality, TypeDAL adds `after_insert`, `after_update`, and `before_delete` hooks to your
-tables. When nothing is cached for a table, writes skip the invalidation delete. You can disable these hooks by passing `cache_dependency=False` to `db.define`.
-Be aware doing this might break some caching functionality!
+To support cache invalidation, TypeDAL adds `after_insert`, `after_update`, and `before_delete` hooks to your tables.
+When no cache entries depend on a table, writes to that table skip the delete that invalidates those entries. You can
+disable these hooks by passing `cache_dependency=False` to `db.define`. Disabling the hooks may break some caching
+features.
 
 **Note:** For caching function results (instead of just query results),
 see [9. Function Memoization](./9_memoization.md).
@@ -491,8 +492,7 @@ assert isinstance(row, PublicUser)
 assert "password_hash" not in row
 ```
 
-In combination with `.cache()`, `init` only runs when the rows come from the database: the cache stores the rows as `init`
-left them.
+With `.cache()`, `init` runs only for rows fetched from the database. The cache stores the rows as `init` left them.
 
 > **BREAKING after 6.1.4:** a target that isn't defined on a database itself belongs to the database it was last used with, so
 > it can be used for the same table on several databases. `View.where()` and `View.count()` use that last database; they

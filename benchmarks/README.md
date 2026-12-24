@@ -1,7 +1,7 @@
 # TypeDAL benchmark suite
 
-Measures TypeDAL against plain pydal on SQLite and PostgreSQL across reads, writes, joins, hydration and the cold
-path, with correctness verification on every measured repetition.
+The benchmark suite compares TypeDAL with plain pydal on SQLite and PostgreSQL for reads, writes, joins, hydration and
+the cold path. It verifies the result of every measured repetition.
 
 ```bash
 ./venv/bin/python -m benchmarks pg start                     # postgres:16 container "typedal-bench-pg" on port 9640
@@ -13,20 +13,21 @@ path, with correctness verification on every measured repetition.
 ./venv/bin/python -m benchmarks pg stop
 ```
 
-`--backend`, `--case`, `--variant`, `--sizes`, `--min-reps`, `--max-reps`, `--budget-s`, `--no-memory` narrow or
-adjust a run. Set `BENCH_PG_URI` (or `--pg-uri`) to use another server; `bench_pydal` and `bench_typedal` databases
-are dropped and recreated there at the start of every run.
+Use `--backend`, `--case`, `--variant`, `--sizes`, `--min-reps`, `--max-reps`, `--budget-s` and `--no-memory` to narrow
+or adjust a run. Set `BENCH_PG_URI` (or `--pg-uri`) to use another server. The benchmark drops and recreates the
+`bench_pydal` and `bench_typedal` databases there at the start of every run.
 
 ## Schema and data
 
-Two tables, defined identically in pydal (`schema.define_pydal`) and as TypeDAL models (`schema.make_models`):
+The benchmark defines the same two tables in pydal (`schema.define_pydal`) and as TypeDAL models (`schema.make_models`):
 
 - `bench_author(name, email)`, with a `posts` one-to-many relationship in TypeDAL
 - `bench_post(title, views:int, score:double, published:bool, created_at:datetime, author:reference, body:text)`
 
-Data is generated deterministically (`random.Random(42)`): ten posts per author, even-indexed posts are published.
-Seeding uses multi-row `INSERT` statements encoded by pydal's own adapter and bypasses both ORMs; it is never timed.
-Tables are emptied and their id sequences restarted before every seed, so ids are always `1..n`.
+The benchmark uses `random.Random(42)` to generate data deterministically, with ten posts per author. Posts with even
+indexes are published. Seeding runs untimed, outside both ORMs. It runs multi-row `INSERT` statements with values
+encoded by pydal's adapter. Before each seed, the benchmark empties both tables and restarts their id sequences, so ids
+are always `1..n`.
 
 ## Variants
 
@@ -56,50 +57,56 @@ Tables are emptied and their id sequences restarted before every seed, so ids ar
 | `delete_query` | delete | table of 2N, one `DELETE WHERE published` removing N + commit | all |
 | `connect_and_define` | schema | cold path: new DB instance on the existing database + define both tables | 1 |
 
-Sizes in the `full` profile: 1, 10, 100, 1k, 10k; the `large` profile adds 100k (needs several GB of free memory;
-only per-row-capped cases skip it). Per-row cases (one statement per row) stop at 10k on SQLite
-and 1k on PostgreSQL: they scale linearly and on PostgreSQL every row is a network round trip.
+The `full` profile uses sizes of 1, 10, 100, 1k and 10k. The `large` profile adds 100k and requires several GB of free
+memory. Only cases with per-row caps skip 100k. Per-row cases run one statement per row and stop at 10k on SQLite and 1k
+on PostgreSQL. They scale linearly, and on PostgreSQL each row takes a network round trip.
 
 ## Correctness
 
-- Reads compute a checksum over every selected column of every row **inside the timed region** (so lazy work cannot
-  hide its cost) and compare it with the checksum of the generated data.
-- Writes are checked afterwards with SQL aggregates (count, sum of ids, sum of views, published count) and with the
-  operation's return value (number of ids/rows).
-- `validate_and_insert` must report no errors; joins must return every post with its author's name, and the
-  one-to-many case must yield every author exactly once.
-- Any mismatch or exception marks the cell `verified: false` with the error; it is recorded, never skipped.
+- Read benchmarks compute a checksum over every selected column of every row **inside the timed region** to include the
+  cost of deferred work. They compare it with the checksum of the generated data.
+- After each write, the benchmark checks SQL aggregates (row count, sum of ids, sum of views, and published post count)
+  and the operation's return value (number of ids or rows).
+- `validate_and_insert` must report no errors. Joins must return every post with its author's name, and the one-to-many
+  case must yield every author exactly once.
+- The benchmark records every cell with a mismatch or exception as `verified: false` and includes the error.
 
 ## Measurement
 
-- Every backend runs in its own fresh process; each cell is: untimed prepare → `gc.collect()` → timed call → untimed
-  verification. Read cases seed once per cell; mutating cases re-seed before every repetition.
-- Warm-up: 2 repetitions for n ≤ 100, otherwise 1. The first warm-up time is kept as `first_ms` (the cold-ish path).
-- Measured repetitions (`full`/`large`): at least 5 and at most 30, stopping after 1 s of measuring once the minimum is met.
-  Cells whose warm-up takes over 1 s run 3 measured repetitions.
-- Wall time (`perf_counter_ns`) and process CPU time (`process_time_ns`) per repetition; stats are median, mean,
-  min/max, quartiles (≥ 4 reps), stdev and p95 (≥ 20 reps), plus rows/s.
-- Peak Python memory: one extra, unmeasured-for-time repetition under `tracemalloc` at each case's largest size
-  (when ≥ 1000; `--no-memory` to skip). It measures Python allocations only, not driver/C memory.
+- Each backend runs in a fresh process. For each cell, the sequence is untimed preparation → `gc.collect()` → timed call
+  → untimed verification. Read cases seed once per cell. Cases that modify data reseed before every repetition.
+- The benchmark warms up with 2 repetitions for n ≤ 100 and 1 otherwise. It records the first warm-up time as `first_ms`
+  to approximate cold-path timing.
+- The `full` and `large` profiles run 5 to 30 measured repetitions. After the first 5, they stop once 1 s has been
+  measured. Cells whose warm-up takes over 1 s run 3 measured repetitions.
+- The benchmark measures wall time (`perf_counter_ns`) and process CPU time (`process_time_ns`) per repetition. It
+  reports the median, mean, minimum, maximum, quartiles (≥ 4 repetitions), standard deviation, p95 (≥ 20 repetitions)
+  and rows/s.
+- At each case's largest size, when that size is ≥ 1000, the benchmark runs one extra untimed repetition under
+  `tracemalloc` to measure peak memory for Python allocations only, excluding driver and C memory. Use `--no-memory` to
+  skip this measurement.
 - Each result file records the git SHA and dirty state, Python, pydal/TypeDAL versions and paths, SQLite version,
   PostgreSQL version and settings, CPU, memory, load average and the run settings.
 
-`compare` reports speedup = baseline median / candidate median per cell, and calls a change real only when it is at
-least 3% and either a Mann-Whitney U test gives p < 0.01 or the two samples do not overlap; anything else is `~`
-(noise). The geometric mean it prints is indicative only.
+`compare` reports the speedup for each cell by dividing the baseline median by the candidate median. It treats a change
+as real if it is at least 3% and either a Mann-Whitney U test gives p < 0.01 or the samples do not overlap. It marks all
+other changes as `~` (noise). The geometric mean gives only a rough indication.
 
 ## Configuration
 
-- SQLite: a file database in a fresh temporary directory per run, pydal defaults (pool size 0 for pydal, 1 for TypeDAL).
-- PostgreSQL: `postgres:16` with the image defaults (fsync and synchronous commit on), psycopg2 driver, accessed over
-  the Docker port mapping.
-- TypeDAL is constructed with `use_pyproject=False, use_env=False` so a checkout's own config cannot change behaviour.
+- For SQLite, each run uses a file database in a fresh temporary directory and pydal defaults (pool size 0 for pydal, 1
+  for TypeDAL).
+- For PostgreSQL, the benchmark runs `postgres:16` with the image defaults (fsync and synchronous commit on) and
+  connects with psycopg2 through the Docker port mapping.
+- The benchmark creates TypeDAL with `use_pyproject=False, use_env=False` so the checkout's config cannot change its
+  behaviour.
 
 ## Known limitations
 
-- Single machine, no CPU pinning: run nothing else heavy during a measurement and compare against a baseline measured
-  in the same session where possible (`compare` A/A runs of the baseline show the noise floor).
+- The benchmarks run on a single machine without CPU pinning. Run nothing else heavy during a measurement, and compare
+  against a baseline measured in the same session where possible. Use `compare` on two baseline runs (A/A) to see the
+  noise floor.
 - Write timings include the commit, so they include disk sync on both backends.
-- `hydrate` measures `TypedRows.from_rows`, which is what `collect()` uses for plain selects; joins hydrate through
-  their own path and are covered by the join cases.
+- `hydrate` measures `TypedRows.from_rows`, which `collect()` uses for plain selects. Joins hydrate rows separately, and
+  the join cases measure that work.
 - Async APIs, caching (`.cache()`), pagination and `chunk` are not covered.

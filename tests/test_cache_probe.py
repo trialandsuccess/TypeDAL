@@ -1,5 +1,5 @@
 """
-The cache dependency probe: writes skip invalidation when nothing cached depends on their table.
+With the cache dependency probe, writes skip invalidation when no cached entry depends on the table they write to.
 """
 
 import select
@@ -35,7 +35,7 @@ class ProbePet(TypedTable):
 
 @pytest.fixture(autouse=True)
 def recording(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record statements on `db.statements` through TypeDAL's own timing handler (an extra handler stops batching)."""
+    """Record statements in `db.statements` using TypeDAL's own timing handler (an extra handler stops batching)."""
     original = TimingHandler.before_execute
 
     def before_execute(self: t.Any, command: str) -> None:
@@ -60,7 +60,7 @@ def pdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:
 
 
 def cache_statements(db: t.Any) -> list[str]:
-    """Statements that read or change the cache tables, other than the probe."""
+    """Return statements that read or change the cache tables, excluding the probe."""
     return [s for s in db.statements if "typedal_cache" in s and "LIMIT 1" not in s]
 
 
@@ -91,7 +91,7 @@ def test_writes_without_cache_entries_only_probe(pdb: t.Any) -> None:
     probes = [s for s in pdb.statements if "typedal_cache_dependency" in s]
     assert (
         len(probes) == 6
-    )  # the check above, then one per insert call (the bulk insert probes once), 1 update, 2 deletes
+    )  # counts the check above, one probe per insert call (including one for the bulk insert), 1 update and 2 deletes
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == ["a2", "d", "e", "f"]
 
 
@@ -131,7 +131,7 @@ def count_selects_built(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 def test_probe_sql_is_built_once_with_stock_query_building(pdb: t.Any, monkeypatch: pytest.MonkeyPatch) -> None:
     assert _stock_query_building(pdb)
     built = count_selects_built(monkeypatch)
-    vars(pdb)["_typedal_dependency_probes"].clear()  # the inserts of the fixture built it already
+    vars(pdb)["_typedal_dependency_probes"].clear()  # the fixture's inserts already built the probe SQL
     first = _dependency_probe_sql(pdb, "probe_pet")
     assert built
     built.clear()
@@ -140,7 +140,7 @@ def test_probe_sql_is_built_once_with_stock_query_building(pdb: t.Any, monkeypat
     assert _dependency_probe_sql(pdb, "other_table") != first  # per table
     assert built
 
-    # and it still does its job: caching a query makes the probe find it
+    # once the query is cached, the probe finds the dependency
     assert not has_cache_dependencies(pdb, "probe_pet")
     names()
     assert has_cache_dependencies(pdb, "probe_pet")
@@ -188,13 +188,14 @@ def test_common_filters_on_the_cache_tables_disable_the_probe(pdb: t.Any, which:
     calls: list[str] = []
     table._common_filter = lambda query: calls.append("filter") or (table.id > 0)
     try:
-        assert has_cache_dependencies(pdb, "probe_pet")  # can't tell: the regular path hands the filter its own query
+        # the probe can't determine dependencies here. Regular invalidation passes its own query to the filter.
+        assert has_cache_dependencies(pdb, "probe_pet")
         pdb.statements.clear()
         ProbePet.insert(name="d")
     finally:
         table._common_filter = None
 
-    assert calls  # the regular invalidation ran, with the filter
+    assert calls  # regular invalidation ran with the filter
     assert not any("LIMIT 1" in s and "typedal_cache_dependency" in s for s in pdb.statements)
 
 
@@ -203,7 +204,7 @@ def test_hooks_on_the_cache_table_disable_the_probe(pdb: t.Any) -> None:
     seen: list[str] = []
     cache._table._before_delete.append(lambda s: seen.append("cache delete"))
     try:
-        assert has_cache_dependencies(pdb, "probe_pet")  # can't skip: the regular path runs the hook
+        assert has_cache_dependencies(pdb, "probe_pet")  # invalidation must run because the regular path calls the hook
         ProbePet.insert(name="d")
     finally:
         cache._table._before_delete.pop()
@@ -234,7 +235,7 @@ db.close()
 
 
 class Writer:
-    """A second connection in a subprocess, driven line by line."""
+    """Run a second connection in a subprocess and control it one line at a time."""
 
     def __init__(self, uri: str, folder: Path) -> None:
         folder.mkdir()
@@ -265,7 +266,7 @@ class Writer:
         assert self.read_line(60) == "ok"
 
     def wait_for_lock_on(self, db: t.Any, relation: str) -> None:
-        """Until the writer waits for a lock on `relation` (held by `db`)."""
+        """Wait until the writer is blocked on the lock that `db` holds on `relation`."""
         query = f"SELECT 1 FROM pg_locks WHERE pid = {self.pid} AND NOT granted AND relation = '{relation}'::regclass;"
         for _ in range(600):
             if db.executesql(query):
@@ -298,13 +299,13 @@ def writer(compat_uri: str, tmp_path: Path, pdb: t.Any) -> t.Iterator[Writer]:
 
 @pytest.mark.parametrize(("command", "after"), [("insert d", "abcd"), ("delete a", "bc")])
 def test_read_committed_race_is_unchanged(pdb: t.Any, writer: Writer, command: str, after: str) -> None:
-    writer.send(command)  # not committed; its invalidation already ran
-    assert names() == ["a", "b", "c"]  # this reader can't see the change yet, and caches that
+    writer.send(command)  # invalidation has already run, and the write is still uncommitted
+    assert names() == ["a", "b", "c"]  # the reader caches the result it sees before the change is visible
     pdb.commit()
     writer.send("commit")
     pdb.commit()
-    # known limitation (also before the probe): a reader caching before the writer commits keeps a stale entry;
-    # with the probe that window starts one statement earlier (accepted)
+    # a reader that caches a result before the writer commits keeps a stale entry, as before. The probe starts that
+    # window one statement earlier (accepted)
     assert names() == ["a", "b", "c"]
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == list(after)
 
@@ -314,21 +315,21 @@ def test_delete_waiting_on_a_lock_invalidates_afterwards(pdb: t.Any, writer: Wri
     writer.start("delete a")
     writer.wait_for_lock_on(pdb, "probe_pet")
     assert names() == ["a", "b", "c"]  # this reader caches while the writer waits
-    pdb.commit()  # releases the lock: the writer looks up the ids, probes and deletes
+    pdb.commit()  # releases the lock so the writer can look up the ids, probe and delete
     assert writer.read_line(60) == "ok"
     writer.send("commit")
     pdb.commit()
-    assert names() == ["b", "c"]  # the delete's invalidation ran after the wait, so the entry is gone
+    assert names() == ["b", "c"]  # the delete invalidated the entry after waiting for the lock
 
 
 @pytest.mark.parametrize(("command", "after"), [("insert d", "abcd"), ("update a z", "bcz"), ("delete a", "bc")])
 def test_writes_wait_for_a_locked_cache_table(pdb: t.Any, writer: Writer, command: str, after: str) -> None:
     pdb.executesql("LOCK TABLE typedal_cache IN ACCESS EXCLUSIVE MODE;")  # as clear_cache's TRUNCATE does
     writer.start(command)
-    writer.wait_for_lock_on(pdb, "typedal_cache")  # the probe waits like the regular invalidation did
-    assert names() == ["a", "b", "c"]  # cached by the lock holder, before the writer commits
+    writer.wait_for_lock_on(pdb, "typedal_cache")  # the probe waits for the lock just as regular invalidation did
+    assert names() == ["a", "b", "c"]  # the lock holder caches the result before the writer commits
     pdb.commit()
-    assert writer.read_line(60) == "ok"  # the probe now sees that entry and invalidates it
+    assert writer.read_line(60) == "ok"  # the probe now finds the entry, and the write invalidates it
     writer.send("commit")
     pdb.commit()
     assert names() == sorted(after)
@@ -347,7 +348,7 @@ def test_an_after_delete_hook_on_the_cache_table_disables_the_probe(pdb: t.Any) 
     cache_table = cache_models(pdb)[0]._table
     cache_table._after_delete.append(lambda s: None)
     try:
-        assert _dependency_probe_sql(pdb, "probe_pet") is None  # every invalidation runs its delete, as before
+        assert _dependency_probe_sql(pdb, "probe_pet") is None  # every invalidation still runs its delete
     finally:
         cache_table._after_delete.pop()
 

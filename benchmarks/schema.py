@@ -15,7 +15,7 @@ BODY = " ".join(["lorem ipsum dolor sit amet"] * 8)
 
 
 def make_models() -> tuple[type[TypedTable], type[TypedTable]]:
-    """Fresh model classes, so every TypeDAL instance gets its own (cold-path benchmarks redefine them)."""
+    """Create fresh model classes for each TypeDAL instance. Cold-path benchmarks redefine the classes."""
 
     class BenchAuthor(TypedTable):
         name: str
@@ -35,7 +35,7 @@ def make_models() -> tuple[type[TypedTable], type[TypedTable]]:
 
 
 def define_pydal(db: DAL) -> None:
-    """The same schema in plain pydal (same column types and order as the TypeDAL models)."""
+    """Define the schema in plain pydal with the same column types and order as the TypeDAL models."""
     db.define_table("bench_author", Field("name"), Field("email"))
     db.define_table(
         "bench_post",
@@ -50,17 +50,19 @@ def define_pydal(db: DAL) -> None:
 
 
 def n_authors_for(n_posts: int) -> int:
-    """Ten posts per author."""
+    """Return one author per group of ten posts (at least one)."""
     return max(1, n_posts // 10)
 
 
 def author_rows(n: int) -> list[dict[str, t.Any]]:
-    """Deterministic author payloads."""
+    """Generate deterministic author rows."""
     return [{"name": f"author-{i}", "email": f"author-{i}@example.com"} for i in range(n)]
 
 
 def post_rows(n: int, n_authors: int, seed: int = SEED) -> list[dict[str, t.Any]]:
-    """Deterministic post payloads; even indexes are published, author ids cycle over 1..n_authors."""
+    """
+    Generate deterministic post rows. Posts with even indexes are published, and author ids cycle through 1..n_authors.
+    """
     rng = random.Random(seed)
     return [
         {
@@ -91,7 +93,11 @@ _SQL_CACHE: dict[tuple[str, str, int, int], list[str]] = {}
 
 
 def _raw_insert(db: DAL, tablename: str, rows: list[dict[str, t.Any]], batch: int = 500) -> None:
-    """Multi-row INSERT using pydal's own value encoding, bypassing the ORM (seeding only, never timed)."""
+    """
+    Run multi-row INSERT statements directly with pydal's value encoding, without using the ORM.
+
+    Used only for untimed seeding.
+    """
     if not rows:
         return
     key = (db._dbname, tablename, len(rows), int(rows[-1].get("author", 0)))
@@ -114,7 +120,7 @@ def _insert_statements(db: DAL, tablename: str, rows: list[dict[str, t.Any]], ba
 
 
 def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict[str, t.Any]], list[dict[str, t.Any]]]:
-    """Reset and fill with n_posts posts (and their authors); returns the payloads used."""
+    """Reset the database tables, seed n_posts posts and their authors, and return the rows used to seed them."""
     reset(db)
     n_authors = n_authors or n_authors_for(n_posts)
     authors = author_rows(n_authors)
@@ -126,10 +132,10 @@ def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict
 
 
 def new_typedal(uri: str, folder: str) -> TypeDAL:
-    """TypeDAL with library defaults, ignoring any pyproject/env config of the host checkout."""
+    """Create a TypeDAL instance with library defaults, ignoring the checkout's pyproject and environment config."""
     return TypeDAL(uri, folder=folder, migrate=True, use_pyproject=False, use_env=False, attempts=1)
 
 
 def new_pydal(uri: str, folder: str) -> DAL:
-    """Plain pydal with library defaults."""
+    """Create a plain pydal instance with library defaults."""
     return DAL(uri, folder=folder, migrate=True, attempts=1)

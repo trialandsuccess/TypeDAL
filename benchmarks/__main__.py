@@ -4,7 +4,7 @@ TypeDAL benchmark suite.
     python -m benchmarks pg start                    # pinned Postgres container on port 9640
     python -m benchmarks run --profile full --out results/run.json
     python -m benchmarks run --profile quick --backend sqlite --case select_full
-    python -m benchmarks check                       # one verified repetition per cell, no timing value
+    python -m benchmarks check                       # verifies one repetition per cell without producing useful timings
     python -m benchmarks summary results/run.json
     python -m benchmarks compare base.json cand.json --md out.md
 """
@@ -158,7 +158,7 @@ def _settings(args: argparse.Namespace) -> dict[str, t.Any]:
 
 
 def cmd_backend(args: argparse.Namespace) -> None:
-    """Internal: one backend in a fresh process (no state shared between backends)."""
+    """Run one backend in a fresh process to isolate its state from other backends. For internal use."""
     from .runner import Settings, run_backend
 
     st = Settings(**json.loads(args.settings))

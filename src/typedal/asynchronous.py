@@ -63,7 +63,7 @@ class ConnectionWorker:
     def __init__(self, db: "TypeDAL", name: str) -> None:
         """Set up the worker's single-thread executor; the connection appears on its first job."""
         self._db = db
-        self.retired = False  # set by the pool: close this worker when it comes back instead of reusing it
+        self.retired = False  # set by the pool to close this worker when it is released, instead of reusing it
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
 
     def submit[T](self, fn: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
@@ -103,10 +103,11 @@ class ConnectionWorker:
 
 class ReadWorker(ConnectionWorker):
     """
-    A worker whose connection only reads: autocommit, in a session the database itself keeps read-only.
+    Runs reads in autocommit mode on a connection the database keeps read-only.
 
-    Opt-in (`async_read_workers`), PostgreSQL with psycopg2 only. A SELECT on an ordinary connection is three round
-    trips (BEGIN, the statement, COMMIT); here it is one, and no transaction is left open that could block others.
+    Enable with `async_read_workers` on PostgreSQL with psycopg2. A SELECT on an ordinary connection takes three round
+    trips (BEGIN, the statement, COMMIT). A read worker takes one and leaves no open transaction that could block
+    others.
     """
 
     def _close_connection(self) -> None:
@@ -119,16 +120,17 @@ class ReadWorker(ConnectionWorker):
             return
 
         try:
-            # pydal may recycle this connection into its pool, where anyone can pick it up: as it was made
+            # restore the connection's original settings because pydal may return it to the pool for any caller to reuse
             make_read_write(connection)
         except Exception:
-            adapter.close(action=_refuse_recycling)  # can't be restored: closed for good, never pooled
+            # close the connection permanently and keep it out of the pool if restoring its settings fails
+            adapter.close(action=_refuse_recycling)
         else:
             adapter.close(action="rollback")
 
 
 def read_workers_supported(adapter: t.Any) -> bool:
-    """Whether read workers can be used with this adapter: PostgreSQL through psycopg2 (other setups ignore them)."""
+    """Return True for PostgreSQL adapters using psycopg2. Other adapters ignore read workers."""
     return (
         getattr(adapter, "dbengine", None) == "postgres"
         and getattr(getattr(adapter, "driver", None), "__name__", "") == "psycopg2"
@@ -136,15 +138,17 @@ def read_workers_supported(adapter: t.Any) -> bool:
 
 
 def _refuse_recycling(_adapter: t.Any) -> None:
-    """A close `action` that fails, which is how pydal is told not to put the connection in its pool."""
+    """Raise an error, which tells pydal not to put the connection in its pool."""
     raise RuntimeError("this connection must not be reused")
 
 
 def make_read_only(connection: t.Any) -> None:
-    """Put a psycopg2 connection in autocommit, in a session the server keeps read-only (one round trip)."""
+    """
+    Enable autocommit and server-enforced read-only mode on the psycopg2 connection so a read takes one round trip.
+    """
     if connection.status != psycopg2_extensions().STATUS_READY:
-        # Commit (not rollback) any initial after_connection / SET transaction so session settings
-        # (CLIENT_ENCODING, standard_conforming_strings, search_path, TimeZone, ...) are preserved.
+        # Commit any initial after_connection / SET transaction instead of rolling it back to preserve session settings
+        # (CLIENT_ENCODING, standard_conforming_strings, search_path, TimeZone, ...).
         try:
             connection.commit()
         except Exception:  # pragma: no cover - aborted transaction
@@ -153,7 +157,7 @@ def make_read_only(connection: t.Any) -> None:
 
 
 def make_read_write(connection: t.Any) -> None:
-    """Undo `make_read_only`: transactions again, and the server's own default for read-only."""
+    """Undo `make_read_only` by disabling autocommit and restoring the server's default read-only setting."""
     if connection.autocommit or connection.readonly is not None:
         connection.autocommit = True  # the session setting can only be reset outside a transaction
         connection.readonly = None
@@ -161,7 +165,7 @@ def make_read_write(connection: t.Any) -> None:
 
 
 def psycopg2_extensions() -> t.Any:
-    """psycopg2.extensions, imported when a read worker first needs it (psycopg2 is an optional driver)."""
+    """Import psycopg2.extensions when a read worker first needs it. psycopg2 is an optional driver."""
     from psycopg2 import extensions
 
     return extensions
@@ -173,9 +177,9 @@ READ_ONLY_REFUSED = "25006"
 
 def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
     """
-    Run `call` on a read worker's thread. Nothing to settle afterwards: there is no transaction.
+    Run `call` on a read worker's thread with no transaction to commit or roll back.
 
-    The mode is checked on every job, since pydal replaces a connection that dropped.
+    Check the connection mode on every job because pydal replaces dropped connections.
     """
     connection = db._adapter.connection
     try:
@@ -184,17 +188,17 @@ def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
         return call()
     except Exception as e:
         if connection.closed:
-            # the server went away: a new worker gets a new connection, this one would keep failing
+            # the server connection is gone and would keep failing; a new worker opens a new one
             raise _UnsettledConnectionError(e) from e
         raise
 
 
 class FlatJob[T]:
     """
-    One flat `*_async` call: what to run, and the future its caller awaits.
+    Stores one flat `*_async` call and the future its caller awaits.
 
-    It waits in the pool's queue like a claim for a worker, but is started by the pool itself
-    (see `ConnectionWorkerPool.submit`) instead of being handed a worker to use.
+    The job shares the pool's queue with worker requests. The pool starts the job directly (see
+    `ConnectionWorkerPool.submit`), so the caller never receives a worker.
     """
 
     __slots__ = ("call", "future")
@@ -232,11 +236,11 @@ class ConnectionWorkerPool:
         self._lock = threading.Lock()
         self._idle: list[ConnectionWorker] = []
         self._waiters: deque[Waiter] = deque()
-        self._workers: set[ConnectionWorker] = set()  # idle and held ones
+        self._workers: set[ConnectionWorker] = set()  # idle workers and workers in use
 
     @property
     def _created(self) -> int:
-        """How many workers (and so connections) there are."""
+        """Return the number of workers, with one connection per worker."""
         return len(self._workers)
 
     def _add_worker(self) -> ConnectionWorker:
@@ -246,7 +250,9 @@ class ConnectionWorkerPool:
         return worker
 
     def _claim(self, waiter: Waiter) -> ConnectionWorker | None:
-        """A free (or new) worker, or None when `waiter` has to queue for one. Caller holds `self._lock`."""
+        """
+        Return an idle or new worker if available. Otherwise, queue `waiter` and return None. Caller holds `self._lock`.
+        """
         if self._idle:
             return self._idle.pop()
         if len(self._workers) < self._max_workers:
@@ -257,11 +263,10 @@ class ConnectionWorkerPool:
 
     def submit[T](self, call: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
         """
-        Run `call` on a worker and give that worker back, without the caller ever holding it.
+        Run `call` on a worker and release the worker without handing it to the caller.
 
-        Borrowing a worker with `acquire`, running one job and releasing it takes two extra trips
-        through the event loop per call; here the worker's own thread moves on to whoever is next
-        in line. The queue and its order are the same one `acquire` uses.
+        Using `acquire` to run one job and then releasing the worker takes two extra trips through the event loop per
+        call. Here the worker's own thread serves the next waiter using the same queue and order as `acquire`.
         """
         job = FlatJob(call)
         with self._lock:
@@ -269,13 +274,13 @@ class ConnectionWorkerPool:
             if worker is None:
                 return job.future
 
-            job.future.set_running_or_notify_cancel()  # a fresh future: this only marks it as started
+            job.future.set_running_or_notify_cancel()  # the future is new, so this call only marks it as running
 
         self._start(worker, job)
         return job.future
 
     def _start(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
-        """Queue `job` on `worker`, whose future is already marked as running."""
+        """Queue `job` on `worker`. The job's future is already marked as running."""
         try:
             worker.submit(functools.partial(self._run, worker, job))
         except BaseException as e:
@@ -292,15 +297,15 @@ class ConnectionWorkerPool:
         threading.Thread(target=_do_discard, name=f"{self._name}-discard", daemon=True).start()
 
     def _run(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
-        """On the worker's thread: run the job, pass the worker on, then tell the caller."""
+        """Run the job on the worker's thread, then release or discard the worker before completing the job's future."""
         try:
             result = job.call()
         except _UnsettledConnectionError as e:
             self._discard_elsewhere(worker)
             job.future.set_exception(e.original)
         except BaseException as e:
-            # the worker is given back before the caller hears about it, as when the caller released it itself:
-            # its next call finds this worker instead of opening another connection.
+            # release the worker before reporting the error, as if the caller had released it. The next call can reuse
+            # the worker and avoid opening another connection.
             self.release(worker)
             job.future.set_exception(e)
         else:
@@ -325,7 +330,7 @@ class ConnectionWorkerPool:
             return await asyncio.wrap_future(future)
         except asyncio.CancelledError:
             if not future.cancel() and not future.cancelled() and not future.exception():  # pragma: no cover
-                # lost a timing race: the worker was handed over anyway, so hand it back.
+                # the worker was handed over before cancellation took effect, so return it to the pool.
                 self.release(future.result())
             raise
 
@@ -616,12 +621,11 @@ async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, 
 
 async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """
-    `run_async` for a call that only sends SELECTs and runs no application code besides building its query.
+    Run `run_async` for a call that only sends SELECTs and runs application code only to build the query.
 
-    With read workers configured (and outside a session) it runs on one of those. Should the database refuse a
-    statement there because it would write after all (a function with side effects, `FOR UPDATE`), nothing has
-    happened yet and the call is made again the ordinary way. Callers decide what qualifies: see
-    `QueryBuilder._only_reads`.
+    Use a read worker when read workers are configured and the call is outside a session. If the database rejects a
+    statement on that worker because it would write (a function with side effects, `FOR UPDATE`), the statement has made
+    no changes. Retry the call with `run_async`. Callers decide what qualifies. See `QueryBuilder._only_reads`.
     """
     readers = db._async_readers
     if readers is None or current_session(db):
@@ -682,7 +686,7 @@ class BlockingAccessHandler(ExecutionHandler):
 
 
 class _UnsettledConnectionError(Exception):
-    """Tells `ConnectionWorkerPool._run` to discard the worker: its connection is lost, or won't roll back."""
+    """Signals `ConnectionWorkerPool._run` to discard a worker if its connection is lost or rollback fails."""
 
     def __init__(self, original: BaseException) -> None:
         self.original = original

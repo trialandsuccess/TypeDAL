@@ -15,14 +15,14 @@ from .cases import CASES, Case, Ctx
 PROFILES: dict[str, dict[str, t.Any]] = {
     # official scoring profile
     "full": {"sizes": [1, 10, 100, 1_000, 10_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # full plus 100k rows, for machines with enough memory (several GB free)
+    # adds a size of 100k rows to `full` and requires several GB of free memory
     "large": {"sizes": [1, 10, 100, 1_000, 10_000, 100_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # fast iteration while developing; not for claims
+    # use for quick runs during development. Avoid using the results to support performance claims.
     "quick": {"sizes": [100, 10_000], "min_reps": 3, "max_reps": 10, "budget_s": 0.3},
-    # one verified repetition per cell: a correctness smoke test, no timing value
+    # verifies one repetition per cell as a correctness smoke test without producing useful timings
     "check": {"sizes": [1, 10, 1_000], "min_reps": 1, "max_reps": 1, "budget_s": 0.0, "warmup": 0},
 }
-SLOW_CELL_S = 1.0  # cells whose warm-up exceeds this run only SLOW_MIN_REPS measured repetitions
+SLOW_CELL_S = 1.0  # use only `SLOW_MIN_REPS` measured repetitions if the warm-up takes longer than this threshold
 SLOW_MIN_REPS = 3
 MEMORY_MIN_N = 1_000
 
@@ -146,14 +146,14 @@ def run_cell(
 
 
 def _plan(backend: str, st: Settings) -> list[tuple[Case, int, str, bool]]:
-    """Every (case, n, variant, measure_memory) cell this run will execute, in order."""
+    """Return the (case, n, variant, measure_memory) cells in the order they will run."""
     plan = []
     for case in CASES:
         if st.cases and case.name not in st.cases:
             continue
         sizes = [n for n in case.sizes or st.sizes if not case.max_n or n <= case.max_n.get(backend, n)]
         for n in sizes:
-            # one tracemalloc pass per case/variant, at its largest size
+            # run one `tracemalloc` pass for each case and variant at the case's largest size
             memory = st.memory and n == max(sizes) and n >= MEMORY_MIN_N
             for variant in case.variants:
                 if not st.variants or variant in st.variants:
@@ -187,7 +187,7 @@ def run_backend(backend: str, pg_uri: str | None, st: Settings, log: t.Callable[
                 prefix = f"[{i:>3}/{len(plan)} {_clock(time.perf_counter() - started):>7}]"
                 try:
                     results.append(run_cell(ctx, case, variant, n, st, lambda m: log(prefix + m), memory=memory))
-                except Exception as e:  # recorded, never skipped silently
+                except Exception as e:  # log the exception and record the cell as failed
                     log(f"{prefix}  {case.name:<20} {variant:<16} n={n:<7} FAILED: {type(e).__name__}: {e}")
                     for db in (ctx.pdb, ctx.tdb):
                         try:
