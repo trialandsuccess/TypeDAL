@@ -4,6 +4,8 @@ ArrayField: native PostgreSQL arrays that behave like pydal's list:string / list
 
 import json
 import re
+import subprocess
+import sys
 import typing as t
 import uuid
 from collections.abc import Iterator
@@ -12,12 +14,10 @@ from pathlib import Path
 import pytest
 from pydantic import TypeAdapter
 from pydal.validators import ValidationError
-from typer.testing import CliRunner
 
 from src.typedal import TypeDAL, TypedTable, relationship
 from src.typedal.bulk_insert import _can_batch
 from src.typedal.caching import cache_models
-from src.typedal.cli import app
 from src.typedal.fields import (
     IS_ARRAY_OF,
     ArrayField,
@@ -651,13 +651,17 @@ def test_generated_migrations(adb: TypeDAL, tmp_path: Path, monkeypatch: pytest.
     before.write_text(MODEL)
     after.write_text(MODEL + ARRAY_COLUMNS)
     monkeypatch.chdir(tmp_path)
+    typedal = Path(sys.executable).parent / "typedal"
 
     def generate(*files: Path) -> str:
         arguments = ["--dialect", "postgres", "--magic", "--format", "edwh-migrate"]
-        result = CliRunner().invoke(
-            app, ["migrations.generate", *map(str, files), *arguments, "--output-file", str(migrations)]
+        # in its own process, because pydal2sql keeps these options in a global that other tests would see
+        result = subprocess.run(
+            [typedal, "migrations.generate", *files, *arguments, "--output-file", migrations],
+            capture_output=True,
+            text=True,
         )
-        assert result.exit_code == 0, result.output
+        assert result.returncode == 0, result.stderr
         sql = re.findall(r'executesql\("""(.*?)"""\)', migrations.read_text(), re.DOTALL)[-1]
         return t.cast(str, sql)
 
