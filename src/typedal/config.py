@@ -43,6 +43,8 @@ class TypeDALConfig(TypedConfig):
     connection: str = "default"
     lazy_policy: LazyPolicy = "tolerate"
     async_workers: int = ASYNC_WORKER_FLOOR  # load_config raises this to max(floor, pool_size)
+    # Extra read-only connections for PostgreSQL with psycopg2.
+    async_read_workers: int = 0
 
     # pydal2sql:
     input: str = ""
@@ -98,7 +100,8 @@ class TypeDALConfig(TypedConfig):
                 "input": self.input,
                 "output": self.output,
                 "pyproject": self.pyproject,
-            }
+            },
+            use_env="no",
         )
 
     def to_migrate(self) -> "MigrateConfig":
@@ -127,7 +130,8 @@ class TypeDALConfig(TypedConfig):
                 "schema": self.schema,
                 "db_folder": self.folder,
                 "migrations_file": self.output,
-            }
+            },
+            use_env="no",
         )
 
 
@@ -268,13 +272,16 @@ def load_config(
     toml_path, toml = _load_toml(_use_pyproject)
     _dotenv_path, dotenv = _load_dotenv(_use_env)
 
-    expand_env_vars_into_toml_values(toml, dotenv)
+    # Pass a non-empty dict so `${VAR:default}` still uses its default.
+    expand_env_vars_into_toml_values(toml, dotenv or {"typedal": ""})
 
     connection_name = connection_name or dotenv.get("connection", "") or toml.get("default", "")
     connection: AnyDict = (toml.get(connection_name) if connection_name else toml) or {}
 
     combined = connection | dotenv | fallback
     combined = {k.replace("-", "_"): v for k, v in combined.items()}
+    # keep only TypeDAL settings so unrelated environment values stay out of error messages
+    combined = {k: v for k, v in combined.items() if k in TypeDALConfig.__annotations__}
 
     combined["pyproject"] = toml_path
     combined["connection"] = connection_name
@@ -285,4 +292,5 @@ def load_config(
     for prop in TypeDALConfig.__annotations__:
         transform(combined, prop)
 
-    return TypeDALConfig.load(combined, convert_types=True)
+    # Values from `pyproject.toml` are already expanded, so keep `$` in env vars literal.
+    return TypeDALConfig.load(combined, convert_types=True, use_env="no")
