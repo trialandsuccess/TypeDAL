@@ -27,7 +27,7 @@ import pytest
 import pytest_asyncio
 
 from src.typedal import TypeDAL, TypedField, TypedTable
-from src.typedal.asynchronous import AsyncSession, BlockingDatabaseAccessWarning, ConnectionWorker, run_async
+from src.typedal.asynchronous import BlockingDatabaseAccessWarning, ConnectionWorker, run_async
 from src.typedal.fields import DecimalField, JSONField
 from src.typedal import TypedRows
 
@@ -1327,15 +1327,13 @@ async def test_abandoning_a_worker_whose_thread_is_already_gone_does_not_raise()
     async with _sqlite_db() as db:
         pool = db._async_workers
 
-        session = AsyncSession(db)
-        worker = await session._acquire()
-        await worker.run(lambda: None)
+        async with db.session() as session:
+            await session.run_sync(lambda: None)
+            session._worker.shutdown()  # the thread disappears underneath the session
 
-        worker.shutdown()  # the thread disappears underneath the session
+            session._abandon_worker()  # must not raise
 
-        session._abandon_worker()  # must not raise
-
-        assert session._worker is None
+            assert session._worker is None
 
         assert pool._created == 1
         assert pool._idle == []

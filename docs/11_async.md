@@ -191,14 +191,32 @@ otherwise be inherited by every child task, and two tasks interleaving statement
 connection is precisely the corruption a transaction exists to prevent. Children get their own
 worker, their own connection, and flat autocommit semantics.
 
-If you need concurrent work to share one transaction, do it the other way around: put the whole
-unit in one `run_sync` callback.
+If concurrent work must share one transaction, put all of that work in a single `run_sync` callback or call
+`session.run_sync()` from each task, as shown below.
 
 Nesting `db.session()` inside an existing session in the same task joins the outer one: one
 transaction, not two. There are no savepoints.
 
 You can pass a session to a helper that enters it again without starting a new transaction.
 A session belongs to one task. Entering it from another task raises a `RuntimeError`.
+
+Other tasks can use the session without entering it. Call `run_sync()`, `commit()` or `rollback()` on the session
+object. Calls on the same session run one at a time and share a single transaction:
+
+```python
+async with db.session() as session:
+    await asyncio.gather(
+        session.run_sync(Author.insert, name="Alice"),
+        session.run_sync(Author.insert, name="Bob"),
+    )
+```
+
+A `commit()` or `rollback()` in any task applies to everything all tasks have done on the session so far. Wait for the
+other tasks before the `async with` block ends. Before the block starts or after it ends, `run_sync()` raises a
+`RuntimeError`, and `commit()` and `rollback()` do nothing.
+
+When another task calls a model method such as `Author.insert_async()`, the method uses that task's own session if the
+task opened one. Otherwise, the method commits immediately.
 
 ### Context variables
 

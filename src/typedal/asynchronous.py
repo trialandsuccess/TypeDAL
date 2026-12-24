@@ -53,6 +53,8 @@ __all__ = [
 
 
 READ_ONLY_REFUSED = "25006"
+SESSION_NOT_OPEN = "This session is not open. Use it inside its `async with` block"
+SESSION_OTHER_LOOP = "This session belongs to another event loop. Open a session with db.session() in each loop"
 type Waiter = "concurrent.futures.Future[ConnectionWorker] | FlatJob[t.Any]"
 
 
@@ -442,6 +444,8 @@ class AsyncSession:
 
     The worker (and connection) is taken on the first statement and given back on
     commit/rollback. Exiting commits, or rolls back if the block raised.
+
+    Tasks that share a session take turns, so each call finishes before the next one starts.
     """
 
     def __init__(self, db: "TypeDAL") -> None:
@@ -452,6 +456,9 @@ class AsyncSession:
         # each `async with` records the outer session it joins, if any. This can be the same session if you enter it
         # again.
         self._joined: list[AsyncSession | None] = []
+        # a new lock for every transaction scope, so a call that waited too long can't end up in a later scope
+        self._turn: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def __aenter__(self) -> "AsyncSession":
         """Bind this session to the current task, or join an outer one for the same database."""
@@ -469,6 +476,8 @@ class AsyncSession:
         sessions[id(self._db)] = SessionBinding(self, asyncio.current_task())
         self._token = ACTIVE_SESSIONS.set(sessions)
         self._joined.append(None)
+        self._turn = asyncio.Lock()
+        self._loop = asyncio.get_running_loop()
         return self
 
     async def __aexit__(
@@ -492,6 +501,7 @@ class AsyncSession:
             # them unwinds this scope with the worker still held and the transaction still open.
             # a no-op when the settle got through - by then there is no worker left to hold.
             self._abandon_worker()
+            self._turn = None
 
             if self._token is not None:  # pragma: no branch - defensive, exit always follows enter
                 ACTIVE_SESSIONS.reset(self._token)
@@ -503,14 +513,17 @@ class AsyncSession:
         """
         Run ordinary *sync* TypeDAL code on this session's worker.
 
-        It shares the session's connection and transaction.
+        It shares the session's connection and transaction. Raises a `RuntimeError` if the session is not open.
         """
         if (outer := self._outer) is not None:
             return await outer.run_sync(fn, *args, **kwargs)
-        if (worker := self._worker) is None:
-            worker = await self._acquire()
+        if (turn := self._current_turn()) is None:
+            raise RuntimeError(SESSION_NOT_OPEN)
+
         call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else t.cast(t.Callable[[], T], fn)
-        return await worker.run(_in_context(call))
+        async with turn:
+            worker = await self._acquire(turn)
+            return await worker.run(_in_context(call))
 
     @property
     def _outer(self) -> "AsyncSession | None":
@@ -518,20 +531,36 @@ class AsyncSession:
         return None if outer is self else outer
 
     async def commit(self) -> None:
-        """Commit this transaction and release the worker. A no-op if nothing ran yet."""
+        """Commit this transaction and release the worker. Does nothing if there is no open transaction."""
         if (outer := self._outer) is not None:
             return await outer.commit()
         await self._settle(self._db.commit)
 
     async def rollback(self) -> None:
-        """Roll back this transaction and release the worker. A no-op if nothing ran yet."""
+        """Roll back this transaction and release the worker. Does nothing if there is no open transaction."""
         if (outer := self._outer) is not None:
             return await outer.rollback()
+        if self._worker is None:
+            # don't wait for a call that is still waiting for a worker: that worker may only come free after this
+            return
         await self._settle(self._db.rollback)
 
-    async def _acquire(self) -> ConnectionWorker:
-        self._worker = await self._db._async_workers.acquire_async()
-        return self._worker
+    def _current_turn(self) -> asyncio.Lock | None:
+        if self._turn is not None and self._loop is not asyncio.get_running_loop():
+            raise RuntimeError(SESSION_OTHER_LOOP)
+        return self._turn
+
+    async def _acquire(self, turn: asyncio.Lock) -> ConnectionWorker:
+        """Return this session's worker, or claim one. The caller must hold `turn`."""
+        if self._turn is turn:
+            worker = self._worker or await self._db._async_workers.acquire_async()
+            if self._turn is turn:
+                self._worker = worker
+                return worker
+
+            self._db._async_workers.release(worker)
+
+        raise RuntimeError(SESSION_NOT_OPEN)
 
     async def _commit_or_rollback(self) -> None:
         """Commit, falling back to a rollback so the scope never ends with the transaction open."""
@@ -546,17 +575,23 @@ class AsyncSession:
             raise
 
     async def _settle(self, action: t.Callable[[], None]) -> None:
-        worker = self._worker
-        if worker is None:
+        if (turn := self._current_turn()) is None:
             return
 
-        # the worker is released only once the transaction is actually settled: giving it back
-        # while the transaction is still open would hand it to the next borrower mid-write, and
-        # clearing `self._worker` first would leave this session unable to try again.
-        await worker.run(action)
+        async with turn:
+            worker = self._worker
+            if worker is None or self._turn is not turn:
+                return
 
-        self._worker = None
-        self._db._async_workers.release(worker)
+            # the worker is released only once the transaction is actually settled: giving it back
+            # while the transaction is still open would hand it to the next borrower mid-write, and
+            # clearing `self._worker` first would leave this session unable to try again.
+            await worker.run(action)
+
+            # if the session ended in the meantime, `_abandon_worker` gives the worker back
+            if self._turn is turn:
+                self._worker = None
+                self._db._async_workers.release(worker)
 
     def _abandon_worker(self) -> None:
         """
