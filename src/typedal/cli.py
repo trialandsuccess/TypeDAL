@@ -7,6 +7,7 @@ import os
 import sys
 import typing as t
 import warnings
+from collections.abc import Generator
 from pathlib import Path
 
 import tomli
@@ -334,7 +335,7 @@ def generate_migrations(
 
 
 @contextlib.contextmanager
-def _as_environment(config: "MigrateConfig") -> t.Generator[None]:
+def _as_environment(config: "MigrateConfig") -> Generator[None]:
     """
     Make the environment match this config.
 
