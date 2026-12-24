@@ -205,8 +205,8 @@ Writes in the inner block are committed at the end of the outer block.
 
 ### Context variables
 
-Since 7.0, code that runs on a worker thread sees the caller's `ContextVar` values, as with `asyncio.to_thread()`. This
-applies to hooks, common filters, `where()` lambdas and `run_sync()` callbacks.
+Code that runs on a worker thread sees the caller's `ContextVar` values, as with `asyncio.to_thread()`. This applies to
+hooks, common filters, `where()` lambdas and `run_sync()` callbacks.
 
 The worker discards any values set during the call, even if the next call uses the same session. For example,
 `await db.run_sync(user.set, "alice")` has no effect on later calls. Set the value in the calling task.

@@ -210,9 +210,9 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
-Since 7.0, the policy also applies when a relationship and a table that references the current table share a name, such
-as `sidekick` in the example above. Use `hero._row.sidekick` to get PyDAL's `Set` of referencing rows. If no
-relationship has that name, you can use `hero.sidekick`.
+The policy also applies when a relationship and a table that references the current table share a name, such as
+`sidekick` in the example above. Use `hero._row.sidekick` to get PyDAL's `Set` of referencing rows. If no relationship
+has that name, you can use `hero.sidekick`.
 
 ### Explicit Relationships
 

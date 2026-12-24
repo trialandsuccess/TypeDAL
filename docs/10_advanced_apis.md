@@ -161,7 +161,7 @@ Behavior notes:
 - `update_or_insert(...)` returns the resulting instance.
 - `validate_and_*` methods return `(instance_or_none, errors_or_none)`.
 
-Since 7.0, if a table has a column named `key`, `Setting(key="theme")` looks up the row whose `key` is `"theme"`.
+If a table has a column named `key`, `Setting(key="theme")` looks up the row whose `key` is `"theme"`.
 `update_or_insert(key=...)`, `update_or_insert({"key": ...})` and `validate_and_update({"key": ...})` also treat `key`
 as a column name. Use `Setting(1)` to look up a row by its ID.
 

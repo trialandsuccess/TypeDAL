@@ -152,8 +152,8 @@ A model class belongs to the database that defined it last. For an earlier datab
 operations that go through the model, such as loading a relationship or calling `render()`, use the database that
 defined the model last.
 
-Since 7.0, writes through the table of an earlier database also go to that database. For example, `db1.person.insert()`
-writes to `db1`.
+Writes through the table of an earlier database also go to that database. For example, `db1.person.insert()` writes to
+`db1`.
 
 # Hooks
 

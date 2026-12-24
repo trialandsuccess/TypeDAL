@@ -93,7 +93,7 @@ Can be used in multiple ways:
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
 
-Since 7.0, the result of a `.where()` lambda determines how the query filters rows.
+The result of a `.where()` lambda determines how the query filters rows.
 
 - Return `None` to skip the condition. To filter only when `flag` is set, use
   `lambda row: row.x == 1 if flag else None`.
@@ -167,9 +167,9 @@ Person.where(expr).collect()
 
 Expressions can be used in `where()`, `select()`, `orderby()`, and other query methods.
 
-Since 7.0, TypeDAL wraps a raw expression in parentheses when it combines the expression with other conditions. For
-example, `.where(owner=1).where(db.sql_expression("a OR b"))` means `owner = 1 AND (a OR b)`. The same applies to
-`update()`, `delete()`, `condition_and=` and `db(query & expression)`.
+TypeDAL wraps a raw expression in parentheses when it combines the expression with other conditions. For example,
+`.where(owner=1).where(db.sql_expression("a OR b"))` means `owner = 1 AND (a OR b)`. The same applies to `update()`,
+`delete()`, `condition_and=` and `db(query & expression)`.
 
 ### join
 
@@ -264,9 +264,9 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
 
-Since 7.0, `delete()` and `update()` on a query builder affect only the rows within `limitby`. These are the same rows
-that `collect()` returns, so `orderby` and inner joins affect which rows fall within the limit. With `groupby` or
-`having`, both methods raise a `ValueError`.
+`delete()` and `update()` on a query builder affect only the rows within `limitby`. These are the same rows that
+`collect()` returns, so `orderby` and inner joins affect which rows fall within the limit. With `groupby` or `having`,
+both methods raise a `ValueError`.
 
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.
@@ -386,7 +386,7 @@ The Query Builder has a few operations that don't return a new builder instance:
 
 Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first()` on a model (e.g. `User.all()`).
 
-Since 7.0, `count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct` and the joins in
+`count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct` and the joins in
 `select(join=..., left=...)` into account. If you use `count(distinct=<field>)` with `groupby` or `having`, it raises a
 `ValueError`.
 
@@ -486,8 +486,8 @@ assert "password_hash" not in row
 
 With `.cache()`, `init` runs only for rows fetched from the database. The cache stores the rows as `init` left them.
 
-Since 7.0, you can use a target that isn't defined on a database for the same table on several databases. `View.where()`
-and `View.count()` use the database where you last used the target. `update_record_async()` and `delete_record_async()`
+You can use a target that isn't defined on a database for the same table on several databases. `View.where()` and
+`View.count()` use the database where you last used the target. `update_record_async()` and `delete_record_async()`
 always use the database that returned the row. Using a model from another database as a target raises a `ValueError`.
 
 ## Update
