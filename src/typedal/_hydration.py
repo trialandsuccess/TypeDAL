@@ -33,6 +33,7 @@ def build_stock_instance[T_Table: _TypedTable](
 ) -> T_Table:
     """
     Create a `TypedTable` instance from a plain `Row` and its field dictionary without calling the model's constructor.
+
     Pass the result of `back_reference_names` as `hidden`.
     """
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
@@ -206,10 +207,7 @@ def collect_joined_records[T_Table: _TypedTable](
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
 ) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
-    """
-    Return model instances with related records and lists of joined rows as `(records, raw_per_id)`, both keyed by main
-    table row ID.
-    """
+    """Return `(records, raw_per_id)` by main row ID (models with related records, lists of joined rows)."""
     records: dict[int, T_Table] = {}
     raw_per_id: dict[int, list[Row]] = defaultdict(list)
 
