@@ -191,17 +191,8 @@ otherwise be inherited by every child task, and two tasks interleaving statement
 connection is precisely the corruption a transaction exists to prevent. Children get their own
 worker, their own connection, and flat autocommit semantics.
 
-If concurrent work must share one transaction, put all of that work in a single `run_sync` callback or call
-`session.run_sync()` from each task, as shown below.
-
-Nesting `db.session()` inside an existing session in the same task joins the outer one: one
-transaction, not two. There are no savepoints.
-
-You can pass a session to a helper that enters it again without starting a new transaction.
-A session belongs to one task. Entering it from another task raises a `RuntimeError`.
-
-Other tasks can use the session without entering it. Call `run_sync()`, `commit()` or `rollback()` on the session
-object. Calls on the same session run one at a time and share a single transaction:
+If concurrent tasks need to share one transaction, put the work in one `run_sync()` callback or pass the open `session`
+and call `session.run_sync()` from each task:
 
 ```python
 async with db.session() as session:
@@ -211,23 +202,18 @@ async with db.session() as session:
     )
 ```
 
-A `commit()` or `rollback()` in any task applies to everything all tasks have done on the session so far. Wait for the
-other tasks before the `async with` block ends. Before the block starts or after it ends, `run_sync()` raises a
-`RuntimeError`, and `commit()` and `rollback()` do nothing.
+Calls on the same session run one at a time and share one transaction. Wait for those tasks before the `async with`
+block exits. Entering a session from another task, or calling `run_sync()` outside its `async with` block, raises
+`RuntimeError`.
 
-When another task calls a model method such as `Author.insert_async()`, the method uses that task's own session if the
-task opened one. Otherwise, the method commits immediately.
+Nesting `db.session()` or re-entering the same session in the same task joins the outer transaction. There are no
+savepoints.
 
 ### Context variables
 
-Hooks, filters and functions you pass to `run_sync()` run on a separate thread. They can read the calling task's
-`ContextVar`s. Setting a `ContextVar` on that thread leaves the calling task's value unchanged:
-
-```python
-await db.run_sync(user.set, "alice")
-```
-
-To change the value in the calling task, call `user.set("alice")` there.
+Worker threads inherit the calling task's `ContextVar` values, so hooks, filters, and `run_sync()` callbacks can read
+them. Changes made inside a worker thread don't carry back to the calling task, so call `var.set(...)` in the task
+itself.
 
 ## Concurrency and connections
 
@@ -256,21 +242,17 @@ too, so this is only needed when the database outlives its async usage.
 
 ### Read-only workers
 
-On PostgreSQL, TypeDAL can run simple async reads on extra read-only connections. Each read takes one round trip
-instead of three, which makes reads faster when the database runs on another machine. This is off by default.
-Enable it with `async_read_workers`:
+On PostgreSQL with `psycopg2`, TypeDAL can run simple async reads on separate read-only autocommit connections.
+Read-only autocommit connections cut round trips on remote databases. The feature is off by default:
 
 ```python
 db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
 ```
 
-TypeDAL uses this setting only with PostgreSQL and `psycopg2`. The read-only connections are in addition to the
-regular connections, so this example can open up to eight connections. Writes and all operations inside
-`db.session()` still use the regular workers.
-
-A `SELECT` can write, for example by calling `nextval()`. If it tries to write, the read-only connection rejects it
-and TypeDAL retries the query on a regular worker. Avoid side effects in lambdas you pass to `.where()` because
-TypeDAL may run them twice.
+These connections are in addition to `async_workers`, so this example can open up to eight connections.
+Writes and all calls inside `db.session()` still use the regular workers.
+If a read query attempts a write on PostgreSQL, TypeDAL retries the query on a regular worker. Keep `.where()` lambdas
+free of side effects.
 
 ### SQLite
 

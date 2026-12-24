@@ -237,7 +237,7 @@ def test_read_committed_race_is_unchanged(pdb: t.Any, writer: Writer, command: s
     pdb.commit()
     writer.send("commit")
     pdb.commit()
-    # a reader can keep a stale cache entry if it caches the result before the writer commits
+    # A reader caching before the writer commits can keep a stale entry.
     assert names() == ["a", "b", "c"]
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == list(after)
 

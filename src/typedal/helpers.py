@@ -311,11 +311,7 @@ def match_strings(patterns: list[str] | str, string_list: list[str]) -> list[str
 
 
 def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) -> list[t.Any]:
-    """
-    Return the first column's raw values.
-
-    For `select("id")`, these are exactly the values its Rows hold.
-    """
+    """Return the first value of each row as a list."""
     return [row[0] for row in rows]
 
 
@@ -328,11 +324,11 @@ def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t
         and adapter_class._select is SQLAdapter._select
         and (
             adapter_class.select is SQLAdapter.select
-            # SQLite's `select` calls `SQLAdapter.select` directly unless `for_update` requires `BEGIN IMMEDIATE` first
+            # SQLite matches SQLAdapter.select unless `for_update` needs a write lock.
             or (adapter_class.select is SQLite.select and not attributes.get("for_update"))
         )
         and not attributes.get("cache")
-        # with bound values, the SQL sent to the database has placeholders and the displayed SQL has the values
+        # Bound parameters need different SQL for display than for execution.
         and not binds_values(adapter)
     )
 
@@ -340,12 +336,7 @@ def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t
 def prepare_select(
     selection: t.Any, fields: t.Sequence[t.Any], attributes: t.Mapping[str, t.Any]
 ) -> tuple[str, t.Callable[[], t.Any]]:
-    """
-    Return the SQL for `selection.select(*fields, **attributes)` and a function that runs the select.
-
-    Build the SQL once when PyDAL uses its standard select path. Call `_select` and `select` separately for custom
-    selects, PyDAL's `cache` option, SQLite's `for_update`, or adapters that bind values.
-    """
+    """Return the SQL string and a callable that executes `selection.select`, building the SQL once when possible."""
     adapter = selection.db._adapter
     if not _stock_select(selection, adapter, attributes):
         return selection._select(*fields, **attributes), lambda: selection.select(*fields, **attributes)
@@ -363,11 +354,7 @@ def prepare_select(
 
 
 def plain_rows(selection: t.Any) -> bool:
-    """
-    Check whether the Set uses PyDAL's standard selection and row parsing.
-
-    With these defaults, `first_column` gives the same values the returned Rows hold.
-    """
+    """Return True when this Set can use the faster way to read ids."""
     db = selection.db
     adapter = db._adapter
     return (

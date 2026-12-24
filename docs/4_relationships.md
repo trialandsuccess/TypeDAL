@@ -170,14 +170,14 @@ class Tagged(TypedTable):
     post: Post
 ```
 
-Instead of a `condition`, it is recommended to define an `on`. A condition works too: `condition=lambda tag, post:
-(Tagged.tag == tag.id) & (Tagged.post == post.id)`. On a left join, the pivot table is then joined together with the
-related table. In this example, `Tag` is connected to `Post` and vice versa via the `Tagged` table. It is recommended to
-use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly), since these use
-aliases under the hood, which prevents conflicts when joining the same table multiple times.
+Instead of a `condition`, it is recommended to define an `on`. A `condition` works too, such as
+`condition=lambda tag, post: (Tagged.tag == tag.id) & (Tagged.post == post.id)`. In this example, `Tag` is connected to
+`Post` and vice versa via the `Tagged` table. It is recommended to use the tables received as arguments from the lambda
+(e.g. `tag.on` instead of `Tag.on` directly), since these use aliases under the hood, which prevents conflicts when
+joining the same table multiple times.
 
-A relationship with `on` uses a left join by default. Since 7.0, if you request an inner join with `join="inner"` or
-`.join("tags", method="inner")`, every join in the relationship's list uses an inner join, so only matching rows remain.
+A relationship with `on` uses a left join by default. Since 7.0, `join="inner"` or `.join("tags", method="inner")`
+makes every join in the list an inner join.
 
 ## Lazy Loading and Explicit Relationships
 
@@ -205,8 +205,8 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
-The policy also applies to `hero.sidekick` from the example above. To get PyDAL's `Set` of rows that refer to this
-hero, use `hero._row.sidekick`.
+When a relationship shares a name with PyDAL's reverse reference (like `hero.sidekick` above), the relationship and its
+lazy policy take priority. Use `hero._row.sidekick` to access PyDAL's `Set` directly.
 
 ### Explicit Relationships
 

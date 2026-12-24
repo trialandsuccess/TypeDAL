@@ -139,7 +139,7 @@ These hooks are used internally for dependency tracking but are exposed for debu
 When you call `db.memoize(func, *args, **kwargs)`:
 
 1. TypeDAL computes a cache key from the function and its arguments. If the result also depends on something else,
-   such as the current user, pass that as an argument or include it in `key=`.
+   such as the current user, pass the extra value as an argument or include it in `key=`.
 2. If a valid cached result exists, it's returned with `status="cached"`
 3. Otherwise, the function is executed while tracking all database operations
 4. The result is cached along with the IDs of all rows accessed

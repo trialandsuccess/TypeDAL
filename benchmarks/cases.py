@@ -1,17 +1,4 @@
-"""
-Official benchmark cases.
-
-Each case calls `prepare` to reset the database to a predictable state, times one function per API variant, then calls
-`verify` to fail the run if the result is wrong. Setup and verification are untimed.
-
-- pydal uses a plain `pydal.DAL` instance with its own database as the baseline.
-- mixed uses the TypeDAL instance with PyDAL syntax (`db.table`, `db(query).select()`).
-- typedal uses the TypeDAL model API.
-- typedal_execute uses `.execute()` to return raw PyDAL rows without hydration.
-
-Read cases access every selected column in every row before the timer stops. This includes any work deferred until
-column access.
-"""
+"""Benchmark cases comparing TypeDAL API variants against plain PyDAL with setup and verification."""
 
 import math
 import typing as t
@@ -25,8 +12,7 @@ from typedal.rows import TypedRows
 from . import schema
 from .schema import BenchAuthor, BenchPost
 
-# Each row runs a separate statement, even with PyDAL's `bulk_insert`. PostgreSQL needs a network round trip for each
-# statement, so it has a lower row limit.
+# Row limits for per-row benchmarks (lower on PostgreSQL due to network round trips).
 LOOP_CAP = {"sqlite": 10_000, "postgres": 1_000}
 
 
@@ -109,7 +95,7 @@ def same_sums(got: tuple[t.Any, ...], want: tuple[t.Any, ...]) -> bool:
 
 
 def table_stats(db: DAL) -> tuple[int, int, int, int]:
-    """Return the post count, the sum of post IDs, the sum of views, and the published post count directly from SQL."""
+    """Return post count, ID sum, view sum, and published count directly from SQL."""
     row = db.executesql(
         'SELECT COUNT(*), COALESCE(SUM("id"), 0), COALESCE(SUM("views"), 0), '
         'COALESCE(SUM(CASE WHEN "published" = \'T\' THEN 1 ELSE 0 END), 0) FROM "bench_post";'
@@ -129,7 +115,7 @@ def prep_seed_double(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
 
 
 def prep_insert(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    """Seed only the authors. The timed operation inserts the posts."""
+    """Seed authors only and return the post dicts to insert."""
     n_authors = schema.n_authors_for(n)
     schema.seed(db, 0, n_authors=n_authors)
     return {"n": n, "posts": schema.post_rows(n, n_authors), "db": db}

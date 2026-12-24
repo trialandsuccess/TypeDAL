@@ -1,4 +1,4 @@
-"""Parse rows faster by deciding once per column how to convert its values. PyDAL decides that for every value."""
+"""Parse query rows faster by planning each column's value conversion once per result set."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .pydal_compat import (
 )
 from .types import Reference, Rows, Table
 
-# The decode step in `parse_value` leaves these exact types unchanged. Pass other types to PyDAL's `parse_value`.
+# Types that PyDAL's parse_value leaves unchanged without extra decoding.
 _PLAIN_TYPES: frozenset[type] = frozenset(
     (str, int, float, bool, bytes, dt.datetime, dt.date, dt.time, decimal.Decimal, list, dict)
 )
@@ -48,7 +48,7 @@ _PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", re.ASCII)
 _NOTHING: frozenset[type] = frozenset()
 _ONLY_NONE: frozenset[type] = frozenset((types.NoneType,))
 _PLAIN_OR_NONE = _PLAIN_TYPES | _ONLY_NONE
-# these parsers pass the value to the parser registered for another type, which may be custom
+# Parsers that delegate to another type's parser, which may be custom.
 _DELEGATES: dict[t.Any, tuple[str, t.Any]] = {
     _BASIC_BIGINT: ("integer", _BASIC_INT),
     _BASIC_DOUBLE: ("float", _BASIC_FLOAT),
@@ -87,7 +87,7 @@ def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
         if type(value) is str and plain_datetime(value):
             try:
                 return fromisoformat(value)
-            except ValueError:  # let PyDAL raise its own error for invalid values
+            except ValueError:
                 pass
         return fallback(value)
 
@@ -105,7 +105,7 @@ def _convert_with_type(
         referee = registered.extra(registered.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
         if "." in referee:
             return _PLAIN_OR_NONE, None
-        # leave undefined tables to PyDAL because it looks up the target table only when a row references it
+        # Leave lazy or undefined tables to PyDAL so they aren't loaded early.
         if not adapter.db._lazy_tables and referee in adapter.db.tables:
             table = adapter.db[referee]
 
@@ -119,7 +119,7 @@ def _convert_with_type(
     return _ONLY_NONE, lambda value: registered(value, field_type)
 
 
-# for each PyDAL parser with a shortcut, list the types it leaves unchanged and a faster converter factory if available
+# Maps built-in parsers to types passed through and optional faster converters.
 _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert], Convert] | None]] = {
     _BASIC_ID: (_ONLY_NONE | {int}, None),
     _BASIC_INT: (_ONLY_NONE | {int}, None),
@@ -131,7 +131,7 @@ _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert],
 
 
 def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tuple[frozenset[type], Convert | None]:
-    # check for the exact `str` type because an `SQLCustomType` can also be a `str`
+    # Check exact `str` because `SQLCustomType` can be a `str`.
     if type(field_type) is not str or field_type == "blob":
         return _NOTHING, None
     registry = adapter.parser.registered
@@ -186,7 +186,7 @@ def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -
         unchanged,
         convert,
         field.filter_out,
-        # keep the `id` alias for callers that use it to read a renamed ID field
+        # Alias a renamed ID column as `id` to match PyDAL.
         is_id and fieldname != "id" and "id" not in table.fields,
         _operator_setter(adapter, table, tablename) if is_id and not cacheable else None,
     )
@@ -206,8 +206,7 @@ def fast_parse(
     if (
         not isinstance(rows, (list, tuple))
         or len(rows) < _PLAN_MIN_ROWS
-        # use PyDAL's parser with custom `Row` classes, which may depend on the extra `Row` that `_parse` creates for
-        # each result
+        # Fall back for custom `Row` classes that expect PyDAL's parser.
         or adapter.db.Row is not Row
         or not from_pydal(type(adapter.parser))
     ):

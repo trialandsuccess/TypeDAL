@@ -107,8 +107,8 @@ Permissions are currently available for:
 - `update`
 - `delete`
 
-TypeDAL allows operations by default. If you deny an operation, attempting it raises a `PermissionError`.
-You can use permissions to make a table read-only or prevent reads entirely.
+TypeDAL allows operations by default. Calling a denied operation raises `PermissionError`.
+Use permissions to make a table read-only or block reads entirely.
 
 | Operation                                                           | Required permissions                                                   |
 |---------------------------------------------------------------------|------------------------------------------------------------------------|
@@ -117,12 +117,12 @@ You can use permissions to make a table read-only or prevent reads entirely.
 | `truncate()`                                                        | `delete`                                                               |
 | `import_from_csv_file()`                                            | `insert`, `update` for existing rows, and `delete` with `restore=True` |
 
-PyDAL-style access such as `db.article` and `db(query)` doesn't check permissions.
+PyDAL-style access such as `db.article` and `db(query)` skips permission checks.
 
 ### Inheritance
 
-A model or mixin can redeclare an inherited field. As with other Python class attributes, the declaration closest to the
-model replaces the entire inherited declaration, including options such as `readable=False`:
+A model or mixin can redeclare an inherited field. The new declaration replaces the entire inherited field, including
+options such as `readable=False` and `writable=False`:
 
 ```python
 class Base(TypedTable):
@@ -136,33 +136,18 @@ class Child(Base):
     score = TypedField(int, default=2)
 ```
 
-Since 7.0, redeclaring a field also updates its column definition, including settings such as the type, `notnull` or
-`length`. When you redeclare a field, run `typedal migrations.generate` and review the result before you deploy. If the
-parent model sets `readable=False` or `writable=False`, repeat those settings in the new declaration.
-
-If your models already redeclared inherited fields before you upgraded to 7.0, the upgrade itself can change those
-columns. `migrations.generate` uses the installed version of TypeDAL to read both versions of your model code, so it
-can't show changes caused by the upgrade itself. Run the code below with each version of TypeDAL and compare the output:
-
-```python
-for table in db:
-    for field in table:
-        print(field, field.type, field.length, field.notnull, field.unique)
-```
-
-Write a migration for any differences before you deploy.
+Since 7.0, redeclaring a field also updates its database column, including its type, `notnull`, and `length`.
+Repeat `readable=False` or `writable=False` on the new field if you want to keep them.
 
 ### Unknown names
 
-Since 7.0, `MyTable.no_such_field` raises an `AttributeError`. You can use `hasattr(MyTable, name)` to check for a field
-or `getattr(MyTable, name, default)` to supply a default. In shared code such as a mixin, use
-`getattr(MyTable, "deleted_at", None)` if only some models have the field.
+Since 7.0, accessing a missing field like `MyTable.no_such_field` raises `AttributeError`.
+Use `hasattr(MyTable, name)` or `getattr(MyTable, name, None)` when a field is optional, such as in a shared mixin.
 
 ### One model on several databases
 
-If you define the same model on two databases, `Person.where(...)` uses the database where you last defined it.
-To use the first database, access its table directly with `db1.person.insert(...)` or
-`db1(db1.person.name == "Alice").select()`. If you need both databases often, use a separate class for each.
+If you define `Person` on two databases, `Person.where(...)` uses the database where `Person` was defined last.
+Use `db1.person` directly for the first database, or define a separate model class per database.
 
 # Hooks
 

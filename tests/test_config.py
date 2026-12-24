@@ -260,7 +260,7 @@ def test_dollar_signs_in_environment_values_are_kept(clean_env):
     clean_env.setenv("TYPEDAL_DATABASE", uri)
     config = load_config()
     assert config.database == uri
-    MigrateConfig.clear()  # reset the shared `MigrateConfig` instance before converting
+    MigrateConfig.clear()
     assert config.to_migrate().migrate_uri == uri
     MigrateConfig.clear()
 

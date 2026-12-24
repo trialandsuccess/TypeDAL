@@ -86,7 +86,6 @@ def blog(dal_sql: TypeDAL) -> Iterator[None]:
         OrderPost.insert(author=author, title=f"{name} 2")
 
     yield
-    # drop these tables because other tests share the PostgreSQL container
     dal_sql.rollback()
     OrderPost.drop()
     OrderAuthor.drop()
@@ -226,7 +225,7 @@ def test_cache_respects_the_order_of_orderby(cached_db: TypeDAL) -> None:
 
 
 def test_cache_respects_cross_joins(cached_db: TypeDAL) -> None:
-    cached_db(CachedNote.id > 0).delete()  # empty the notes table so the cross join returns no rows
+    cached_db(CachedNote.id > 0).delete()
     assert_cached_apart(
         lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0), cached),
         lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0).cross_join(CachedNote), cached),
@@ -680,7 +679,7 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
         for name in ("it's", "back\\slash", "plain"):
             JsonAccount.insert(meta={"name": name})
 
-        # compare the JSON key's value as text because PostgreSQL has no `=` operator for the `json` type
+        # Extract JSON text on PostgreSQL, which has no `=` for `json`.
         meta = JsonAccount.meta
         values = [meta.json_key_value("name"), meta.json_path_value("{name}")] if is_postgres else [meta]
         quoted = "a 'quoted' word"

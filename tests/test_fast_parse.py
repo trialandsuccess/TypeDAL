@@ -45,7 +45,6 @@ def assert_same_parse(db: TypeDAL, rows: Rows, **options: t.Any) -> None:
     assert adapter.parse.__func__ is fast_parse
     raw, fields, colnames = rows.response, rows.fields, rows.colnames
     if 0 < len(raw) < parsing._PLAN_MIN_ROWS:
-        # Repeat the rows to exercise the per-column parser. Small results use PyDAL's loop.
         raw = list(raw) * parsing._PLAN_MIN_ROWS
     expected = SQLAdapter.parse(adapter, raw, fields, colnames, **options)
     actual = fast_parse(adapter, raw, fields, colnames, **options)

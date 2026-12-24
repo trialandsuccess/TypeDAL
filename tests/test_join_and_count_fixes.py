@@ -117,11 +117,7 @@ def related(builder: t.Any, relation: str) -> dict[str, list[str]]:
 
 
 def total(builder: t.Any) -> int:
-    """
-    Return the `total_items` count from `paginate()` without selecting the page.
-
-    MySQL doesn't support `LIMIT` in the page query's subquery.
-    """
+    """Return `paginate()`'s total count without running the page query (which MySQL rejects on subqueries)."""
     return builder._QueryBuilder__pagination_count()
 
 
@@ -215,9 +211,7 @@ def test_a_relationship_and_a_path_in_one_join(db: TypeDAL) -> None:
 
 
 def test_inner_joins_below_a_left_join(db: TypeDAL) -> None:
-    """
-    Keep articles without comments when nesting the `article` inner join under the left join to comments.
-    """
+    """Keep articles without comments when nesting the `article` inner join under the left join to comments."""
     rows = Article.join("comments.article").orderby(Article.id).collect()
     assert [sorted((c.text, c.article.title) for c in row.comments) for row in rows] == [
         [("a", "one"), ("b", "one")],

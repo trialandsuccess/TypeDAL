@@ -89,12 +89,7 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
 
 
 def install_json_guard(adapter: SQLAdapter) -> None:
-    """
-    Escape strings when comparing them with JSON values in this adapter's dialect.
-
-    PyDAL's `_binary_cmp` quotes strings without escaping them for operators such as `==`, `!=`, `<`, and `>`. This
-    affects JSON columns and values extracted with `json_key_value` or `json_path_value`.
-    """
+    """Escape string operands when comparing against JSON expressions."""
     dialect = adapter.dialect
     compare = getattr(dialect, "_binary_cmp", None)
     if compare is None:  # pragma: no cover - only on other PyDAL versions
@@ -109,12 +104,7 @@ def install_json_guard(adapter: SQLAdapter) -> None:
 
 
 def install_join_filter_guard(adapter: SQLAdapter) -> None:
-    """
-    Apply the joined table's common and tenant filters even when its ON condition is raw SQL.
-
-    PyDAL only applies these filters when the ON condition is a Query, so convert raw conditions such as
-    `sql_expression()`.
-    """
+    """Wrap raw SQL join conditions in a Query so PyDAL applies table filters."""
     dialect = adapter.dialect
     on = dialect.on
 
@@ -127,11 +117,7 @@ def install_join_filter_guard(adapter: SQLAdapter) -> None:
 
 
 def install_raw_condition_guard(adapter: BaseAdapter) -> None:
-    """
-    Group raw conditions such as `sql_expression()` when this dialect combines them with AND.
-
-    Parentheses keep an OR in the raw SQL grouped, as in `(x AND (a OR b))`.
-    """
+    """Parenthesize raw SQL conditions when combined with AND."""
     dialect = adapter.dialect
     if not isinstance(dialect, SQLDialect):  # pragma: no cover - TypeDAL's tests only use SQL databases
         return
@@ -146,7 +132,7 @@ def install_raw_condition_guard(adapter: BaseAdapter) -> None:
 
 
 def install_extensions(adapter: BaseAdapter) -> None:
-    """Install guards, upsert support, updates that report affected IDs, and row parsing on `adapter`."""
+    """Install TypeDAL's query guards, write helpers, and fast row parser on `adapter`."""
     install_decimal_guard(adapter)
     if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
         install_json_guard(adapter)

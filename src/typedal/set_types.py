@@ -77,16 +77,12 @@ def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
 
 
 def is_raw_condition(condition: object) -> t.TypeIs[Expression | str]:
-    """Check for a raw condition (`sql_expression()` or a SQL string), which PyDAL doesn't treat as a Query."""
+    """Return True when `condition` is a non-empty raw SQL string or expression."""
     return isinstance(condition, (PydalExpression, str)) and not isinstance(condition, PydalField) and bool(condition)
 
 
 def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool | None = None) -> Query:
-    """
-    Convert a raw condition to a Query so PyDAL applies common and tenant filters.
-
-    Group the condition so an OR inside it stays grouped when PyDAL adds filters with AND.
-    """
+    """Wrap a raw SQL condition in a parenthesized Query so PyDAL applies filters safely."""
 
     def grouped(raw: Expression | str, query_env: dict[str, t.Any] | None = None) -> str:
         return f"({db._adapter.expand(raw, query_env=query_env or {})})"
@@ -112,7 +108,7 @@ def set_for(db: DAL, query: t.Any, ignore_common_filters: bool | None = None) ->
 
 
 def is_raw_sql(condition: object) -> bool:
-    """Check for an expression containing raw SQL text. PyDAL leaves that text unparenthesized."""
+    """Return True when `condition` is a raw SQL Expression."""
     return (
         isinstance(condition, PydalExpression)
         and not isinstance(condition, PydalQuery)
@@ -178,11 +174,7 @@ class UpdateSet(Set):
 
 
 class RawSet(UpdateSet):
-    """
-    Apply common and tenant filters to tables selected by a Set that uses raw SQL.
-
-    PyDAL only applies these filters to tables it can identify in the query. Raw SQL may refer to other tables.
-    """
+    """UpdateSet that applies common and tenant filters to all tables selected with raw SQL."""
 
     def _filtered(self, fields: tuple[t.Any, ...], attributes: dict[str, t.Any]) -> UpdateSet:
         if t.cast("Query", self.query).ignore_common_filters:

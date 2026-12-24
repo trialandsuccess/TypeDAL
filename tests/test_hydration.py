@@ -104,7 +104,7 @@ def test_own_ensure_table_defined(hdb: TypeDAL) -> None:
 
 
 class OwnRow(Row):
-    """Use `row[key]` to read values from row subclasses because they can override lookups."""
+    """Row subclass used to force the fallback hydration path for comparison with `Row`."""
 
 
 @pytest.mark.parametrize("data", ROWS)

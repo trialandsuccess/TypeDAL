@@ -32,7 +32,7 @@ class BenchPost(TypedTable):
 
 
 def define_pydal(db: DAL) -> None:
-    """Define a plain PyDAL schema that matches the TypeDAL models' column types and order."""
+    """Define the plain PyDAL benchmark tables matching the TypeDAL models."""
     db.define_table("bench_author", Field("name"), Field("email"))
     db.define_table(
         "bench_post",
@@ -47,20 +47,17 @@ def define_pydal(db: DAL) -> None:
 
 
 def n_authors_for(n_posts: int) -> int:
-    """Return the number of authors, one for every full group of ten posts, with a minimum of one."""
+    """Return one author per ten posts, with a minimum of one."""
     return max(1, n_posts // 10)
 
 
 def author_rows(n: int) -> list[dict[str, t.Any]]:
-    """Generate the same author rows for the same count."""
+    """Generate `n` deterministic author row dicts."""
     return [{"name": f"author-{i}", "email": f"author-{i}@example.com"} for i in range(n)]
 
 
 def post_rows(n: int, n_authors: int, seed: int = SEED) -> list[dict[str, t.Any]]:
-    """
-    Generate the same post rows for the same inputs. Mark posts at even indexes as published and cycle through author
-    IDs from 1 to n_authors.
-    """
+    """Generate `n` deterministic post dicts with even indexes published."""
     rng = random.Random(seed)
     return [
         {
@@ -77,7 +74,7 @@ def post_rows(n: int, n_authors: int, seed: int = SEED) -> list[dict[str, t.Any]
 
 
 def reset(db: DAL) -> None:
-    """Empty both tables and reset their ID sequences so each seed assigns IDs from 1 to n."""
+    """Empty both benchmark tables and reset their ID sequences."""
     if db._dbname == "postgres":
         db.executesql('TRUNCATE "bench_post", "bench_author" RESTART IDENTITY CASCADE;')
     else:
@@ -110,7 +107,7 @@ def _insert_statements(db: DAL, tablename: str, rows: list[dict[str, t.Any]], ba
 
 
 def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict[str, t.Any]], list[dict[str, t.Any]]]:
-    """Reset the tables, insert n_posts posts and their authors, and return the rows used for the inserts."""
+    """Reset the tables, insert authors and `n_posts` posts, and return both lists."""
     reset(db)
     n_authors = n_authors or n_authors_for(n_posts)
     authors = author_rows(n_authors)
@@ -122,10 +119,10 @@ def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict
 
 
 def new_typedal(uri: str, folder: str) -> TypeDAL:
-    """Create a TypeDAL instance with library defaults and skip the checkout's pyproject and environment settings."""
+    """Create a TypeDAL instance with default settings, ignoring local config."""
     return TypeDAL(uri, folder=folder, migrate=True, use_pyproject=False, use_env=False, attempts=1)
 
 
 def new_pydal(uri: str, folder: str) -> DAL:
-    """Create a plain pydal instance with library defaults."""
+    """Create a plain PyDAL instance with default settings."""
     return DAL(uri, folder=folder, migrate=True, attempts=1)

@@ -108,12 +108,7 @@ class ConnectionWorker:
 
 
 class ReadWorker(ConnectionWorker):
-    """
-    Run reads in autocommit mode on a connection that PostgreSQL enforces as read-only.
-
-    Enable with `async_read_workers` on PostgreSQL with psycopg2. Autocommit lets each SELECT take one round trip and
-    leaves no open transaction that could block other work.
-    """
+    """Worker that runs read-only queries in autocommit mode on PostgreSQL."""
 
     def _close_connection(self) -> None:
         adapter = getattr(self._db, "_adapter", None)
@@ -125,17 +120,17 @@ class ReadWorker(ConnectionWorker):
             return
 
         try:
-            # restore the connection settings before PyDAL can return it to the pool for another caller
+            # Reset read-only and autocommit before PyDAL returns the connection to its pool.
             make_read_write(connection)
         except Exception:
-            # close the connection so the pool cannot hand it out with the read worker's settings
+            # Force-close the connection so the pool can't reuse it.
             adapter.close(action=_refuse_recycling)
         else:
             adapter.close(action="rollback")
 
 
 def read_workers_supported(adapter: t.Any) -> bool:
-    """Return `True` for PostgreSQL adapters using psycopg2. Other adapters ignore read workers."""
+    """Return True when the adapter is PostgreSQL with psycopg2."""
     return (
         getattr(adapter, "dbengine", None) == "postgres"
         and getattr(getattr(adapter, "driver", None), "__name__", "") == "psycopg2"
@@ -147,13 +142,9 @@ def _refuse_recycling(_adapter: t.Any) -> None:
 
 
 def make_read_only(connection: t.Any) -> None:
-    """
-    Enable autocommit and server-enforced read-only mode on the psycopg2 connection.
-
-    Autocommit lets each read take one round trip.
-    """
+    """Enable autocommit and read-only mode on the psycopg2 connection."""
     if connection.status != psycopg2_extensions().STATUS_READY:
-        # commit the initial transaction to preserve any session settings applied during connection setup
+        # Commit the startup transaction so session settings stick.
         try:
             connection.commit()
         except Exception:  # pragma: no cover - aborted transaction
@@ -162,7 +153,7 @@ def make_read_only(connection: t.Any) -> None:
 
 
 def make_read_write(connection: t.Any) -> None:
-    """Undo `make_read_only` by disabling autocommit and restoring the server's default read-only setting."""
+    """Restore default read-write mode and disable autocommit on the connection."""
     if connection.autocommit or connection.readonly is not None:
         connection.autocommit = True  # the session setting can only be reset outside a transaction
         connection.readonly = None
@@ -170,18 +161,14 @@ def make_read_write(connection: t.Any) -> None:
 
 
 def psycopg2_extensions() -> t.Any:
-    """Import the optional psycopg2 driver's `psycopg2.extensions` module on demand."""
+    """Import and return `psycopg2.extensions` on demand."""
     from psycopg2 import extensions
 
     return extensions
 
 
 def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
-    """
-    Run `call` on the read worker's thread in read-only autocommit mode.
-
-    Check the mode before every call because PyDAL can replace a dropped connection.
-    """
+    """Run `call` in read-only autocommit mode, re-enabling it if PyDAL replaced the connection."""
     connection = db._adapter.connection
     try:
         if not (connection.autocommit and connection.readonly):
@@ -194,14 +181,12 @@ def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
 
 
 class FlatJob[T]:
-    """
-    Store a single `*_async` call and the future its caller awaits.
-    """
+    """Hold an async call and the future its caller awaits."""
 
     __slots__ = ("call", "future")
 
     def __init__(self, call: t.Callable[[], T]) -> None:
-        """Pair `call` with a fresh future."""
+        """Pair `call` with a new future."""
         self.call = call
         self.future: concurrent.futures.Future[T] = concurrent.futures.Future()
 
@@ -253,11 +238,7 @@ class ConnectionWorkerPool:
         return None
 
     def submit[T](self, call: t.Callable[[], T]) -> "concurrent.futures.Future[T]":
-        """
-        Return a future for `call` and release the worker when the call finishes.
-
-        Calls and `acquire` requests are served in the order they arrive.
-        """
+        """Run `call` on a worker, return its future, and release the worker when done."""
         job = FlatJob(call)
         with self._lock:
             worker = self._claim(job)
@@ -291,7 +272,7 @@ class ConnectionWorkerPool:
             self._discard_elsewhere(worker)
             job.future.set_exception(e.original)
         except BaseException as e:
-            # release the worker before reporting the error so the next call can reuse its connection
+            # Release the worker before resolving the future so callers can reuse it.
             self.release(worker)
             job.future.set_exception(e)
         else:
@@ -372,8 +353,8 @@ class ConnectionWorkerPool:
         """
         Close every idle worker's connection and stop its thread. Blocking; safe from sync code.
 
-        Held workers are left to their owners (and closed when released); queued waiters are failed.
-        The pool itself stays usable: a later call simply gets a new worker.
+        Held workers are left to their owners and closed when released; queued waiters are failed.
+        Later calls simply create new workers.
         All idle workers are tried even if some fail, and the failures are raised together.
         """
         with self._lock:
@@ -425,7 +406,7 @@ def current_session(db: "TypeDAL") -> "AsyncSession | None":
         return None
     try:
         task = asyncio.current_task()
-    except RuntimeError:  # a worker thread inherits the caller's context but has no running event loop
+    except RuntimeError:  # Worker threads inherit the context but have no event loop.
         return None
 
     return binding.session if binding.task is task else None
@@ -446,10 +427,9 @@ class AsyncSession:
         self._db = db
         self._worker: ConnectionWorker | None = None
         self._token: contextvars.Token[dict[int, SessionBinding]] | None = None
-        # each `async with` records the outer session it joins, if any. This can be the same session if you enter it
-        # again.
+        # Stack of outer sessions joined by nested `async with` blocks.
         self._joined: list[AsyncSession | None] = []
-        # use a fresh lock for each session block so queued calls can't run in a later block
+        # Fresh lock per block so queued calls can't spill into a later one.
         self._turn: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -457,7 +437,7 @@ class AsyncSession:
         """Bind this session to the current task, or join an outer one for the same database."""
         outer = current_session(self._db)
         if self._joined and outer is not (self._outer or self):
-            # reject reuse before joining `outer` so the other task's statements stay in their own transaction
+            # Reject another task before joining `outer` to keep transactions separate.
             raise RuntimeError("This session is in use by another task. Open a session with db.session() in each task")
 
         if outer:
@@ -499,7 +479,7 @@ class AsyncSession:
             if self._token is not None:  # pragma: no branch - defensive, exit always follows enter
                 ACTIVE_SESSIONS.reset(self._token)
                 self._token = None
-            # keep the session marked as in use until its transaction is settled, so another task can't enter
+            # Keep marked in use until settled so another task can't enter.
             self._joined.pop()
 
     async def run_sync[**P, T](self, fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
@@ -534,8 +514,7 @@ class AsyncSession:
         if (outer := self._outer) is not None:
             return await outer.rollback()
         if self._worker is None:
-            # return without waiting for a pending call, since its worker may only become available after rollback
-            # returns
+            # Don't wait for a pending call that may need rollback to return first.
             return
         await self._settle(self._db.rollback)
 
@@ -581,7 +560,7 @@ class AsyncSession:
             # clearing `self._worker` first would leave this session unable to try again.
             await worker.run(action)
 
-            # if the session closed while this call was waiting, `_abandon_worker` returns the worker to the pool
+            # If the session already closed, `_abandon_worker` releases the worker.
             if self._turn is turn:
                 self._worker = None
                 self._db._async_workers.release(worker)
@@ -639,13 +618,7 @@ async def run_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, 
 
 
 async def run_read_async[**P, T](db: "TypeDAL", fn: t.Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    """
-    Run a call that sends only SELECTs, on a read worker if possible.
-
-    If the database rejects a statement there because it would write, nothing has changed and the call runs again
-    through `run_async`. Application code that builds the query can therefore run twice. The caller decides which calls
-    qualify (see `QueryBuilder._only_reads`).
-    """
+    """Run a read-only call on a read worker, falling back to `run_async` if the database rejects a write."""
     readers = db._async_readers
     if readers is None or current_session(db):
         return await run_async(db, fn, *args, **kwargs)

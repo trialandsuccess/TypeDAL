@@ -4,7 +4,7 @@ TypeDAL benchmark suite.
     python -m benchmarks pg start                    # pinned Postgres container on port 9640
     python -m benchmarks run --profile full --out results/run.json
     python -m benchmarks run --profile quick --backend sqlite --case select_full
-    python -m benchmarks check                       # verifies one repetition per cell without producing useful timings
+    python -m benchmarks check                       # verify one repetition per cell (not for timing)
     python -m benchmarks summary results/run.json
     python -m benchmarks compare base.json cand.json --md out.md
 """
@@ -71,7 +71,7 @@ def pg_stop() -> None:
 
 
 def pg_recreate_databases(uri: str) -> dict[str, t.Any]:
-    """Drop and recreate the benchmark databases so each run starts with empty databases."""
+    """Drop and recreate the benchmark databases, returning PostgreSQL server settings."""
     import psycopg2
 
     conn = psycopg2.connect(f"{uri.rstrip('/')}/postgres")
@@ -149,7 +149,7 @@ def _settings(args: argparse.Namespace) -> dict[str, t.Any]:
 
 
 def cmd_backend(args: argparse.Namespace) -> None:
-    """Run one backend in a fresh process to isolate its state from other backends. For internal use."""
+    """Run one backend in an isolated subprocess and write its JSON results."""
     from .runner import Settings, run_backend
 
     st = Settings(**json.loads(args.settings))

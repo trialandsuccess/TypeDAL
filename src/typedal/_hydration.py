@@ -37,7 +37,7 @@ def build_stock_instance[T_Table: _TypedTable](
     own.update(storage)
     if hidden:
         drop_back_references(own, hidden)
-    # a copy of `store_instance_methods`, because calling it for every row is slow. Change both together.
+    # Keep in sync with store_instance_methods (inlined here for speed).
     own["as_dict"] = instance._as_dict
     own["__json__"] = own["as_json"] = instance._as_json
     own["as_xml"] = instance._as_xml
@@ -97,7 +97,7 @@ class _RelationPlan:
     hidden: tuple[str, ...]
     multiple: bool
     nested: tuple[_RelationPlan, ...]
-    # give each parent object its own instance of a related row, even when several parents reference the same row
+    # Each parent gets its own copy of a shared related row.
     seen_by_parent: dict[int, dict[t.Any, _TypedTable | Row]]
 
 
@@ -171,9 +171,9 @@ def _attach_relations(
             seen[relation_id] = instance
 
         if node.nested:
-            # check nested relationships even when the instance already exists because this row may add a related record
+            # Later rows can still add nested records to an existing instance.
             if is_new:
-                # use `__dict__` to avoid triggering relationship descriptors through `setattr` or `getattr`
+                # Write to __dict__ directly so relationship descriptors don't run.
                 own = instance.__dict__
                 own["_nested"] = [child.column for child in node.nested]
                 for child in node.nested:
@@ -205,7 +205,7 @@ def collect_joined_records[T_Table: _TypedTable](
     hidden = back_reference_names(into) if into_stock else ()
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    # leave the garbage collector on when the caller provides `init`, because that callback could run for a long time
+    # Keep GC on when init is passed because it runs user code.
     with paused_gc(0 if init else len(rows)):
         for row in rows.records if type(rows) is Rows else rows:
             source: dict[str, t.Any] | Row = row

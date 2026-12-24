@@ -67,7 +67,7 @@ class TableDefinitionBuilder:
         """
         self.db = db
         self.class_map: dict[str, t.Type["TypedTable"]] = {}
-        # changes whenever a model is defined, so data derived from the models can be cached until then
+        # Replaced whenever a model is defined to invalidate model caches.
         self.models_version = object()
 
     def define[T: t.Any](self, cls: t.Type[T], **kwargs: t.Unpack[DefineKwargs]) -> t.Type[T]:

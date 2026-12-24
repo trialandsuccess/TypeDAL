@@ -12,14 +12,14 @@ db.person.insert(name="Bob")
 # typedal:
 Person.insert(name="Bob")
 
-# insert multiple rows at once (returns TypedRows[Person]):
+# insert multiple rows at once:
 Person.bulk_insert([{"name": "Bob"}, {"name": "Alice"}])
 ```
 
 Where pydal returns the ID of the newly inserted row, TypeDAL will return a Person instance.
 
-`bulk_insert()` inserts several rows at once and returns the new rows as `TypedRows`.
-See [Performance](./10_advanced_apis.md#performance) for details.
+`bulk_insert()` inserts a list of dicts and returns the new rows as `TypedRows`.
+See [Performance](./10_advanced_apis.md#performance) for batching details.
 
 ## Select
 
@@ -93,14 +93,13 @@ Can be used in multiple ways:
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
 
-If a lambda returns `None`, TypeDAL skips the filter. If it returns `False`, no rows match.
+A lambda can return `None` to skip the filter, or `False` to match no rows:
 
 ```python
 Person.where(lambda person: person.name == name if name else None)
 ```
 
-Any other return value must be a condition. An empty string, a string containing SQL or any other invalid value
-raises a `ValueError`.
+Any other return value that isn't a condition raises `ValueError`.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -182,12 +181,12 @@ This can be overwritten with the `method` keyword argument (left or inner)
 Person.join("articles", method="inner")  # will only yield persons that have related articles
 ```
 
-Every relationship nested under a left join is a left join too, whatever its own method is. For example,
+Every relationship nested under a left join also uses a left join. For example,
 `Person.join("articles.main_tag")` keeps persons without articles.
 
-`condition_and` adds a condition to a join. For a relationship path, it applies to the last relationship and receives
-that relationship's two tables. `condition` replaces the relationship's condition. Either argument can also be a query.
-In that case, a plain table reference refers to the joined table:
+Use `condition_and` to add a filter to a join, or `condition` to replace the relationship's condition.
+Both accept a lambda or a query. On a path like `"articles.comments"`, `condition_and` applies to the last
+relationship:
 
 ```python
 Person.join("articles", condition_and=lambda person, article: article.published == True)
@@ -195,17 +194,16 @@ Person.join("articles", condition_and=Article.published == True)  # the same
 Person.join("articles.comments", condition_and=lambda article, comment: comment.approved == True)
 ```
 
-Joining a relationship again combines its nested relationships with those from the earlier join and keeps any options
-you omit. A second `condition_and` replaces the first.
+Calling `join()` on the same relationship again merges nested joins and keeps options you omit.
+Passing a new `condition_and` replaces the previous one:
 
 ```python
 published = Person.join("articles", method="inner", condition_and=Article.published == True)
 published.join("articles.comments")  # still an inner join, with only published articles
 ```
 
-You can combine `select(join=..., left=...)` with relationships. In the join conditions, a plain table reference refers
-to the table joined through the relationship, as in `where()`. If several relationships join the same table, TypeDAL
-raises `AliasedTableMismatchError`.
+You can combine `select(join=..., left=...)` with relationship joins. Plain table references in those conditions point
+to the joined relationship. If several relationships join the same table, TypeDAL raises `AliasedTableMismatchError`.
 
 For more details about relationships and joins, see [4. Relationships](./4_relationships.md).
 
@@ -261,9 +259,8 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
 
-`delete()` and `update()` on a query builder affect only the rows within `limitby`. These are the same rows that
-`collect()` returns, so `orderby` and inner joins affect which rows fall within the limit. With `groupby` or `having`,
-both methods raise a `ValueError`.
+On a query builder, `delete()` and `update()` affect only the rows within `limitby`, using the same `orderby` and
+inner joins as `collect()`. Both raise `ValueError` with `groupby` or `having`.
 
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.
@@ -359,8 +356,8 @@ Supported flags are `read`, `insert`, `update`, and `delete`.
 
 The Query Builder has a few operations that don't return a new builder instance:
 
-- count: get the number of rows this query matches. With `groupby`, count the groups that pass `having`. With
-  `select(..., distinct=True)`, count distinct rows. The count includes a left join only when the query uses it.
+- count: get the number of matching rows. With `groupby`, count groups passing `having`. With `distinct=True`, count
+  distinct rows.
 - collect: get a TypedRows result set of items matching your query, possibly with relationships loaded (if .join was
   used). TypedRows is almost the same as
   pydal [Rows](http://www.web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#select), except they can

@@ -114,10 +114,7 @@ def compare(base_path: str, cand_path: str) -> str:
 
 
 def summary(path: str) -> str:
-    """
-    Summarize one result file by showing each result's median time and comparing it with the matching plain pydal
-    median.
-    """
+    """Summarize a benchmark result file with median times and ratios against plain PyDAL."""
     data = load(path)
     rows = {_key(r): r for r in data["results"]}
     lines = [f"# Summary of `{path}`\n", "ratio = variant median / pydal median (1.00 = same cost as plain pydal)\n"]

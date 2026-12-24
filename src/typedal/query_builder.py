@@ -87,7 +87,7 @@ class JoinedTable:
     aliased: bool
     relation: Relationship[t.Any]
     parent: t.Any
-    inner: bool  # always False below a left join, because an inner join there would drop rows without a related record
+    inner: bool  # False under a left join so unmatched parent rows stay.
     tables_above: frozenset[str]
 
 
@@ -230,7 +230,7 @@ def _table_of(model: t.Any) -> Table:
 def _link_alias(table: Table, path: str) -> Table:
     # use a deterministic name because it can be part of a cached query's key
     name = f"{table._tablename}_{zlib.crc32(path.encode()) + 10**9}"
-    # rebuild the alias because PyDAL reuses it with the original table filter and tenant until the next commit
+    # Rebuild so PyDAL doesn't reuse a stale cached alias.
     vars(table._db._aliased_tables).pop(name, None)
     alias = table.with_alias(name)
     if common := table._common_filter:
@@ -326,7 +326,7 @@ def _join_through(table: Table, links: list[Table], condition: Query) -> Express
     parts = _and_parts(condition)
     linked = [part for part in parts if _is_about(part, own)]
     rest = [part for part in parts if not _is_about(part, own)]
-    # Wrap the conditions in a tuple. Otherwise PyDAL adds the tables it finds in ON to FROM, causing a cross join.
+    # Tuple hides these tables from PyDAL so it won't add them to FROM.
     return Expression(
         table._db, _on_through, table, (_all_of(rest), links, _all_of(linked), use_common_filters(condition))
     )
@@ -447,7 +447,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         cte_collector: t.Any = None,  # noqa ARG002 - inherit from Select
     ) -> tuple[list[t.Any], str]:
         """Provide pyDAL's Select protocol without changing QueryBuilder rendering."""
-        # a subquery can return rows too, so require read permission when compiling it
         query, select_args, select_kwargs = self._before_query({}, add_id=False)
         self._require_read(query, select_args, *select_kwargs.values())
         return [], str(self._get_db()(query)._select(*select_args, **select_kwargs))
@@ -834,13 +833,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         By default, the `method` defined in the relationship is used.
             This can be overwritten with the `method` keyword argument (left or inner)
-            Below a left join, every nested relationship is a left join too.
+            Below a left join, every nested relationship is also a left join.
 
-        `condition_and` adds an extra condition to the join. For a path ("comments.likes") it is about the last
-            relationship, and gets the tables of both sides of that one (the comment and the like).
-        `condition` and `condition_and` can also be a query, in which a plain table means the joined one.
+        `condition_and` adds an extra condition to the join. For a path like `"comments.likes"`, it applies to the last
+            relationship and receives both tables of that join.
+        `condition` and `condition_and` also accept a query, where a plain table refers to the joined table.
 
-        Joining a relationship again adds what is nested in it, and keeps the earlier options that aren't given anew.
+        Joining a relationship again merges nested joins and keeps earlier options you omit.
         """
         # todo: allow limiting amount of related rows returned for join?
         # todo: it would be nice if 'fields' could be an actual relationship
@@ -992,8 +991,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         The query for delete and update, which ignore joins.
 
         A where() lambda that asks for joined tables only filters through those joins, so leaving it out would
-        delete or update more rows than asked for. The same goes for `groupby` and `having`. A `limitby` is applied (in
-        the order of `orderby`) by selecting the ids first.
+        delete or update more rows than asked for, and `groupby` or `having` are refused too. With `limitby`, the
+        matching IDs are selected first.
         """
         if self.deferred_queries:
             raise ValueError("delete() and update() can't use where() lambdas that ask for joined relationships")
@@ -1004,7 +1003,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             return self.query
 
         table_id = self._ensure_table_defined()._id
-        # apply the same joins as collect() when choosing which rows to update or delete within the limit
+        # Use collect()'s joins to pick the IDs within the limit.
         limited = self._extend()
         limited.select_args = [table_id]
         query, _, select_kwargs = limited._before_query({}, add_id=False)
@@ -1076,8 +1075,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         The table a relationship uses in the SQL, and whether that is an alias.
 
         Every join is aliased, except an `on=` relationship to a table other than its parent or the root table:
-        its `on` callback gets the real table, unless select() joins that as well (`own`). All join building goes
-        through here, so the aliases always agree.
+        its `on` callback gets the real table unless `select()` also joins it. All join building goes through here so
+        aliases agree.
         """
         other = relation.get_table(self._get_db())
         if other is parent or other is self.model or not relation.on or (own and _table_of(other)._tablename in own):
@@ -1277,9 +1276,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         if len(names) <= 2 and name in names:
             return condition, []
 
-        # If the condition compares the root table or a table above the parent with both sides of the join, use that
-        # table again as a link table. The second reference can match other rows, so `Tagged.join("tag.articles")`
-        # returns all articles for the tag.
+        # Re-alias an ancestor table when the condition uses it as a link table.
         above = t.cast(str, parent._tablename)
         again = {
             other
@@ -1315,16 +1312,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         table = entry.table
         if not links or entry.inner:
             if links and use_common_filters(condition):
-                # apply common filters to link tables explicitly because PyDAL lists them in FROM but only filters
-                # tables referenced by the query
+                # Apply common filters to link tables because PyDAL only filters queried tables.
                 condition = self._get_db()._adapter.common_filter(condition, links)
             return [table.on(condition)]
 
         names = {link._tablename for link in links}
         if PYDAL_BACKENDS_LAYOUT or names & _walk_tables(used, set(), {}):
-            # If the query also mentions the link table, as in `where(Tagged.kind == "x")`, give that table its own join
-            # so PyDAL can find it by name. Newer PyDAL always needs this, because it can't translate the grouped join
-            # from `_join_through`.
+            # Split the link table into its own join when referenced or on newer PyDAL.
             parts = _and_parts(condition)
             near = [part for part in parts if _is_about(part, names | entry.tables_above)]
             far = [part for part in parts if not _is_about(part, names | entry.tables_above)]
@@ -1371,8 +1365,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         joins.inner = [*map(rewritten, inner), *joins.inner]
         joins.left = [*map(rewritten, left), *joins.left]
         if joins.inner and joins.left:
-            # The SQL puts inner joins first, so move any left join they depend on into that group. The dependent inner
-            # join already drops rows with no match in the left-joined table.
+            # Promote left joins that an inner join depends on so SQL order is valid.
             names = set().union(*map(_used_by, joins.inner))
             needed = self._required_left_joins(names, joins.left)
             joins.inner += needed
@@ -1531,7 +1524,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     def _cache_key_options(self) -> AnyDict:
         options: AnyDict = {**self.select_kwargs}
-        # the cache key ignores list order, so encode the `orderby` terms as a string to preserve their order
+        # Encode orderby as a string because cache keys ignore list order.
         if isinstance(orderby := options.get("orderby"), (list, tuple)):
             options["orderby"] = " then ".join(map(str, orderby))
         return options
@@ -1607,8 +1600,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
         if metadata.get("cache", {}).get("enabled"):
             if _init:
-                # Skip caching when `init` is set. The cache key ignores its changes, and the cache stores only some of
-                # them.
+                # Skip caching with `init`, since the cache can't track its mutations.
                 metadata["cache"] = metadata["cache"] | {"enabled": False}
             elif result := self._collect_cached(metadata, into):
                 self._restrict_instances(result, into)
@@ -1698,7 +1690,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             target, target_db = into._table, into._db
             is_model = target_db is not None and into in target_db._class_map.values()
             if target is None or (not is_model and str(target) == str(source)):
-                # collect_into can rebind a target it bound earlier to a table with the same name in another database
+                # Rebind a borrowed target to a same-named table on another database.
                 into._borrow(db, source, self.model._permissions)
                 return
 
@@ -1820,9 +1812,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         orderby = kwargs.pop("orderby")
         ordering = orderby if isinstance(orderby, (list, tuple)) else [orderby]
         sql_orderby = ", ".join(db._adapter.expand(field) for field in ordering)
-        # The first joined row for each root record in the requested order determines its page. Keep expressions such as
-        # `~(Author.name == value)` in ORDER BY, where PyDAL escapes their values. PyDAL treats strings in the select
-        # list as raw SQL.
+        # Keep orderby expressions inside ORDER BY so PyDAL escapes their values.
         position = f"ROW_NUMBER() OVER (ORDER BY {sql_orderby}) AS typedal_paginate_position"
         kwargs["distinct"] = False
         ids = db(query)._select(id_field.with_alias("typedal_paginate_id"), position, **kwargs).rstrip(";")
@@ -1869,7 +1859,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             kwargs["distinct"] = True
         ordered = bool(kwargs.get("orderby"))
         if (joins or left_joins) and not ordered and kwargs.get("orderby_on_limitby", True):
-            # PyDAL's default sort for limitby uses joined table IDs that are absent from the DISTINCT select list
+            # Avoid PyDAL's default limitby sort on joined IDs missing from DISTINCT.
             kwargs["orderby"] = t.cast(OrderBy, model.id)
 
         if (joins or left_joins) and ordered:
@@ -1889,8 +1879,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         for entry in joined:
             other = entry.relation.get_table(db)
             if other is entry.parent or other is self.model:
-                # Select fields directly from the alias when a relationship joins back to its parent or root table. The
-                # helpers below use table names, so they can't tell the two sets of fields apart.
+                # Select from the alias directly on self-joins so field names don't collide.
                 select_args = [*select_args, entry.table.ALL]
                 continue
 
@@ -2169,8 +2158,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         db = self._get_db()
         query, _ = self.__count(db)
         if isinstance(query, str) or not isinstance(self.model, TableMeta):
-            # Use count() for queries that need custom count SQL. Plain PyDAL tables also use count() because they may
-            # have no id field.
+            # Fall back to count() for custom count SQL or tables without an id.
             return bool(self.count())
 
         return bool(db(query).select(self.model.id, limitby=(0, 1), orderby_on_limitby=False, processor=first_column))
@@ -2314,11 +2302,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         init: t.Callable[..., None] | None = None,
         to: t.Any = None,
     ) -> bool:
-        """
-        Queries can run again if the database rejects them on a read worker.
-
-        Allow only SELECTs, and run application code only while building the query.
-        """
+        """Return True when this query can safely run and retry on a read-only worker."""
         db = self._get_db()
         if db._async_readers is None:
             return False

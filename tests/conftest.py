@@ -88,12 +88,7 @@ def db_uri(request: pytest.FixtureRequest, tmp_path: Path) -> str:
 
 @pytest.fixture
 def async_workers() -> int | None:
-    """
-    Set the number of async workers for `db_concurrent` and `db_async`.
-
-    Use `@pytest.mark.parametrize("async_workers", [1])` for one test. Define an `async_workers` fixture in a test file
-    to set the count for that file.
-    """
+    """Return the async worker count for `db_concurrent` and `db_async`, overridable per test or module."""
     return None
 
 
@@ -125,12 +120,7 @@ class Statement(str):
 
 @pytest.fixture
 def statements(monkeypatch: pytest.MonkeyPatch) -> list[Statement]:
-    """
-    Record every SQL statement sent by any database after this fixture starts.
-
-    Patch TypeDAL's existing handler to keep batching enabled. With an extra handler, TypeDAL inserts one row at a time
-    so that handler sees each insert.
-    """
+    """Record SQL statements by wrapping `TimingHandler` so bulk-insert batching stays active."""
     sent: list[Statement] = []
     before_execute = TimingHandler.before_execute
 

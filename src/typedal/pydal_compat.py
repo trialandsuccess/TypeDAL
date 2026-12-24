@@ -58,17 +58,12 @@ else:  # pragma: no cover
 
 
 def from_pydal(cls: type) -> bool:
-    """
-    Check whether an adapter, dialect, parser, or representer class belongs to PyDAL.
-
-    Custom classes use the regular PyDAL path. The fast paths assume PyDAL's own classes and instances still use their
-    original methods.
-    """
+    """Return True when `cls` is defined inside PyDAL rather than a custom subclass."""
     return cls.__module__.startswith("pydal.")
 
 
 def binds_values(adapter: BaseAdapter) -> bool:
-    """Check whether the adapter uses SQL placeholders for values. See `bound_parameters`."""
+    """Return True when `adapter` sends query values as bound SQL parameters."""
     return bool(getattr(getattr(adapter, "compiler", None), "parameterize", False))
 
 

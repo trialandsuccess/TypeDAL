@@ -145,7 +145,7 @@ def test_methods_on_the_class_and_on_an_instance(idb: TypeDAL) -> None:
 def test_delete_record_after_update_record(idb: TypeDAL) -> None:
     inst = first(InstThing)
     inst.update_record(name="saved")
-    # raise `RuntimeError` if the update or delete fails so only the stale instance counts as the expected failure
+    # Raise RuntimeError on write failure to distinguish it from the final assertion.
     if InstThing(1).name != "saved":
         raise RuntimeError("update_record did not write")
     if inst.delete_record() != 1 or InstThing(1) is not None:

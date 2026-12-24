@@ -330,7 +330,7 @@ def dump_pydantic[T](values: T, _shallow_nested: bool = False) -> T:
     if vtype is list or vtype is tuple or vtype is set:
         return [dump_pydantic(value, _shallow_nested) for value in values]  # type: ignore
     if isinstance(values, Reference):
-        # return only the unjoined reference's id because accessing a field loads and caches the whole row
+        # Return only the reference ID so unjoined rows aren't lazy-loaded.
         return int(values)  # type: ignore
     elif isinstance(values, PydanticMixin):
         return values.model_dump(mode="json", _shallow=_shallow_nested)  # type: ignore
@@ -424,7 +424,6 @@ class PydanticMixin(Mixin):
         version = db._builder.models_version if db is not None else None
         cached_version, by_options = _PYDANTIC_FIELDS_CACHE.get(cls, (None, None))
         if by_options is None or cached_version is not version:
-            # resolve field types again when the database or its model definitions change
             by_options = {}
             _PYDANTIC_FIELDS_CACHE[cls] = version, by_options
 

@@ -43,7 +43,7 @@ class TypeDALConfig(TypedConfig):
     connection: str = "default"
     lazy_policy: LazyPolicy = "tolerate"
     async_workers: int = ASYNC_WORKER_FLOOR  # load_config raises this to max(floor, pool_size)
-    # Number of extra read-only connections for PostgreSQL with psycopg2. Set to 0 to disable them.
+    # Extra read-only connections for PostgreSQL with psycopg2.
     async_read_workers: int = 0
 
     # pydal2sql:
@@ -272,7 +272,7 @@ def load_config(
     toml_path, toml = _load_toml(_use_pyproject)
     _dotenv_path, dotenv = _load_dotenv(_use_env)
 
-    # pass a placeholder entry so `${VAR:default}` still expands to its default when the environment is empty
+    # Pass a non-empty dict so `${VAR:default}` still uses its default.
     expand_env_vars_into_toml_values(toml, dotenv or {"typedal": ""})
 
     connection_name = connection_name or dotenv.get("connection", "") or toml.get("default", "")
@@ -292,5 +292,5 @@ def load_config(
     for prop in TypeDALConfig.__annotations__:
         transform(combined, prop)
 
-    # disable variable expansion here because only `pyproject.toml` needs it and its values are already expanded
+    # Values from `pyproject.toml` are already expanded, so keep `$` in env vars literal.
     return TypeDALConfig.load(combined, convert_types=True, use_env="no")

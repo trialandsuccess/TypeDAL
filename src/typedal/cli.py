@@ -336,7 +336,7 @@ def _as_environment(config: "MigrateConfig") -> Generator[None]:
     options = {
         name.upper(): value
         for name, value in asdict(config, with_top_level_key=False).items()
-        # leave migration ordering and `use_typedal` to the environment because TypeDAL has no settings for them
+        # TypeDAL has no settings for these two, so keep the env values.
         if value is not None and name not in ("migration_ordering_mode", "use_typedal")
     }
     options["DB_URI"] = config.migrate_uri

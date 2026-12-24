@@ -1652,7 +1652,7 @@ async def test_a_connection_that_settles_neither_way_is_discarded(db_async: Type
 
     await _wait_until(lambda: pool._created == 0)
     assert pool._idle == []  # dropped, not handed to the next borrower
-    # wait for the discarded connection to close because SQLite holds the table lock after the pool frees the slot
+    # Wait for the discard thread so SQLite releases the table lock.
     await _wait_until(lambda: not any(thread.name.endswith("-discard") for thread in threading.enumerate()))
 
     # and the pool is no smaller for it: the next call simply opens a fresh worker.
@@ -1894,7 +1894,7 @@ async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: T
     pool = db._async_workers
     order: list[str] = []
 
-    worker = await pool.acquire_async()  # saturates the pool
+    worker = await pool.acquire_async()
     await worker.run(lambda: None)
 
     async def claim(name: str) -> None:

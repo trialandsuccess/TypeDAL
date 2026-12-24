@@ -212,18 +212,17 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
         or any(hook is not delete_uploaded_files for hook in cache_table._before_delete)
         or cache_table._after_delete
     ):
-        # use the regular delete path so filters see the delete predicates and the cache delete hooks run
+        # Fall back when cache tables have filters or delete hooks.
         return None
 
-    from .core import TypeDAL  # import locally to avoid a circular import with `core`
+    from .core import TypeDAL
 
     remember = type(db).where is TypeDAL.where
     known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
     if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
         return found[2]
 
-    # A subclass's own `where` may depend on the current request, so build the SQL again for every call. The probe reads
-    # the same two tables as the invalidation, so it waits for the same locks.
+    # Don't cache probe SQL when a subclass overrides `where`.
     related = db.where(dep_table.table == table)._select(dep_table.entry)
     sql = str(
         db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
@@ -234,11 +233,7 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
 
 
 def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:
-    """
-    Check whether any cache entry may depend on `table`.
-
-    Return True if the check cannot rule out dependencies.
-    """
+    """Return True if any cache entry might depend on `table`."""
     sql = _dependency_probe_sql(db, table)
     if sql is None:
         return True
@@ -342,34 +337,32 @@ class _CacheInvalidationHook:
 
 
 class AfterInsertCacheHook(_CacheInvalidationHook):
-    """
-    Invalidate all cached queries for the table in `table._after_insert` because the new row could match any of them.
-    """
+    """Table `_after_insert` hook that clears cached queries for the table."""
 
     __slots__ = ()
 
     def __call__(self, _row: t.Any, _id: t.Any) -> None:
-        """Invalidate every cache entry depending on the table."""
+        """Clear cached queries that depend on the table."""
         remove_cache_for_table(self.db, self.tablename)
 
 
 class AfterUpdateCacheHook(_CacheInvalidationHook):
-    """Use `table._after_update` to invalidate cache entries that depend on the updated rows."""
+    """Table `_after_update` hook that clears cached queries for updated rows."""
 
     __slots__ = ()
 
     def __call__(self, rows: Set, _row: t.Any) -> None:
-        """Invalidate cache entries depending on the updated rows."""
+        """Clear cached queries that depend on the updated rows."""
         _remove_cache_after_update(self.db, rows, self.tablename)
 
 
 class BeforeDeleteCacheHook(_CacheInvalidationHook):
-    """Use `table._before_delete` to invalidate cache entries that depend on the rows being deleted."""
+    """Table `_before_delete` hook that clears cached queries for deleted rows."""
 
     __slots__ = ()
 
     def __call__(self, s: Set) -> None:
-        """Invalidate cache entries that depend on the rows in `s`. Return None so the delete proceeds."""
+        """Clear cached queries for the rows being deleted and return None."""
         _remove_cache(self.db, s, self.tablename)
 
 
@@ -715,8 +708,7 @@ def calculate_stats(db: "TypeDAL") -> Stats[GenericStats]:
 
 def _memoize_key(value: t.Any) -> str:
     if isinstance(value, TypedTable):
-        # Include the row data in the cache key because the same row can be loaded with different fields or related
-        # rows. Leave out methods such as `update_record`.
+        # Key on loaded row data, excluding methods and lazy sets.
         data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
         return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
     elif isinstance(value, TypedRows):

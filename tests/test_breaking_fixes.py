@@ -74,7 +74,6 @@ def test_where_lambda_results(docs: None) -> None:
     assert ids(BreakDoc.where(lambda doc: True).collect()) == everything
     assert ids(BreakDoc.where(lambda doc: False).collect()) == []
     assert BreakDoc.where(owner=1).where(lambda doc: False and doc.owner == 1).count() == 0
-    # a single `where()` call combines its arguments with OR
     assert ids(BreakDoc.where(lambda doc: False, lambda doc: doc.owner == 1).collect()) == [1, 4]
     assert ids(BreakDoc.where(lambda doc: None, lambda doc: doc.owner == 1).collect()) == [1, 4]
     joined = BreakDoc.join("notes")
@@ -107,7 +106,7 @@ def test_raw_conditions_are_kept_together(docs: None) -> None:
         assert builder.count() == 1
     assert ids(db((BreakDoc.owner == 1) & raw).select(BreakDoc.ALL)) == [1]
     assert ids(BreakDoc.where(raw).collect()) == [1, 2, 3]
-    # `|` joins expressions with a comma for `ORDER BY`
+    # Pass two arguments to where() because `|` on Expression joins ORDER BY fields.
     assert ids(BreakDoc.where(raw, BreakDoc.owner == 1).collect()) == [1, 2, 3, 4]
     assert ids(BreakDoc.where(lambda doc: raw, {"owner": 1}).collect()) == [1, 2, 3, 4]
 
@@ -143,7 +142,6 @@ def test_limited_writes_follow_the_joins(docs: None) -> None:
     note = BreakDoc._db.break_note
     note.insert(doc=3, text="z")
     BreakDoc._db.commit()
-    # only documents 1 and 3 have notes, and document 3's note sorts last by text
     for builder, expected in (
         (BreakDoc.join("notes", method="inner").select(limitby=(0, 1), orderby=~BreakDoc.id), [3]),
         (BreakDoc.join("notes").select(limitby=(0, 2), orderby=~BreakDoc.id), [3, 4]),

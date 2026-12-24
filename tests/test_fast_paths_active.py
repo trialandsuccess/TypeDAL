@@ -1,10 +1,4 @@
-"""
-Check that every fast path runs on an unmodified PyDAL adapter.
-
-If PyDAL moves or renames code that a fast path checks for, TypeDAL silently falls back and other tests can still pass.
-If this test fails after a PyDAL upgrade, update the checks and keep this test as written (see `pydal` in
-pyproject.toml).
-"""
+"""Verify that every fast path activates on an unmodified PyDAL adapter instead of silently falling back."""
 
 import typing as t
 

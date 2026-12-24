@@ -139,7 +139,7 @@ def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any, statement
     raw = list(statements)
 
     def id_selects(sent: list[str]) -> int:
-        # Count TypeDAL's `select("id")` calls. SQLite's delete adds a `SELECT "write_item"."id"` of its own.
+        # Match only TypeDAL's `select("id")`, not SQLite's internal delete lookup.
         return sum(s.startswith('SELECT id FROM "write_item" ') for s in sent)
 
     # `_remove_cache` selects IDs on both delete paths, and `QueryBuilder.delete` selects them once more
@@ -256,7 +256,7 @@ def test_bulk_insert_failure_under_autocommit(wdb: TypeDAL) -> None:
     finally:
         connection.autocommit = False
 
-    # Rows after the failing one are never written. Inserting row by row keeps "a", while a failing batch drops it.
+    # Row-by-row inserts keep "a", while a failing batch rolls it back.
     new = set(names(wdb)) - {f"i{i}" for i in range(10)}
     assert new in ({"a"}, set())
 

@@ -21,12 +21,11 @@ BATCH_SIZE = 500
 MAX_SQL_BYTES = 1 << 20
 
 
-# TypeDAL's built-in encoders only read the value. Run other encoders row by row because they may have side effects.
+# Built-in encoders have no side effects, unlike custom SQLCustomType encoders.
 _PURE_TYPES = (NativeTimestampField, NativePointField, NativeUUIDField)
 
 
-# Skip batching if PostgreSQL can't resolve the table or if the table has row-level security, partitions, child tables,
-# or logic that runs on INSERT. Even CHECK constraints can call functions.
+# Matches PostgreSQL tables where a multi-row INSERT could differ from row-by-row inserts.
 _PG_NOT_PLAIN = """
 SELECT 1 WHERE pg_catalog.to_regclass(%s) IS NULL
 UNION ALL
@@ -46,8 +45,7 @@ SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass(%s) AND
     WHERE d.adrelid = c.oid AND NOT a.attname = ANY(%s)
   )
 );"""
-# Skip batching for SQLite tables with triggers, conflict clauses, self-referencing foreign keys, or defaults on columns
-# omitted by any row. A clause such as ON CONFLICT IGNORE can skip rows.
+# Matches SQLite tables where a multi-row INSERT could differ from row-by-row inserts.
 _SQLITE_NOT_PLAIN = """
 SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
 UNION ALL SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE
@@ -77,7 +75,7 @@ def _can_batch(table: Table) -> bool:
         and from_pydal(type(adapter.dialect))
         and type(table).bulk_insert is PydalTable.bulk_insert
         and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
-        # with autocommit, PyDAL keeps the rows it inserted before a failing row
+        # Autocommit commits each row separately, so batching would change failure behavior.
         and not _autocommit(adapter.connection)
         # a custom handler may expect to see one INSERT per row
         and not _custom_handlers(adapter)
@@ -89,7 +87,7 @@ def _can_batch(table: Table) -> bool:
 
 def _plain_table(table: Table, values: list[t.Any]) -> bool:
     adapter = table._db._adapter
-    # check for defaults on any column a row omits because the database may evaluate a default once per statement
+    # Find columns present in every row so omitted defaults can be checked.
     given = set.intersection(*({field._raw_rname for field, _ in row} for row in values))
     given.add(table._id._raw_rname)
     if adapter.dbengine == "postgres":
@@ -103,8 +101,6 @@ def _plain_table(table: Table, values: list[t.Any]) -> bool:
             or len(sql) > _max_sql_bytes(adapter.connection)
             or len(params) > adapter.connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
         ):
-            # SQLite stores unquoted names in `sqlite_master`. The lookup also has to fit within SQLite's SQL length and
-            # parameter limits.
             return False
         adapter.execute(sql, params)
     else:  # pragma: no cover - only PostgreSQL and SQLite support RETURNING here
@@ -216,7 +212,7 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
             if batch:
                 yield prefix + ",".join(batch) + suffix, None
             batch, columns = [], row_columns
-            # safe to build as a string: PyDAL quotes the names and the adapter escapes the values
+            # PyDAL quotes identifiers and escapes values.
             prefix = f"INSERT INTO {table._rname}({columns}) VALUES "  # noqa: S608
             batch_bytes = len((prefix + suffix).encode())
 
@@ -234,35 +230,25 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
 def bulk_insert_rows(
     table: Table, items: t.Iterable[dict[str, t.Any]], return_rows: bool = True
 ) -> Rows | list[t.Any] | int | None:
-    """
-    Run `table.bulk_insert(items)` with one INSERT per batch when possible.
-
-    Return `None` without inserting if the table is ineligible for batching. Return parsed `Rows` when `return_rows` is
-    true and the statements return every inserted row. Otherwise, return the usual PyDAL result. A failed row fails its
-    whole batch and leaves the caller to handle the transaction.
-    """
+    """Insert rows in multi-row batches when safe, or return None to fall back to PyDAL."""
     if not _can_batch(table):
         return None
 
-    # Follow PyDAL's order. Compute defaults for every row, run all before-insert hooks, insert all rows, then run all
-    # after-insert hooks.
     adapter = table._db._adapter
     data = [table._fields_and_values_for_insert(item) for item in items]
     if any(hook(row) for row in data for hook in table._before_insert):
         return 0
     values = [row.op_values() for row in data]
     if (
-        not _can_batch(table)  # check again because the before-insert hooks may have changed the table or handlers
-        # Batching could change these values. PyDAL evaluates callables just before inserting each row, and SQL
-        # expressions can see rows already inserted.
+        not _can_batch(table)  # Re-check in case before-insert hooks changed the table.
+        # Callables and SQL expressions must run one row at a time.
         or any(callable(value) or isinstance(value, (Expression, Query)) for row in values for _, value in row)
         or len(values) < 2
         or not _plain_table(table, values)
     ):
         return _insert_like_pydal(table, data, values)
 
-    # Return only IDs when `collect()` still needs to apply common or tenant filters, run collect hooks, or fetch rows
-    # that after-insert hooks may have changed.
+    # Skip RETURNING all columns if filters or hooks still need to run.
     db = table._db
     want_rows = (
         return_rows
@@ -298,8 +284,7 @@ def _run_after_insert_hooks(table: Table, data: list[t.Any], ids: list[t.Any]) -
     for hook in table._after_insert:
         inserted = zip(data, refs, strict=True)
         if type(hook) is AfterInsertCacheHook and _dependency_probe_sql(table._db, hook.tablename) is not None:
-            # The cache hook ignores the row, so one call clears all matching entries. Custom hooks or filters on the
-            # cache tables can change what happens on each call.
+            # Cache hooks ignore the row, so one call clears the table.
             hook(*next(inserted))
             continue
         for row, ref in inserted:

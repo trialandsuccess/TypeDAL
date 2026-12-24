@@ -9,11 +9,7 @@ _GC_PAUSE = threading.Lock()
 
 @contextlib.contextmanager
 def paused_gc(row_count: int) -> t.Generator[None, None, None]:
-    """
-    The garbage collector pauses in all threads.
-
-    Don't wait for the database or call application code inside the block.
-    """
+    """Pause garbage collection in all threads, so don't run database or user code inside."""
     if row_count < GC_PAUSE_MIN_ROWS or not _GC_PAUSE.acquire(blocking=False):
         yield
         return

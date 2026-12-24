@@ -398,7 +398,7 @@ def test_callable_values_from_a_before_insert_hook_run_per_row(bdb: t.Any) -> No
         rows = BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         bdb.bulk_thing._before_insert.pop()
-    assert sorted(r.i for r in rows) == [0, 1]  # each row's callable counts the rows already inserted
+    assert sorted(r.i for r in rows) == [0, 1]
 
 
 def test_autocommit_switched_on_by_a_before_insert_hook(dal_sqlite: TypeDAL) -> None:

@@ -12,11 +12,10 @@ from .cases import CASES, Case, Ctx
 
 PROFILES: dict[str, dict[str, t.Any]] = {
     "full": {"sizes": [1, 10, 100, 1_000, 10_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # adds a 100,000-row case to `full` and needs several GB of free memory
+    # Needs several GB of free memory.
     "large": {"sizes": [1, 10, 100, 1_000, 10_000, 100_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # Use this profile for quick runs during development. Avoid using its timings to support performance claims.
+    # Fast development profile, too noisy for performance claims.
     "quick": {"sizes": [100, 10_000], "min_reps": 3, "max_reps": 10, "budget_s": 0.3},
-    # checks correctness with one run per benchmark configuration
     "check": {"sizes": [1, 10, 1_000], "min_reps": 1, "max_reps": 1, "budget_s": 0.0, "warmup": 0},
 }
 SLOW_CELL_S = 1.0

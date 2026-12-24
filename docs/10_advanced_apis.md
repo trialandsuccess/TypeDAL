@@ -232,13 +232,12 @@ Configuration details for `typescript.generate` (including `typescript_output`) 
 
 TypeDAL makes common queries faster than plain PyDAL without any setup.
 
-- On PostgreSQL and SQLite 3.35 or later, `bulk_insert()` inserts rows in batches of up to 500. If any row fails,
-  TypeDAL inserts none of the rows in that batch.
-- `first()` and `chunk()` skip the count of all matching rows and omit `metadata["pagination"]`.
-  `paginate()` includes it.
-- You can still register your own PyDAL adapter, dialect, parser or representer, or use your own `Row`, `Rows` or
-  `Set` class. TypeDAL then uses PyDAL's slower code. TypeDAL may bypass methods on PyDAL's classes, so it doesn't
-  support replacing them at runtime (monkeypatching).
+- On PostgreSQL and SQLite 3.35+, `bulk_insert()` inserts rows in batches of up to 500. If one row in a batch fails,
+  none of the rows in that batch are inserted.
+- `first()` and `chunk()` skip the total row count, so they don't set `metadata["pagination"]`. Use `paginate()` when
+  you need pagination metadata.
+- Custom PyDAL subclasses fall back to PyDAL's normal path. Monkeypatching methods on PyDAL's built-in classes isn't
+  supported.
 
 ---
 
