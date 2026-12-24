@@ -1,5 +1,3 @@
-"""Tests for fixes that existing code can notice."""
-
 import asyncio
 import contextlib
 import contextvars
@@ -52,24 +50,19 @@ def ids(rows: t.Any) -> list[int]:
     return sorted(row.id for row in rows)
 
 
-# --- where() ---
-
-
 def test_where_lambda_results(docs: None) -> None:
     everything = [1, 2, 3, 4]
     assert ids(BreakDoc.where(lambda doc: None).collect()) == everything
     assert ids(BreakDoc.where(lambda doc: True).collect()) == everything
     assert ids(BreakDoc.where(lambda doc: False).collect()) == []
     assert BreakDoc.where(owner=1).where(lambda doc: False and doc.owner == 1).count() == 0
-    # the arguments of one where() are alternatives
+    # a single `where()` call combines its arguments with OR
     assert ids(BreakDoc.where(lambda doc: False, lambda doc: doc.owner == 1).collect()) == [1, 4]
     assert ids(BreakDoc.where(lambda doc: None, lambda doc: doc.owner == 1).collect()) == [1, 4]
-    # also applies to a callable that takes a joined table and runs later
     joined = BreakDoc.join("notes")
     assert joined.where(lambda doc, notes: False).count() == 0
     assert ids(joined.where(lambda doc, notes: notes.text == "draft").collect()) == [1]
 
-    # a False condition also prevents writes
     assert BreakDoc.where(lambda doc: False).delete() == BreakDoc.where(lambda doc: False).update(owner=3) == []
     assert BreakDoc.count() == 4
 
@@ -96,7 +89,7 @@ def test_raw_conditions_are_kept_together(docs: None) -> None:
         assert builder.count() == 1
     assert ids(db((BreakDoc.owner == 1) & raw).select(BreakDoc.ALL)) == [1]
     assert ids(BreakDoc.where(raw).collect()) == [1, 2, 3]
-    # | combines expressions with a comma for ORDER BY
+    # `|` joins expressions with a comma for `ORDER BY`
     assert ids(BreakDoc.where(raw, BreakDoc.owner == 1).collect()) == [1, 2, 3, 4]
     assert ids(BreakDoc.where(lambda doc: raw, {"owner": 1}).collect()) == [1, 2, 3, 4]
 
@@ -111,9 +104,6 @@ def test_raw_join_conditions_are_kept_together(docs: None, method: t.Any) -> Non
     builder = BreakDoc.join("notes", method=method, condition_and=lambda doc, note: raw)
     notes = {row.id: len(row.notes) for row in builder.collect()}
     assert notes == ({1: 4, 2: 0, 3: 0, 4: 0} if method == "left" else {1: 4})
-
-
-# --- limited writes ---
 
 
 def test_writes_respect_the_limit(docs: None) -> None:
@@ -135,7 +125,7 @@ def test_limited_writes_follow_the_joins(docs: None) -> None:
     note = BreakDoc._db.break_note
     note.insert(doc=3, text="z")
     BreakDoc._db.commit()
-    # only documents 1 and 3 have notes, and document 3 has the last note
+    # only documents 1 and 3 have notes, and document 3's note sorts last by text
     for builder, expected in (
         (BreakDoc.join("notes", method="inner").select(limitby=(0, 1), orderby=~BreakDoc.id), [3]),
         (BreakDoc.join("notes").select(limitby=(0, 2), orderby=~BreakDoc.id), [3, 4]),
@@ -154,9 +144,6 @@ def test_writes_refuse_grouped_builders(docs: None) -> None:
         with pytest.raises(ValueError, match="can't be combined with groupby and having"):
             write()
     assert BreakDoc.count() == 4
-
-
-# --- a column called key ---
 
 
 def test_a_column_called_key(dal_sqlite: TypeDAL) -> None:
@@ -179,7 +166,6 @@ def test_a_column_called_key(dal_sqlite: TypeDAL) -> None:
     assert KeySetting(key="twice", _orderby=~KeySetting.id).value == "y"
     KeySetting.where(key="twice").delete()
 
-    # without a key column, key still refers to the id
     @dal_sqlite.define()
     class NoKey(TypedTable):
         name: str
@@ -199,9 +185,6 @@ def test_a_column_called_key(dal_sqlite: TypeDAL) -> None:
         ("1", "d"),
         ("new", "n"),
     ]
-
-
-# --- several databases ---
 
 
 class SharedView(TypedTable):
@@ -226,8 +209,6 @@ class One:
 
 
 class Two:
-    """A model with the same table name, for another database."""
-
     class DbItem(TypedTable):
         n: int
 
@@ -239,7 +220,7 @@ def add_item(db: TypeDAL, model: type[t.Any], n: int, **options: t.Any) -> None:
 
 
 def stored(db: TypeDAL) -> list[int]:
-    db.rollback()  # discard uncommitted changes before reading
+    db.rollback()
     return [n for (n,) in db.executesql("SELECT n FROM db_item")]
 
 
@@ -257,7 +238,6 @@ def test_defining_a_model_again_leaves_the_first_database_alone(two_dbs: tuple[T
     asyncio.run(row.update_record_async(n=4))
     assert stored(first) == [4, 2] and stored(second) == []
 
-    # labels are still shared with the table
     item._singular = "Label"
     assert second.db_item._singular == "Label" and first.db_item._singular == "Thing"
 
@@ -282,7 +262,6 @@ def test_a_collect_into_target_follows_its_database(two_dbs: tuple[TypeDAL, Type
     assert asyncio.run(from_one.delete_record_async()) == 1
     assert stored(first) == [] and stored(second) == [20]
 
-    # each model keeps its own table, and collect_into() rejects targets from another database
     assert one._db is first and two._db is second
     with pytest.raises(ValueError, match="of another database"):
         one.collect_into(two)
@@ -297,7 +276,6 @@ def test_a_collect_into_target_does_not_share_permissions(two_dbs: tuple[TypeDAL
     row = one.where(id=1).collect_into(SharedView).first()
     two.where(id=1).collect_into(SharedView)
     assert row.update_record(n=3).n == 3
-    # each model's table has that model's permissions
     assert one._table._permissions["update"] and not two._table._permissions["update"]
 
 
@@ -308,7 +286,7 @@ def test_a_collect_into_target_can_be_a_model_of_the_same_table(two_dbs: tuple[T
     db.define(new, redefine=True, migrate=False)
 
     assert isinstance(old.where(id=1).collect_into(new).first(), new)
-    assert new._table is db.db_item  # the target model keeps its original table binding
+    assert new._table is db.db_item
 
 
 class ItemParent(TypedTable):
@@ -383,8 +361,6 @@ def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
     SharedView.unbind()
 
 
-# --- async ---
-
 current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user", default="nobody")
 
 
@@ -422,7 +398,6 @@ def test_worker_threads_see_context_variables(events: t.Any) -> None:
         events._common_filter = lambda _: events.who == current_user.get()
         assert [row.tag for row in await events.orderby(events.id).collect_async()] == ["flat", "session"]
 
-        # context variable changes on the worker neither reach the caller nor persist between calls
         await db.run_sync(lambda: current_user.set("worker"))
         assert current_user.get() == await db.run_sync(current_user.get) == "alice"
 
@@ -444,7 +419,6 @@ def test_entering_a_session_again_joins_it(events: t.Any) -> None:
             await save(session, "inner")
             await save(session, "again")
         assert len(db._async_workers._idle) == 1
-        # use the session inside another session first, then on its own
         async with db.session():
             await save(session, "nested")
         await save(session, "alone")
@@ -477,7 +451,6 @@ def test_a_joined_session_uses_the_outer_one(events: t.Any) -> None:
     async def inner_and_outer(session: t.Any) -> None:
         async with session as joined:
             assert joined is not session
-            # on a worker thread there is no session to join
             assert await db.run_sync(lambda: current_session(db)) is None
 
     asyncio.run(asyncio.wait_for(main(), 20))
@@ -552,7 +525,7 @@ def test_a_session_in_use_cannot_join_another_tasks_session(events: t.Any, joine
         async with db.session() if joined else contextlib.nullcontext(), shared:
             await asyncio.create_task(enter(shared))
             await shared.run_sync(events.insert, tag="kept")
-            async with shared:  # its own task can still enter it again
+            async with shared:
                 await shared.run_sync(events.insert, tag="nested")
             await shared.commit()
         assert len(db._async_workers._idle) == db._async_workers._created
@@ -561,8 +534,6 @@ def test_a_session_in_use_cannot_join_another_tasks_session(events: t.Any, joine
     db.rollback()
     assert [row.tag for row in events.orderby(events.id)] == ["kept", "nested"]
 
-
-# --- migrations ---
 
 MIGRATION = """
 from edwh_migrate import migration
@@ -603,7 +574,7 @@ def test_migrations_use_the_config(tmp_path: Path, variable: str, args: list[str
     }
     env |= {variable: "sqlite://environment.db", "PYTHONPATH": str(Path(__file__).parent.parent)}
 
-    # run the command in a separate process because edwh-migrate keeps its config and migrations
+    # run the command in a fresh process because edwh-migrate keeps its config and migrations
     command = [sys.executable, "-c", "from src.typedal.cli import app; app()", *args]
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
 
@@ -619,8 +590,8 @@ def test_the_environment_matches_the_migrate_config(monkeypatch: pytest.MonkeyPa
     config = MigrateConfig.load({"migrate_uri": "sqlite://app.db", "create_flag_location": False, "redis_host": None})
     monkeypatch.setenv("db_uri", "sqlite://environment.db")
     monkeypatch.setenv("CREATE_FLAG_LOCATION", "1")
-    monkeypatch.setenv("REDIS_HOST", "redis")  # typedal has no value for REDIS_HOST
-    monkeypatch.setenv("MIGRATION_ORDERING_MODE", "intertwined")  # typedal has no setting for MIGRATION_ORDERING_MODE
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("MIGRATION_ORDERING_MODE", "intertwined")
 
     with _as_environment(config):
         assert os.environ["DB_URI"] == os.environ["MIGRATE_URI"] == "sqlite://app.db"

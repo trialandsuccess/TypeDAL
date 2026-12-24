@@ -178,7 +178,6 @@ def test_async_workers_from_env(at_temp_dir, monkeypatch):
 
 
 def test_async_read_workers_is_off_unless_configured(at_temp_dir, monkeypatch):
-    """Read-only workers are opt-in. The option defaults to 0 and works like any other configuration option."""
     assert load_config(_use_pyproject=False).async_read_workers == 0
 
     Path("pyproject.toml").write_text(
@@ -215,7 +214,6 @@ def test_async_workers_kwarg_wins_from_the_config(at_temp_dir):
 
 @pytest.fixture
 def clean_env(at_temp_dir, monkeypatch):
-    """Clears TypeDAL settings from the environment, including any set by another test."""
     for name in list(os.environ):
         if name.lower().removeprefix("typedal_") in TypeDALConfig.__annotations__:
             monkeypatch.delenv(name)
@@ -252,7 +250,7 @@ def test_configuration_errors_do_not_show_the_environment(clean_env, toml, env):
 
     assert "unrelated-value" not in "".join(traceback.format_exception(caught.value))
     error: BaseException | None = caught.value
-    while error:  # chained exceptions included
+    while error:
         assert "unrelated-value" not in f"{error!r} {error} {error.args} {vars(error)}"
         error = error.__cause__ or error.__context__
 
@@ -262,11 +260,10 @@ def test_dollar_signs_in_environment_values_are_kept(clean_env):
     clean_env.setenv("TYPEDAL_DATABASE", uri)
     config = load_config()
     assert config.database == uri
-    MigrateConfig.clear()  # it is a singleton
+    MigrateConfig.clear()  # reset the shared `MigrateConfig` instance before converting
     assert config.to_migrate().migrate_uri == uri
     MigrateConfig.clear()
 
-    # pyproject.toml can still use variables, and their values are expanded only once
     clean_env.delenv("TYPEDAL_DATABASE")
     clean_env.setenv("DB_PASSWORD", "pa$word")
     Path("pyproject.toml").write_text(

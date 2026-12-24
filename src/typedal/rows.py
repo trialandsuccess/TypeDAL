@@ -461,7 +461,7 @@ class TypedRows(t.Collection[T_MetaInstance], Rows):
             return cls(rows, model, records=records, metadata=metadata)
 
         records = {}
-        for row in rows:  # keep the comprehension's order: get the id, build the instance, then call init
+        for row in rows:
             idx = cls._get_id(row, model)
             instance = t.cast(T_MetaInstance, target_model(row))
             if init:

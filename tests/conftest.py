@@ -73,18 +73,16 @@ def dal_sql(request: pytest.FixtureRequest) -> TypeDAL:
 
 
 class Statement(str):
-    """An SQL statement and the name of the thread that sent it."""
-
     thread: str
 
 
 @pytest.fixture
 def statements(monkeypatch: pytest.MonkeyPatch) -> list[Statement]:
     """
-    Every SQL statement that is sent from here on, by any database.
+    Record every SQL statement sent by any database after this fixture starts.
 
-    This patches a handler that TypeDAL always has. Adding another execution handler would turn off batching, because
-    TypeDAL then inserts row by row, to show that handler every row.
+    Patch TypeDAL's existing handler to keep batching enabled. With an extra handler, TypeDAL inserts one row at a time
+    so that handler sees each insert.
     """
     sent: list[Statement] = []
     before_execute = TimingHandler.before_execute

@@ -1,7 +1,3 @@
-"""
-Pin the behaviour of delete() and bulk_insert() before performance steps 2 and 3 change how they use the database.
-"""
-
 import datetime as dt
 import itertools
 import sqlite3
@@ -77,9 +73,6 @@ def names(db: TypeDAL) -> list[str]:
     return sorted(r.name for r in db(db.write_item).select(db.write_item.name))
 
 
-# delete
-
-
 def test_delete_returns_the_deleted_ids(wdb: TypeDAL) -> None:
     ids = WriteItem.where(WriteItem.name.belongs(["i1", "i3", "i8"])).delete()
 
@@ -146,7 +139,7 @@ def test_delete_sql_and_rows_delete(wdb: TypeDAL) -> None:
 
 
 def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any, statements: list[str]) -> None:
-    WriteItem.where(WriteItem.id > 0).cache().collect()  # a cache entry that depends on every row
+    WriteItem.where(WriteItem.id > 0).cache().collect()
     statements.clear()
     WriteItem.where(name="i1").delete()
     builder = list(statements)
@@ -157,10 +150,10 @@ def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any, statement
     raw = list(statements)
 
     def id_selects(sent: list[str]) -> int:
-        # count TypeDAL's own select("id"). SQLite's delete adds a `SELECT "write_item"."id"` of its own.
+        # Count TypeDAL's `select("id")` calls. SQLite's delete adds a `SELECT "write_item"."id"` of its own.
         return sum(s.startswith('SELECT id FROM "write_item" ') for s in sent)
 
-    # QueryBuilder.delete selects the ids, and the cache hook (_remove_cache) selects them on both delete paths:
+    # `_remove_cache` selects IDs on both delete paths, and `QueryBuilder.delete` selects them once more
     assert id_selects(builder) == 2
     assert id_selects(raw) == 1
     assert any(s.startswith('DELETE FROM "write_item"') for s in builder)
@@ -176,15 +169,12 @@ def test_delete_record(wdb: TypeDAL) -> None:
     assert names(wdb) == ["i0", "i1", "i2", "i3", "i5", "i6", "i7", "i8", "i9"]
 
 
-# bulk_insert
-
-
 def test_bulk_insert_returns_the_new_instances(wdb: TypeDAL) -> None:
     rows = WriteItem.bulk_insert([{"name": "a"}, {"name": "b", "qty": 1, "tag": 1}, {"name": "c", "touched": "x"}])
 
     got = sorted((r.id, r.name, r.qty, r.upper, r.touched, r.created, r.tag) for r in rows)
     assert got == [
-        # PyDAL uses `update=` as the insert default when a field has no `default`:
+        # PyDAL uses `update=` as the insert default when a field has no `default`
         (11, "a", 5, "A", "updated", dt.datetime(2020, 1, 1), None),
         (12, "b", 1, "B", "updated", dt.datetime(2020, 1, 1), 1),
         (13, "c", 5, "C", "x", dt.datetime(2020, 1, 1), None),
@@ -215,7 +205,6 @@ def test_bulk_insert_runs_hooks_per_row(wdb: TypeDAL) -> None:
 
     WriteItem.bulk_insert([{"name": "a"}, {"name": "b"}])
 
-    # run all before hooks first, then run each after hook for all rows in order:
     assert log == [
         ("before", "a", "A"),
         ("before", "b", "B"),
@@ -235,7 +224,7 @@ def test_bulk_insert_before_hook_cancels_the_whole_batch(wdb: TypeDAL) -> None:
     try:
         rows = WriteItem.bulk_insert([{"name": "a"}, {"name": "b"}, {"name": "c"}])
     finally:
-        assert len(names(wdb)) == 10  # no rows are written, even if bulk_insert raises
+        assert len(names(wdb)) == 10
 
     assert len(rows) == 0
 
@@ -278,21 +267,20 @@ def test_bulk_insert_failure_under_autocommit(wdb: TypeDAL) -> None:
     finally:
         connection.autocommit = False
 
-    # rows after the failing row are never written. Row-by-row inserts keep "a", while a failing batch drops it
-    # (accepted):
+    # Rows after the failing one are never written. Inserting row by row keeps "a", while a failing batch drops it.
     new = set(names(wdb)) - {f"i{i}" for i in range(10)}
     assert new in ({"a"}, set())
 
 
 def test_bulk_insert_on_a_keyed_model_writes_the_rows(wdb: TypeDAL) -> None:
     wdb.define(WriteKeyed, primarykey=["k"])
-    with pytest.raises(TypeError):  # pre-existing: selecting the inserted ids fails
+    with pytest.raises(TypeError):  # the rows are written, but selecting them by ID fails
         WriteKeyed.bulk_insert([{"k": "a", "id": 1, "v": 1}, {"k": "b", "id": 2}])
     assert sorted((r.k, r.v) for r in wdb(wdb.write_keyed).select()) == [("a", 1), ("b", None)]
 
 
 def test_bulk_insert_failure_leaves_the_transaction_to_the_caller(wdb: TypeDAL) -> None:
-    WriteTag.insert(name="uncommitted")  # an earlier write in the same transaction
+    WriteTag.insert(name="uncommitted")
     with pytest.raises((sqlite3.IntegrityError, psycopg2.errors.NotNullViolation)) as exc:
         WriteItem.bulk_insert([{"name": "a"}, {"name": None}])
     if is_postgres(wdb):
@@ -300,7 +288,6 @@ def test_bulk_insert_failure_leaves_the_transaction_to_the_caller(wdb: TypeDAL) 
     else:
         assert "write_item.name" in str(exc.value)
 
-    # bulk_insert neither committed nor rolled back the caller's transaction:
     if is_postgres(wdb):
         status = wdb._adapter.connection.get_transaction_status()
         assert status == psycopg2.extensions.TRANSACTION_STATUS_INERROR
@@ -364,7 +351,6 @@ def test_bulk_insert_reaches_statement_level_triggers(wdb: TypeDAL) -> None:
     )
     try:
         WriteItem.bulk_insert([{"name": f"s{i}"} for i in range(3)])
-        # every row reaches the trigger. The statement count can vary (accepted for step 3):
         assert wdb.executesql("SELECT sum(n) FROM write_item_log;")[0][0] == 3
     finally:
         wdb.rollback()

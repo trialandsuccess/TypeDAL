@@ -274,14 +274,13 @@ _DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
 
 
 class _PydanticFields(t.NamedTuple):
-    """The fields a model can dump, without `readable`, which can change at any time."""
+    """Store fields for serialization and check `readable` each time because it can change."""
 
-    fields: dict[str, tuple[t.Any, t.Any]]  # name -> (type, attribute on the model)
+    fields: dict[str, tuple[t.Any, t.Any]]  # maps each field name to its type and model attribute
     relationship_names: frozenset[str]
-    checked: set[str]  # fields whose type is known to work with pydantic
+    checked: set[str]  # fields whose types have passed the Pydantic compatibility check
 
     def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
-        """Yield the name and type of each currently readable field."""
         for field_name, (field_type, _) in self.fields.items():
             if not model._is_readable(field_name):
                 continue
@@ -291,14 +290,12 @@ class _PydanticFields(t.NamedTuple):
             yield field_name, field_type
 
 
-# for each model, cache the database's model version and a mapping of options to fields
 _PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
     weakref.WeakKeyDictionary()
 )
 
 
 def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
-    """Return the equivalent of `rows.as_dict()` with each record converted by `_readable_dict`."""
     if isinstance(rows, TypedRows):
         records = {idx: _readable_dict(record) for idx, record in rows.records.items()}
         return {**rows.as_dict(), "data": records} if isinstance(rows, PaginatedRows) else records
@@ -309,7 +306,6 @@ def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:
 
 
 def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict[str, t.Any]:
-    """Return `record.as_dict()` with `readable=False` fields removed from the record and any nested records."""
     data = record.as_dict()
     for name in getattr(record, "_with", ()) if isinstance(record, TypedTable) else list(data):
         value = record.get(name)
@@ -322,7 +318,7 @@ def _readable_dict(record: TypedTable | Row, table: Table | None = None) -> dict
         return {name: value for name, value in data.items() if type(record)._is_readable(name)}
 
     if isinstance(operator := record.get("update_record"), RecordOperator):
-        # a selected row stores its table name (an alias is gone after a commit)
+        # use the table name stored on the row because a commit removes the alias
         table = getattr(operator.db, operator.tablename, table)
     hidden = {field.name for field in table if not field.readable} if table is not None else set()
     return {name: value for name, value in data.items() if name not in hidden}
@@ -432,7 +428,7 @@ class PydanticMixin(Mixin):
         version = db._builder.models_version if db is not None else None
         cached_version, by_options = _PYDANTIC_FIELDS_CACHE.get(cls, (None, None))
         if by_options is None or cached_version is not version:
-            # type resolution depends on the database and the models defined on it
+            # resolve field types again when the database or its model definitions change
             by_options = {}
             _PYDANTIC_FIELDS_CACHE[cls] = version, by_options
 

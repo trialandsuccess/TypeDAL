@@ -1,5 +1,3 @@
-"""Opt-in read workers use autocommit connections for plain SELECTs only. The database enforces read-only access."""
-
 import asyncio
 import threading
 import time
@@ -69,9 +67,6 @@ def on_workers(statements: list[t.Any]) -> bool:
     )
 
 
-# --- off unless asked for, and only where it can work ----------------------------------------------------------------
-
-
 def test_read_workers_are_off_by_default(dal_psql_uri: str, tmp_path: Path) -> None:
     db = make_db(dal_psql_uri, tmp_path, enable_typedal_caching=False)
     try:
@@ -88,9 +83,6 @@ def test_read_workers_are_ignored_on_sqlite(tmp_path: Path) -> None:
         assert db._async_readers is None
     finally:
         db.close()
-
-
-# --- what runs where ------------------------------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -121,7 +113,6 @@ async def test_writes_and_everything_else_run_on_ordinary_workers(rdb: t.Any, st
     assert on_workers(statements)
 
     statements.clear()
-    # the delete commits before the read worker checks for the row
     assert await ReadOwner.where(id=created.id).count_async() == 0
     assert on_readers(statements)
 
@@ -185,9 +176,6 @@ async def test_a_cached_collect_goes_the_ordinary_way(dal_psql_uri: str, tmp_pat
         drop_all(db)
 
 
-# --- integrity --------------------------------------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_a_read_worker_leaves_no_transaction_open(rdb: t.Any, dal_psql_uri: str) -> None:
     await ReadOwner.where(ReadOwner.id > 0).collect_async()
@@ -235,16 +223,15 @@ async def test_a_refused_statement_is_run_again_the_ordinary_way(rdb: t.Any, sta
     rdb.commit()
     statements.clear()
     try:
-        # this SELECT writes via nextval, which a read-only session rejects
+        # the read-only session rejects this SELECT because `nextval` advances the sequence
         builder = ReadOwner.where(rdb.sql_expression("nextval('read_counter') > 0", output_type="boolean"))
         rows = await builder.collect_async()
         assert len(rows) == 3
 
         selects = [sql for sql in statements if "nextval" in sql]
-        # the read worker rejects the statement, then a regular worker runs it
         assert [sql.thread.startswith(READER) for sql in selects] == [True, False]
         assert selects[0] == selects[1]
-        # the rejected statement changed nothing. The successful statement advanced the sequence once per row.
+        # the retry alone advances the sequence once per row
         assert await rdb.executesql_async("select last_value from read_counter") == [(3,)]
     finally:
         rdb.executesql("drop sequence read_counter")
@@ -256,13 +243,11 @@ async def test_other_errors_are_raised_without_a_second_attempt(rdb: t.Any, stat
     builder = ReadOwner.where(rdb.sql_expression("1 / (read_owner.id - read_owner.id) > 0", output_type="boolean"))
     with pytest.raises(psycopg2.Error) as failed:
         await builder.collect_async()
-    assert failed.value.pgcode == "22012"  # division_by_zero
-    # besides statements that set up a new connection
+    assert failed.value.pgcode == "22012"  # division by zero
     assert len([sql for sql in statements if "read_owner" in sql]) == 1
     assert on_readers(statements)
 
     statements.clear()
-    # the read worker still handles queries after the error
     assert await ReadOwner.where(ReadOwner.id > 0).count_async() == 3
     assert on_readers(statements)
 
@@ -289,7 +274,7 @@ async def test_closing_gives_pydal_back_an_ordinary_connection(dal_psql_uri: str
         await db.close_async()
 
         recycled = [c for c in ConnectionPool.POOLS.get(db._adapter.uri, []) if c.get_backend_pid() == pid]
-        assert len(recycled) == 1  # pydal pooled the connection as it does for other workers
+        assert len(recycled) == 1
         connection = recycled[0]
         assert connection.autocommit is False and connection.readonly is None
         cursor = connection.cursor()
@@ -307,7 +292,7 @@ async def test_closing_gives_pydal_back_an_ordinary_connection(dal_psql_uri: str
 def test_make_read_only_and_back(dal_psql_uri: str) -> None:
     connection = psycopg2.connect(dal_psql_uri.replace("postgres://", "postgresql://"))
     try:
-        make_read_write(connection)  # nothing to undo on a fresh connection
+        make_read_write(connection)
         assert connection.autocommit is False and connection.readonly is None
 
         make_read_only(connection)
@@ -331,7 +316,7 @@ def test_make_read_only_preserves_initial_session_settings(dal_psql_uri: str) ->
         cursor = connection.cursor()
         cursor.execute("SET TimeZone TO 'UTC'")
         cursor.execute("SET application_name TO 'typedal_reader_test'")
-        # Simulates pydal's after_connection_hook leaving an implicit transaction open
+        # the SET statements leave an implicit transaction open, as PyDAL's `after_connection_hook` can
         make_read_only(connection)
         cursor.execute("SHOW application_name")
         assert cursor.fetchone() == ("typedal_reader_test",)
@@ -380,7 +365,7 @@ def test_pool_shutdown_closes_in_flight_workers_on_release(dal_psql_uri: str, tm
         fut = pool.submit(slow_job)
         assert started.wait(timeout=5)
         pool.shutdown()
-        assert pool._created == 1  # shutdown lets the running job finish
+        assert pool._created == 1
 
         proceed.set()
         assert fut.result(timeout=5) == "ok"
@@ -390,7 +375,6 @@ def test_pool_shutdown_closes_in_flight_workers_on_release(dal_psql_uri: str, tm
         assert pool._idle == []
         assert pool._created == 0
 
-        # the pool still accepts jobs and creates a new worker for this one
         assert pool.submit(lambda: "again").result(timeout=5) == "again"
     finally:
         db.close()
@@ -407,7 +391,6 @@ async def test_read_workers_recover_from_a_dropped_connection(rdb: t.Any) -> Non
 
     with pytest.raises(psycopg2.Error):
         await ReadOwner.count_async()
-    # the pool discards the disconnected worker, so later reads succeed
     assert [await ReadOwner.count_async() for _ in range(4)] == [3] * 4
     assert await reader_pid() != pid
 
@@ -437,7 +420,6 @@ def test_a_read_worker_that_never_connected_shuts_down(dal_psql_uri: str, tmp_pa
 
 @pytest.mark.parametrize("kind", ["virtual", "method", "old style"])
 def test_only_reads_skips_tables_with_virtual_fields(dal_psql_uri: str, tmp_path: Path, kind: str) -> None:
-    """Virtual fields run application code during a select. Retrying a rejected statement would run that code twice."""
     db = make_db(dal_psql_uri, tmp_path, async_read_workers=1, enable_typedal_caching=False)
     try:
         db.define(ReadOwner)

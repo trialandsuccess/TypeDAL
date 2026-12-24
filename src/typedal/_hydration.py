@@ -1,5 +1,3 @@
-"""Internal fast-path helpers for hydrating stock TypedTable instances and joined relationships."""
-
 from __future__ import annotations
 
 import typing as t
@@ -33,15 +31,13 @@ def build_stock_instance[T_Table: _TypedTable](
     storage: dict[str, t.Any],
     hidden: tuple[str, ...] = (),
 ) -> T_Table:
-    """Construct a stock TypedTable instance from a plain Row dict. `hidden` is the result of back_reference_names."""
     instance = t.cast(TypedTable, _OBJECT_NEW(model_cls))
     own = instance.__dict__
     own["_row"] = inner_row
     own.update(storage)
     if hidden:
         drop_back_references(own, hidden)
-    # inline store_instance_methods because it runs once per row and the call alone accounts for a tenth of hydration
-    # time
+    # a copy of `store_instance_methods`, because calling it for every row is slow. Change both together.
     own["as_dict"] = instance._as_dict
     own["__json__"] = own["as_json"] = instance._as_json
     own["as_xml"] = instance._as_xml
@@ -52,7 +48,7 @@ def build_stock_instance[T_Table: _TypedTable](
 
 
 def unwrap_plain_row(raw_row: object) -> tuple[Row, dict[str, t.Any], int] | None:
-    """Return `(inner_row, storage, id)` when `raw_row` is a plain single-table Row, else `None`."""
+    """Return `(inner_row, storage, id)` for a plain single-table row. Otherwise, return `None`."""
     if type(raw_row) is not Row:
         return None
     raw_dict = raw_row.__dict__
@@ -73,7 +69,6 @@ def hydrate_plain_rows(
     model: type[T_MetaInstance],
     get_id: t.Callable[[Row, type[T_MetaInstance]], int],
 ) -> dict[int, T_MetaInstance]:
-    """Hydrate a compact stock `Rows` object into `{id: instance}`."""
     target_model._ensure_table_defined()
     raw_records = rows.records
     records: dict[int, T_MetaInstance] = {}
@@ -95,18 +90,15 @@ def hydrate_plain_rows(
 
 @dataclass(slots=True)
 class _RelationPlan:
-    """Store the plan and track instances seen for one relationship, possibly nested, during a joined collect()."""
-
     column: str
     alias_key: str
     fallback_name: str
-    model: type[_TypedTable] | None  # None means a plain pydal table whose Rows are used as they are
+    model: type[_TypedTable] | None  # None for a plain PyDAL table
     is_stock: bool
-    hidden: tuple[str, ...]  # see back_reference_names
+    hidden: tuple[str, ...]
     multiple: bool
     nested: tuple[_RelationPlan, ...]
-    # Use id(parent record) as the key for each {relation id: instance} mapping. The same row (e.g. an author) gets a
-    # separate instance for each parent object that references it.
+    # give each parent object its own instance of a related row, even when several parents reference the same row
     seen_by_parent: dict[int, dict[t.Any, _TypedTable | Row]]
 
 
@@ -121,7 +113,7 @@ def _compile_relation_plan(
         model = t.cast(type[_TypedTable], relation_table) if looks_like(relation_table, TypedTable) else None
         is_stock = model is not None and stock_hydration(model)
         if model is not None and is_stock:
-            model._ensure_table_defined()  # build_stock_instance doesn't check
+            model._ensure_table_defined()
         nodes.append(
             _RelationPlan(
                 column=column,
@@ -155,7 +147,7 @@ def _set_value(record: _TypedTable | Row, is_stock: bool, name: str, value: t.An
     """
     Set the value as `attach_joined(record, name, value)` does.
 
-    Use a faster path for a stock instance when `name` isn't a reference column.
+    For a stock instance, assign directly when the underlying row has no column named `name`.
     """
     if is_stock and name not in record.__dict__["_row"].__dict__:
         record.__dict__[name] = value
@@ -169,12 +161,11 @@ def _attach_relations(
     parent_is_stock: bool,
     nodes: tuple[_RelationPlan, ...],
 ) -> None:
-    """Attach the related records found in one joined row (`{joined table: its columns}`) to `parent`."""
     for node in nodes:
         alias = node.alias_key
         relation_data = source[alias] if alias in source else source.get(node.fallback_name)
         if not relation_data or (relation_id := relation_data.id) is None:
-            continue  # the left join found no matching row
+            continue
 
         seen = node.seen_by_parent[id(parent)]
         instance = seen.get(relation_id)
@@ -186,12 +177,11 @@ def _attach_relations(
             seen[relation_id] = instance
 
         if node.nested:
-            # check nested relationships even for an existing instance because this row may contain new related data
-            # (e.g. a second article)
+            # check nested relationships even when the instance already exists because this row may add a related record
             if is_new:
-                # access __dict__ directly because setattr or getattr would trigger the relationship descriptors
+                # use `__dict__` to avoid triggering relationship descriptors through `setattr` or `getattr`
                 own = instance.__dict__
-                own["_nested"] = [child.column for child in node.nested]  # for __getstate__
+                own["_nested"] = [child.column for child in node.nested]
                 for child in node.nested:
                     own.setdefault(child.column, [] if child.multiple else None)
             _attach_relations(source, instance, node.is_stock, node.nested)
@@ -211,7 +201,6 @@ def collect_joined_records[T_Table: _TypedTable](
     join_alias: t.Callable[[str, Relationship[t.Any]], str],
     init: t.Callable[[_TypedTable, Row], None] | None = None,
 ) -> tuple[dict[int, T_Table], dict[int, list[Row]]]:
-    """Hydrate joined rows into `(records, raw_per_id)`, both keyed by the main table's row id."""
     records: dict[int, T_Table] = {}
     raw_per_id: dict[int, list[Row]] = defaultdict(list)
 
@@ -222,11 +211,9 @@ def collect_joined_records[T_Table: _TypedTable](
     hidden = back_reference_names(into) if into_stock else ()
     plan = _compile_relation_plan(relationships, db, join_alias)
 
-    # skip the GC pause when the caller provides `init`, which can take any amount of time
+    # leave the garbage collector on when the caller provides `init`, because that callback could run for a long time
     with paused_gc(0 if init else len(rows)):
         for row in rows.records if type(rows) is Rows else rows:
-            # each joined row has the form {joined table: its columns}. Reading a stock pydal Row through its __dict__
-            # is much faster than Row lookups and gives the same results when there is no `_extra`.
             source: dict[str, t.Any] | Row = row
             if type(row) is Row and "_extra" not in row.__dict__:
                 source = row.__dict__

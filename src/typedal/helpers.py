@@ -68,9 +68,8 @@ def _merge_mro(cls: type, contents: t.Callable[[type], t.Mapping[str, t.Any]]) -
     """
     Merge a class's own and inherited contents.
 
-    For duplicate names, use the value from the class closest to `cls` in the MRO.
-
-    Use a ChainMap over the reversed MRO to order names, which determines the column order.
+    For duplicate names, take the value closest to `cls` in the MRO. Keep the name order from the reversed MRO to
+    preserve column order.
     """
     per_class = [contents(c) for c in reversed_mro(cls)]
     nearest: AnyDict = {}
@@ -317,12 +316,15 @@ def match_strings(patterns: list[str] | str, string_list: list[str]) -> list[str
 
 
 def first_column(rows: t.Iterable[t.Sequence[t.Any]], *_: t.Any, **__: t.Any) -> list[t.Any]:
-    """Return the first column's raw values. For `select("id")`, these are exactly the values its Rows hold."""
+    """
+    Return the first column's raw values.
+
+    For `select("id")`, these are exactly the values its Rows hold.
+    """
     return [row[0] for row in rows]
 
 
 def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t.Any]) -> bool:
-    """Check whether `selection.select` runs exactly the same steps as `prepare_select`."""
     set_class, adapter_class = type(selection), type(adapter)
     return (
         set_class.select is PydalSet.select
@@ -331,11 +333,11 @@ def _stock_select(selection: t.Any, adapter: t.Any, attributes: t.Mapping[str, t
         and adapter_class._select is SQLAdapter._select
         and (
             adapter_class.select is SQLAdapter.select
-            # SQLite's select only adds a BEGIN IMMEDIATE for `for_update` before calling SQLAdapter.select
+            # SQLite's `select` calls `SQLAdapter.select` directly unless `for_update` requires `BEGIN IMMEDIATE` first
             or (adapter_class.select is SQLite.select and not attributes.get("for_update"))
         )
         and not attributes.get("cache")
-        # with bound values, the SQL to run has placeholders and the SQL to show has the values
+        # with bound values, the SQL sent to the database has placeholders and the displayed SQL has the values
         and not binds_values(adapter)
     )
 
@@ -344,17 +346,15 @@ def prepare_select(
     selection: t.Any, fields: t.Sequence[t.Any], attributes: t.Mapping[str, t.Any]
 ) -> tuple[str, t.Callable[[], t.Any]]:
     """
-    Return the SQL for `selection.select(*fields, **attributes)` and a function that runs it.
+    Return the SQL for `selection.select(*fields, **attributes)` and a function that runs the select.
 
-    pydal's select builds and executes SQL in one call. Calling `_select` as well builds the SQL twice. For stock
-    selects, this function follows the same steps and builds the SQL once. With a custom select on the Set or adapter,
-    pydal's `cache` option, or SQLite's `for_update`, it still calls `_select` and `select` separately.
+    Build the SQL once when PyDAL uses its standard select path. Call `_select` and `select` separately for custom
+    selects, PyDAL's `cache` option, SQLite's `for_update`, or adapters that bind values.
     """
     adapter = selection.db._adapter
     if not _stock_select(selection, adapter, attributes):
         return selection._select(*fields, **attributes), lambda: selection.select(*fields, **attributes)
 
-    # Set.select:
     tablenames = adapter.tables(
         selection.query,
         attributes.get("join"),
@@ -363,13 +363,16 @@ def prepare_select(
         attributes.get("groupby"),
     )
     expanded = adapter.expand_all(fields, tablenames)
-    # SQLAdapter.select (without `cache`):
     colnames, sql = adapter._select_wcols(selection.query, expanded, **attributes)
     return sql, lambda: adapter._select_aux(sql, expanded, attributes, colnames)
 
 
 def plain_rows(selection: t.Any) -> bool:
-    """Check whether the Set selects with pydal's own code, so `first_column` gives the same values as its Rows."""
+    """
+    Check whether the Set uses PyDAL's standard selection and row parsing.
+
+    With these defaults, `first_column` gives the same values the returned Rows hold.
+    """
     db = selection.db
     adapter = db._adapter
     return (
@@ -659,7 +662,7 @@ _NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
 
 @functools.lru_cache(maxsize=1024)
 def normalize_table_key_name(key: str, pattern: re.Pattern[str] = _NORMALIZE_TABLE_KEY_PATTERN) -> str:
-    """Strip a 5+ digit numeric hash suffix from a single table key name."""
+    """Strip a numeric hash suffix of at least five digits from a table key name."""
     if match := pattern.match(key):
         return match.group(1)
     return key

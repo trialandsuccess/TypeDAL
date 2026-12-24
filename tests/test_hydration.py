@@ -1,5 +1,3 @@
-"""Faster hydration produces the same model instances and TypedRows as before, even for unusual rows and models."""
-
 import typing as t
 from pathlib import Path
 
@@ -26,8 +24,6 @@ class HydMixedIn(TypedTable, LoggingMixin):
 
 
 class Recording:
-    """A data descriptor that receives the value from object.__setattr__ in place of a write to the instance dict."""
-
     def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
 
@@ -56,7 +52,7 @@ class HydOwnTable(TypedTable):
 
     @classmethod
     def _ensure_table_defined(cls) -> t.Any:
-        return HydOther._table  # the constructor honours the model's own _ensure_table_defined
+        return HydOther._table
 
 
 class HydMovesId(TypedTable):
@@ -85,7 +81,6 @@ def hdb(tmp_path: Path) -> t.Iterator[TypeDAL]:
 
 
 def describe(inst: t.Any) -> list[t.Any]:
-    """Return the instance __dict__ with bound methods reduced to their function, since instances never share those."""
     return [(k, getattr(v, "__func__", v), getattr(v, "__self__", inst) is inst) for k, v in inst.__dict__.items()]
 
 
@@ -98,24 +93,23 @@ def test_a_mixin_setattr_after_typedtable_sees_the_methods(hdb: TypeDAL) -> None
 def test_a_data_descriptor_gets_the_method(hdb: TypeDAL) -> None:
     inst = HydDescriptor.first()
     assert "as_xml" not in inst.__dict__
-    # the descriptor stored the value as it would during setattr
     assert inst.__dict__["_recorded_as_xml"] == inst._as_xml
     assert inst.as_dict()["name"] == "x"
 
 
 def test_own_ensure_table_defined(hdb: TypeDAL) -> None:
-    assert HydOwnTable(1).name == "other"  # its own table (hyd_own_table) is empty
+    assert HydOwnTable(1).name == "other"
 
 
 class OwnRow(Row):
-    """Its values are looked up with row[key], since a subclass can change that."""
+    """Use `row[key]` to read values from row subclasses because they can override lookups."""
 
 
 ROWS = [
     {"id": 1, "name": "plain"},
-    {"id": 1, "name": "a", "keys": lambda: ("id",)},  # dict.update calls the row's own keys()
-    {"id": 1, 2: "int key"},  # row[2] looks up "2"
-    {"id": 1, "_extra": {"name": "extra"}, "name": "own"},  # row[key] looks in _extra first
+    {"id": 1, "name": "a", "keys": lambda: ("id",)},
+    {"id": 1, 2: "int key"},
+    {"id": 1, "_extra": {"name": "extra"}, "name": "own"},
 ]
 
 
@@ -134,7 +128,7 @@ def test_rows_hydrate_as_before(hdb: TypeDAL, data: dict[t.Any, t.Any]) -> None:
 def test_a_column_named_like_an_attribute_of_every_object(hdb: TypeDAL) -> None:
     row = Row()
     row.__dict__.update({"id": 1, "__class__": "value"})
-    assert HydPlain(row).__dict__["__class__"] is Row  # what row["__class__"] finds
+    assert HydPlain(row).__dict__["__class__"] is Row
 
 
 def test_from_rows_reads_the_id_first(hdb: TypeDAL) -> None:
@@ -160,7 +154,7 @@ def test_from_rows_checks_init_per_row(hdb: TypeDAL) -> None:
 class RedirectMeta(tables.TableMeta):
     def __getattribute__(self, col: str) -> t.Any:
         if col == "_table" and type.__getattribute__(self, "_table") is not None:
-            return type.__getattribute__(HydOther, "_table")  # a metaclass with its own lookup
+            return type.__getattribute__(HydOther, "_table")
         return super().__getattribute__(col)
 
 
@@ -170,7 +164,7 @@ class HydRedirected(TypedTable, metaclass=RedirectMeta):
 
 def test_a_metaclass_with_its_own_lookup(hdb: TypeDAL) -> None:
     hdb.define(HydRedirected)
-    assert HydRedirected(1).name == "other"  # its own table is empty
+    assert HydRedirected(1).name == "other"
 
 
 class ShiftedRows(TypedRows):  # type: ignore[type-arg]

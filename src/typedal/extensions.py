@@ -90,10 +90,10 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
 
 def install_json_guard(adapter: SQLAdapter) -> None:
     """
-    Escape strings that are compared with a json value.
+    Escape strings when comparing them with JSON values in this adapter's dialect.
 
-    PyDAL's `_binary_cmp` (shared by `==`, `!=`, `<`, `>`, ...) quotes strings without escaping them when comparing
-    against a json column or part of one (`json_key_value`, `json_path_value`). Patch only this dialect.
+    PyDAL's `_binary_cmp` quotes strings without escaping them for operators such as `==`, `!=`, `<`, and `>`. This
+    affects JSON columns and values extracted with `json_key_value` or `json_path_value`.
     """
     dialect = adapter.dialect
     compare = getattr(dialect, "_binary_cmp", None)
@@ -110,9 +110,10 @@ def install_json_guard(adapter: SQLAdapter) -> None:
 
 def install_join_filter_guard(adapter: SQLAdapter) -> None:
     """
-    Apply the common and tenant filters of a joined table regardless of its ON condition.
+    Apply the joined table's common and tenant filters even when its ON condition is raw SQL.
 
-    Convert raw ON conditions (`sql_expression()`) to Query objects because PyDAL applies these filters only to a Query.
+    PyDAL only applies these filters when the ON condition is a Query, so convert raw conditions such as
+    `sql_expression()`.
     """
     dialect = adapter.dialect
     on = dialect.on
@@ -127,11 +128,9 @@ def install_join_filter_guard(adapter: SQLAdapter) -> None:
 
 def install_raw_condition_guard(adapter: BaseAdapter) -> None:
     """
-    Group a raw condition (`sql_expression()`) when combining it with another condition.
+    Group raw conditions such as `sql_expression()` when this dialect combines them with AND.
 
-    Apply this only to this dialect.
-
-    Wrap the raw SQL in parentheses because it can contain OR, as in `(x AND (a OR b))`.
+    Parentheses keep an OR in the raw SQL grouped, as in `(x AND (a OR b))`.
     """
     dialect = adapter.dialect
     if not isinstance(dialect, SQLDialect):  # pragma: no cover - TypeDAL's tests only use SQL databases
@@ -147,7 +146,7 @@ def install_raw_condition_guard(adapter: BaseAdapter) -> None:
 
 
 def install_extensions(adapter: BaseAdapter) -> None:
-    """Install the guards, the upsert and affected-ID update extensions and the row parser on `adapter`."""
+    """Install guards, upsert support, updates that report affected IDs, and row parsing on `adapter`."""
     install_decimal_guard(adapter)
     if isinstance(adapter.dialect, SQLDialect):  # pragma: no branch - TypeDAL's tests only use SQL databases
         install_json_guard(adapter)

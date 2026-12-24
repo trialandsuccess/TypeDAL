@@ -11,7 +11,6 @@ _DICT_METHODS = ("as_dict", "asdict", "_asdict", "_as_dict", "to_dict", "todict"
 
 
 def _default_encode(obj: t.Any) -> t.Any:
-    """Convert objects that json can't encode directly into values it can encode."""
     if type(obj) is set:
         return list(obj)
     for method_name in _DICT_METHODS:
@@ -64,5 +63,5 @@ def encode(something: t.Any, indent: t.Optional[int] = None, **kw: t.Any) -> str
     Encode anything to JSON with some improved defaults.
     """
     if "cls" not in kw and kw.get("default") is None:
-        kw["default"] = _default_encode  # same encoding behaviour as SerializedJson, but json can use its C encoder
+        kw["default"] = _default_encode
     return json.dumps(something, indent=indent, **kw)

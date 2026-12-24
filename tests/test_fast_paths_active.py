@@ -1,9 +1,9 @@
 """
-Canary test for whether every fast path runs on a stock pydal adapter.
+Check that every fast path runs on an unmodified PyDAL adapter.
 
-Each fast path checks for stock pydal code and falls back silently if the check fails. A pydal release that moves or
-renames the code those checks rely on could disable every fast path while the other tests still pass. If this fails
-after a pydal upgrade, keep this test as written and update the checks (see `pydal` in pyproject.toml).
+If PyDAL moves or renames code that a fast path checks for, TypeDAL silently falls back and other tests can still pass.
+If this test fails after a PyDAL upgrade, update the checks and keep this test as written (see `pydal` in
+pyproject.toml).
 """
 
 import typing as t
@@ -37,29 +37,25 @@ def cdb(compat_uri: str, tmp_path: Path) -> t.Iterator[t.Any]:  # noqa: F811
 def test_fast_paths_are_active_on_stock_adapters(
     cdb: t.Any, statements: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # bulk insert sends one statement for all rows
     statements.clear()
     rows = CanaryThing.bulk_insert([{"name": f"n{i}", "amount": i} for i in range(5)])
     inserts = [s for s in statements if s.startswith("INSERT")]
     assert len(rows) == 5
     assert len(inserts) == 1 and " RETURNING " in inserts[0]
 
-    # a select plans its columns. The result is the same without a plan, so this has to look at the internal function.
+    # check that the select calls `_column_plan` because both parsers return the same rows
     planned: list[int] = []
     plan = parsing._column_plan
     monkeypatch.setattr(parsing, "_column_plan", lambda *a: planned.append(1) or plan(*a))
     selected = cdb(cdb.canary_thing).select()
     assert planned
 
-    # collect() builds its SQL once, and deletes read the ids without rows around them
     selection = cdb(cdb.canary_thing)
     assert _stock_select(selection, cdb._adapter, {})
     assert plain_rows(selection)
 
-    # writes probe for cache dependencies before deciding whether to delete cache entries, with SQL that is kept
     assert _dependency_probe_sql(cdb, "canary_thing") is not None
     assert "canary_thing" in vars(cdb)["_typedal_dependency_probes"]
 
-    # instances are made straight from the storage of a selected row
     assert tables.stock_hydration(CanaryThing)
     assert type(selected[0]) is Row and tables._plain_storage(selected[0].__dict__)

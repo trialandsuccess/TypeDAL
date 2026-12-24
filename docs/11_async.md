@@ -238,20 +238,15 @@ too, so this is only needed when the database outlives its async usage.
 
 ### Read-only workers
 
-On PostgreSQL, a flat read normally takes three round trips (`BEGIN`, `SELECT`, `COMMIT`). Setting `async_read_workers` (off by default) adds a separate worker pool using read-only autocommit connections, cutting flat reads to one round trip:
+On PostgreSQL, TypeDAL can run simple async reads on extra connections that can only read. This makes them faster when the database runs on another machine: each read takes one trip to the database instead of three. It is off by default. Turn it on with `async_read_workers`:
 
 ```python
 db = TypeDAL("postgres://...", async_workers=4, async_read_workers=4)
 ```
 
-Only flat reads through `collect_async()`, `first_async()`, `count_async()`, `exists_async()`, `execute_async()`, and pages from `chunk_async()` can use this pool. These reads use the ordinary workers if they use `for_update`, caching, collect or execute hooks, custom execution handlers, `_init`/`_to`/`processor`/`filter_out`, virtual fields, or custom model hydration. All other operations, including `db.session()` and all writes, also use the ordinary workers.
+This needs `psycopg2`; with other databases or drivers the setting does nothing. The extra connections come on top of the ordinary ones, so this example can open up to eight. Writes and everything inside `db.session()` keep using the ordinary workers.
 
-If a `SELECT` attempts a write (for example via `nextval()`), PostgreSQL rejects it with SQLSTATE `25006` and TypeDAL retries the call on an ordinary worker. Any lambda passed to `.where()` may run twice in that case.
-
-Notes:
-- Requires PostgreSQL with `psycopg2` (ignored on other backends).
-- Opens up to `async_workers + async_read_workers` connections total.
-- Saving round trips helps most when the database runs on another host.
+A `SELECT` can still write, for example by calling `nextval()`. The read-only connection then refuses it, and TypeDAL runs the query again on an ordinary worker. That means a lambda you pass to `.where()` may run twice, so don't give it side effects.
 
 ### SQLite
 

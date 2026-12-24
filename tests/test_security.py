@@ -1,7 +1,3 @@
-"""
-Values are escaped, cached results belong to one context, and permissions, tenants and common filters apply everywhere.
-"""
-
 import io
 import typing as t
 from collections.abc import Iterator
@@ -17,8 +13,6 @@ from src.typedal import TypeDAL, TypedField, TypedTable, relationship
 from src.typedal.caching import _memoize_key
 from src.typedal.fields import JSONField
 from src.typedal.mixins import Mixin, PydanticMixin
-
-# --- values in orderby() ---
 
 
 class OrderAuthor(TypedTable):
@@ -41,7 +35,7 @@ def blog(dal_sql: TypeDAL) -> Iterator[None]:
         OrderPost.insert(author=author, title=f"{name} 2")
 
     yield
-    # the Postgres container is shared with other tests
+    # drop these tables because other tests share the PostgreSQL container
     dal_sql.rollback()
     OrderPost.drop()
     OrderAuthor.drop()
@@ -57,7 +51,6 @@ def test_orderby_values_are_not_sql(blog: None, method: t.Any, value: str, first
     def exact_match_first(table: t.Any) -> t.Any:
         return (table.name == value).case(0, 1)
 
-    # filtering on the joined table makes the left join part of the id subquery too
     builder = OrderAuthor.join("posts", method=method).where(lambda _, posts: posts.title != "")
     builder = builder.orderby(exact_match_first(OrderAuthor), OrderAuthor.name)
     expected = [row.name for row in builder.collect()]
@@ -78,11 +71,10 @@ def test_orderby_values_stay_in_the_order_by(blog: None) -> None:
         assert len(builder.paginate(limit=1)) == 1
 
 
-# --- cache keys ---
-# module level, because the cache stores rows with `dill`:
+# define these models at module level because the cache stores rows with `dill`
 
 
-CURRENT = {"tenant": 1}  # e.g. set per request
+CURRENT = {"tenant": 1}
 
 
 class CachedDoc(TypedTable):
@@ -113,7 +105,6 @@ def cached_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TypeD
 
 
 def assert_cached_apart(*variants: t.Callable[[bool], t.Any]) -> None:
-    """Check that each variant gives the same result with a cache (stored, then loaded) as without one."""
     expected = [variant(False) for variant in variants]
     assert all(result != expected[0] for result in expected[1:])
     for _ in range(2):
@@ -187,7 +178,7 @@ def test_cache_respects_the_order_of_orderby(cached_db: TypeDAL) -> None:
 
 
 def test_cache_respects_cross_joins(cached_db: TypeDAL) -> None:
-    cached_db(CachedNote.id > 0).delete()  # so the cross join has no rows
+    cached_db(CachedNote.id > 0).delete()  # empty the notes table so the cross join returns no rows
     assert_cached_apart(
         lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0), cached),
         lambda cached: doc_titles(CachedDoc.where(CachedDoc.id > 0).cross_join(CachedNote), cached),
@@ -256,7 +247,6 @@ def test_memoize_keeps_arguments_apart(cached_db: TypeDAL) -> None:
         ((CachedDoc.where(id=1).select(CachedDoc.id).collect(),), {}),
         ((CachedDoc.where(id=1).paginate(limit=1),), {}),
         ((CachedDoc.where(CachedDoc.id > 0).paginate(limit=1),), {}),
-        # the same document, with the notes of another tenant:
         ((notes1,), {}),
         ((notes2,), {}),
         ((), {"rows": notes1}),
@@ -265,9 +255,6 @@ def test_memoize_keeps_arguments_apart(cached_db: TypeDAL) -> None:
     for expected in ("fresh", "cached"):
         for args, kwargs in calls:
             assert cached_db.memoize(_texts, *args, **kwargs) == (_texts(*args, **kwargs), expected)
-
-
-# --- permissions ---
 
 
 def test_update_record_keeps_the_instance_methods(dal_sqlite: TypeDAL) -> None:
@@ -337,7 +324,6 @@ def test_denied_permissions_hold_for_every_write(dal_sqlite: TypeDAL) -> None:
 
     assert dal_sqlite.executesql("SELECT amount FROM ledger") == [(100,)]
 
-    # inserting is still allowed:
     Ledger.update_or_insert(Ledger.id == 2, amount=200)
     Ledger.import_from_csv_file(io.StringIO("amount\n300\n"))
     assert Ledger.orderby(Ledger.id).column(Ledger.amount) == [100, 200, 300]
@@ -358,12 +344,10 @@ def test_csv_import_permissions(dal_sqlite: TypeDAL) -> None:
 
     with pytest.raises(PermissionError, match="insert"):
         NoInsert.import_from_csv_file(io.StringIO("uuid\na\n"))
-    # a row with a matching `unique` value updates the existing row
     with pytest.raises(PermissionError, match="update"):
         NoUpdate.import_from_csv_file(io.StringIO(data))
     assert [row.name for row in NoUpdate.all()] == ["original"]
 
-    # new rows are inserted
     NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,b\n"))
     NoUpdate.import_from_csv_file(io.StringIO("name,uuid\nnew,c\n"), transform=lambda line: line | {"name": "own"})
     NoUpdate.import_from_csv_file(io.StringIO(data), unique="")
@@ -375,8 +359,6 @@ class Shared(TypedTable):
 
 
 class Elsewhere:
-    """A model with the same table name, for another database."""
-
     class Shared(TypedTable):
         amount: int
 
@@ -395,7 +377,6 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
         model.insert(amount=1)
 
     assert Shared.where(id=1).collect_into(SharedView).first().update_record(amount=2).amount == 2
-    # reuse the same target for a table with the same name in another database
     allowed = Shared.where(id=1).collect_into(SharedView).first()
     denied = restricted.where(id=1).collect_into(SharedView).first()
     seen = []
@@ -411,15 +392,12 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
         for write in (lambda: denied.update_record(amount=3), denied.delete_record):
             with pytest.raises(PermissionError):
                 write()
-        # the instances behave independently regardless of creation order
         assert allowed.update_record(amount=4).amount == Shared(1).amount == 4
         allowed = Shared.where(id=1).collect_into(SharedView).first()
-    # use a model from the other database as the target
     with pytest.raises(ValueError):
         restricted.where(id=1).collect_into(Shared)
     assert Shared._db is first and restricted(1).amount == 1
 
-    # a target can't move to another table
     class Unshared(TypedTable):
         amount: int
 
@@ -427,13 +405,12 @@ def test_collect_into_permissions_follow_the_source(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must be bound to table"):
         Unshared.collect_into(SharedView)
 
-    # redefine the table with different permissions
     first.define(Shared, redefine=True, migrate=False, permissions={"update": False})
     with pytest.raises(PermissionError):
         Shared.where(id=1).collect_into(SharedView).first().update_record(amount=5)
     with pytest.raises(PermissionError):
         SharedView.where(id=1).update(amount=5)
-    assert allowed.update_record(amount=6).amount == 6  # made before that
+    assert allowed.update_record(amount=6).amount == 6
     second.close()
     first.close()
 
@@ -500,7 +477,6 @@ def test_denied_read_holds_for_every_read(salaries: tuple[t.Any, t.Any], read: t
 def test_unreadable_tables_can_be_written(salaries: tuple[t.Any, t.Any]) -> None:
     person, salary = salaries
 
-    # write methods that return the written row still do so
     row = salary.insert(amount=1, person=2)
     assert row.update_record(amount=2).amount == 2
     assert salary.update(salary.id == row.id, amount=3).amount == 3
@@ -509,10 +485,9 @@ def test_unreadable_tables_can_be_written(salaries: tuple[t.Any, t.Any]) -> None
     assert salary.validate_and_insert(amount=6, person=3)[0].amount == 6
     assert salary.upsert({"person": 2}, amount=7).amount == 7
     assert salary.update(salary.id == 100, amount=8) is None
-    assert salary.update(row, amount=9).amount == 9  # an instance that is already loaded
+    assert salary.update(row, amount=9).amount == 9
     assert row.delete_record() == 1
 
-    # other tables and queries that omit the unreadable table still work
     assert person(1).name == person[1].name == "ann"
     assert person.join("salary").count() == person.count() == 1
 
@@ -525,9 +500,6 @@ def test_a_cached_join_needs_permission_too(cached_db: TypeDAL) -> None:
     CachedNote._permissions = {"read": False}
     with pytest.raises(PermissionError, match="read"):
         CachedDoc.join("notes").cache().collect()
-
-
-# --- tenants and common filters ---
 
 
 class Owner(TypedTable):
@@ -578,7 +550,7 @@ def test_joins_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any], name: str) 
         doc._table.request_tenant.default = tenant
         assert related(owner.join(name), name) == TENANT_TITLES[tenant]
         assert related(reused, name) == TENANT_TITLES[tenant]
-        assert [row.title for row in reused.first()[name]]  # through the id subquery
+        assert [row.title for row in reused.first()[name]]
 
 
 def test_named_aliases_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any]) -> None:
@@ -589,13 +561,11 @@ def test_named_aliases_follow_a_changed_tenant(tenants: tuple[t.Any, t.Any]) -> 
         alias = doc.with_alias("same_name")
         assert sorted(row.title for row in db(alias.id > 0).select(alias.title)) == TENANT_TITLES[tenant]
 
-        # an alias with the name of another table:
         alias = doc.with_alias("owner")
         assert sorted(row.title for row in db(alias.id > 0).select(alias.title)) == TENANT_TITLES[tenant]
 
     assert doc.with_alias("doc") is doc._table
 
-    # redefine the table
     db.define(type(doc)("Doc", (TypedTable,), {"__annotations__": {"title": str}}), redefine=True, migrate=False)
     redefined = db.find_model("doc")
     assert redefined.with_alias("same_name").fields == ["id", "title"]
@@ -608,7 +578,6 @@ def test_joins_apply_the_common_filter_of_an_alias(tenants: tuple[t.Any, t.Any])
 
     for name in ("docs", "raw_docs", "raw_on"):
         assert related(owner.join(name), name) == TENANT_TITLES[1]
-    # for a self-referential relationship, the filter applies to both the parent and the child
     parents = doc.where(doc.parent == 0).join("children")
     assert [row.title for row in parents.collect()] == ["one"]
     assert related(parents, "children") == ["child of one"]
@@ -639,7 +608,6 @@ def test_raw_conditions_keep_the_filters(tenants: tuple[t.Any, t.Any]) -> None:
             db(condition).select(owner.ALL, doc.ALL, left=on),
             db(owner.id > 0).select(owner.ALL, doc.ALL, left=[on]),
             db(condition).select(owner.ALL, doc.ALL, join=on),
-            # a regular query condition that also omits the table
             db(condition)(owner.id > 0).select(owner.ALL, doc.ALL),
             db(owner.id > 0)(condition).select(owner.ALL, doc.ALL),
             db((owner.id > 0) & raw).select(owner.ALL, doc.ALL),
@@ -658,12 +626,8 @@ def test_raw_conditions_keep_the_filters(tenants: tuple[t.Any, t.Any]) -> None:
         with pytest.raises(RuntimeError):
             db(condition).update(title="changed")
 
-    # an expression that references a table, and the dictionary form
     assert titles(db(doc.title.upper()).select()) == []
     assert db({"op": "1 = 1", "first": None}).select(doc.id.count()).first()[doc.id.count()] == 2
-
-
-# --- json ---
 
 
 @pytest.fixture(scope="module", params=["sqlite", "postgres", "mysql:8.4", "mariadb:11"])
@@ -700,7 +664,7 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
         for name in ("it's", "back\\slash", "plain"):
             JsonAccount.insert(meta={"name": name})
 
-        # compare the key's value as text on Postgres because it has no `=` operator for json
+        # compare the JSON key's value as text because PostgreSQL has no `=` operator for the `json` type
         meta = JsonAccount.meta
         values = [meta.json_key_value("name"), meta.json_path_value("{name}")] if is_postgres else [meta]
         quoted = "a 'quoted' word"
@@ -708,7 +672,7 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
             for compare in (value.__eq__, value.__lt__, value.__gt__, value.__le__, value.__ge__, value.__ne__):
                 for text in (quoted, "\\" + quoted):
                     assert "a 'quoted' word" not in str(compare(text))
-                    db(compare(text)).select(JsonAccount.id)  # is valid SQL
+                    db(compare(text)).select(JsonAccount.id)
             assert JsonAccount.where(value == quoted).count() == 0
 
         if is_postgres:
@@ -721,16 +685,12 @@ def test_json_comparisons_escape_strings(json_db: TypeDAL) -> None:
             assert JsonAccount.update_or_insert(meta=quoted).meta == quoted
             assert JsonAccount.count() == before + 1
             JsonAccount.where(meta != "x").count()
-            # comparing with the stored text and with numbers still works
             JsonAccount.insert(meta=5)
             assert JsonAccount.where(meta == 5).count() == JsonAccount.where(meta == "5").count() >= 1
     finally:
         db.rollback()
         JsonAccount.drop()
         db.commit()
-
-
-# --- hidden fields in dumps and schemas ---
 
 
 class HiddenMixin(Mixin):
@@ -755,7 +715,7 @@ class HidesOwn(TypedTable, PydanticMixin):
     secret = TypedField(str, readable=False)
 
 
-class HidesPlain(TypedTable):  # without PydanticMixin
+class HidesPlain(TypedTable):
     name: str
     secret = TypedField(str, readable=False)
     owner: HidesOwn | None
@@ -786,7 +746,6 @@ def test_hidden_fields_of_any_origin_are_left_out(hidden_db: TypeDAL, model: t.A
         assert set(model.as_typeddict().__annotations__) == {"id", "name"}
         hidden_db.define(model, redefine=True, migrate=False)
 
-    # the setting can be changed later on
     model.secret.readable = True
     assert model(1).model_dump()["secret"] == HIDDEN_VALUE
 
@@ -857,12 +816,7 @@ def test_an_unjoined_reference_is_dumped_as_its_id(hidden_db: TypeDAL) -> None:
     assert Note.join("owner").first().model_dump(mode="json")["owner"] == SHOWN
 
 
-# --- saving joined records ---
-
-
 class OwnAssignment(TypedTable):
-    """A model that handles assignments itself."""
-
     def __setattr__(self, key: str, value: t.Any) -> None:
         super().__setattr__(key, value)
 
@@ -913,7 +867,6 @@ def saving(dal_sql: TypeDAL, request: pytest.FixtureRequest) -> Iterator[tuple[t
 
 
 def active_only(post: t.Any) -> t.Any:
-    """Returns the post with its active author and tags. Author 2 and tag 2 are left out."""
     return post.join("author", "tags", method="left", condition_and=lambda _, tag: tag.active == True).first()
 
 
@@ -931,9 +884,8 @@ def test_saving_keeps_references_that_the_join_left_out(saving: tuple[t.Any, ...
     row.title = "new"
     assert row.update_record() is row
     assert stored(post) == ("new", 2, [1, 2])
-    assert row.author is None and [_.name for _ in row.tags] == ["a"]  # the joined author and tags stay as loaded
+    assert row.author is None and [_.name for _ in row.tags] == ["a"]
 
-    # a matching joined reference also stays loaded after the update
     row = post.join("author", "tags", method="left").first()
     row.update_record(title="newer")
     assert stored(post) == ("newer", 2, [1, 2])
@@ -954,7 +906,7 @@ def test_saving_changes_to_joined_references(saving: tuple[t.Any, ...]) -> None:
     assert save(lambda row: setattr(row, "author", tag(3))) == (3, [1, 2])
     assert save(lambda row: setattr(row, "author", None)) == (None, [1, 2])
     assert save(lambda row: setattr(row, "tags", [tag(3)])) == (2, [3])
-    # edit the list in place, keeping tag 2 because it was absent from the loaded list
+    # editing the loaded list in place preserves tag 2 because the join left it out
     assert save(lambda row: row.tags.append(tag(3))) == (2, [1, 2, 3])
     assert save(lambda row: row.tags.clear()) == (2, [2])
 
@@ -974,8 +926,8 @@ def test_saving_a_nested_joined_record(saving: tuple[t.Any, ...]) -> None:
     assert [_.id for _ in post.join("comments").first().comments] == [1]
     row = comment.join("post.author").first().post
     assert row.author.name == "b"
-    assert row._row.author == 2  # what saving writes
-    if post._db._dbname == "postgres":  # SQLite can't update through the alias of a join
+    assert row._row.author == 2
+    if post._db._dbname == "postgres":  # SQLite can't update through the join alias
         row.title = "nested"
         row.update_record()
         assert stored(post) == ("nested", 2, [1, 2])

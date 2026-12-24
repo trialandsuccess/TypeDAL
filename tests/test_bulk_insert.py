@@ -1,5 +1,3 @@
-"""Model.bulk_insert puts multiple rows in one INSERT when batching gives the same rows as pydal's row-by-row loop."""
-
 import datetime as dt
 import sqlite3
 import decimal
@@ -92,12 +90,12 @@ def inserts(statements: list[str]) -> list[str]:
 
 
 def test_rows_match_pydals_row_by_row_insert(bdb: t.Any, statements: list[str]) -> None:
-    items = ITEMS + [ITEMS[0]] * 3  # each item fills other columns; the last three share one statement
+    items = ITEMS + [ITEMS[0]] * 3
     fast = BulkThing.bulk_insert(items)
     assert len(inserts(statements)) == len(ITEMS) + 1
 
     statements.clear()
-    slow_ids = bdb.bulk_thing.bulk_insert(items)  # pydal's own loop
+    slow_ids = bdb.bulk_thing.bulk_insert(items)
     assert len(inserts(statements)) == len(items)
 
     def values(rows: t.Iterable[t.Any]) -> list[t.Any]:
@@ -123,8 +121,7 @@ def test_a_single_row_uses_pydals_insert(bdb: t.Any, statements: list[str]) -> N
 
     assert [r.s for r in rows] == ["only"]
     assert len(inserts(statements)) == 1
-    assert " RETURNING " not in inserts(statements)[0]  # pydal's own statement
-    # there is nothing to batch with one row, so no database query checks whether the table is plain
+    assert " RETURNING " not in inserts(statements)[0]
     assert not [s for s in statements if "pg_catalog" in s or "sqlite_master" in s]
 
 
@@ -132,7 +129,6 @@ def test_different_columns_and_empty_rows_split_batches(bdb: t.Any, statements: 
     items: list[dict[str, t.Any]] = [{"s": "a"}, {"s": "b"}, {"i": 1}, {}, {"s": "c"}, {"s": "d"}]
     rows = sorted(BulkThing.bulk_insert(items), key=lambda r: r.id)
 
-    # (s), (s) | (i) | DEFAULT VALUES... except that `upper` and `stamp` always get values | (s), (s)
     assert [(r.s, r.i, r.upper, r.stamp) for r in rows] == [
         ("a", None, "A", "default"),
         ("b", None, "B", "default"),
@@ -188,7 +184,7 @@ def test_bulk_insert_needs_read_permission_to_return_rows(bdb: t.Any) -> None:
             BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         BulkThing._permissions = permissions
-    assert BulkThing.count() == 2  # the rows are inserted before the read is refused, as without batching
+    assert BulkThing.count() == 2
 
 
 def test_collect_hooks_run_for_a_batch(bdb: t.Any) -> None:
@@ -308,13 +304,11 @@ def test_customised_cache_tables_get_one_invalidation_per_row(bdb: t.Any) -> Non
     finally:
         cache._table._before_delete.pop()
 
-    assert len(calls) == 2  # one invalidation per row, so the second one clears the entry
+    assert len(calls) == 2
     assert sorted(r.s for r in BulkThing.where(BulkThing.id > 0).cache().collect()) == ["a", "b", "x"]
 
 
 class Registering(ExecutionHandler):
-    """Registers an after-insert hook while the first multi-row INSERT runs."""
-
     def after_execute(self, command: str) -> None:
         db = self.adapter.db
         if command.startswith('INSERT INTO "bulk_thing"') and getattr(db, "late", None) == []:
@@ -387,7 +381,7 @@ def test_callable_values_from_a_before_insert_hook_run_per_row(bdb: t.Any) -> No
         rows = BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
     finally:
         bdb.bulk_thing._before_insert.pop()
-    assert sorted(r.i for r in rows) == [0, 1]  # each row counted the rows inserted before it
+    assert sorted(r.i for r in rows) == [0, 1]  # each row's callable counts the rows already inserted
 
 
 def test_autocommit_switched_on_by_a_before_insert_hook(tmp_path: Path) -> None:
@@ -398,21 +392,18 @@ def test_autocommit_switched_on_by_a_before_insert_hook(tmp_path: Path) -> None:
         db.define(BulkCustomTable)
         db.commit()
         connection = db._adapter.connection
-        assert _can_batch(db.bulk_custom_table)  # batching is allowed until the hook enables autocommit
+        assert _can_batch(db.bulk_custom_table)
         BulkCustomTable.before_insert(lambda row: setattr(connection, "isolation_level", None))
         with pytest.raises(sqlite3.IntegrityError):
             BulkCustomTable.bulk_insert([{"s": "a"}, {"s": None}])
         connection.isolation_level = ""
         db.rollback()
-        # the first row autocommitted, as in pydal's loop
         assert [r.s for r in db(db.bulk_custom_table).select()] == ["a"]
     finally:
         db.close()
 
 
 class Committing(ExecutionHandler):
-    """Commits right after every INSERT."""
-
     def after_execute(self, command: str) -> None:
         if command.startswith("INSERT"):
             self.adapter.connection.commit()
@@ -441,7 +432,7 @@ def test_statements_stay_below_the_sqlite_length_limit(tmp_path: Path, statement
         db.define(BulkThing)
         db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024)
         statements.clear()
-        rows = BulkThing.bulk_insert([{"s": "x" * 120} for _ in range(5)])  # ~270 bytes per row with `upper`
+        rows = BulkThing.bulk_insert([{"s": "x" * 120} for _ in range(5)])
         assert len(rows) == 5
         assert 1 < len(inserts(statements)) < 5
         assert all(len(s.encode()) <= 1024 for s in inserts(statements))
@@ -452,12 +443,10 @@ def test_statements_stay_below_the_sqlite_length_limit(tmp_path: Path, statement
 def test_sql_expression_values_are_inserted_row_by_row(bdb: t.Any) -> None:
     count = lambda: Expression(bdb, "(SELECT COUNT(*) FROM bulk_thing)", type="integer")  # noqa: E731
     rows = BulkThing.bulk_insert([{"s": "a", "i": count()}, {"s": "b", "i": count()}])
-    assert sorted(r.i for r in rows) == [0, 1]  # each row counted the rows inserted before it
+    assert sorted(r.i for r in rows) == [0, 1]
 
 
 class Counting(ExecutionHandler):
-    """Runs only before statements, once per statement."""
-
     def before_execute(self, command: str) -> None:
         if command.startswith('INSERT INTO "bulk_thing"'):
             self.adapter.db.counted.append(command)
@@ -474,7 +463,7 @@ def test_execution_handlers_keep_the_row_by_row_loop(compat_uri: str, tmp_path: 
         db.define(BulkThing)
         db.counted = []
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        assert len(db.counted) == 2  # one statement per row, as in pydal
+        assert len(db.counted) == 2
     finally:
         drop_all(db)
 
@@ -484,7 +473,6 @@ def test_a_value_that_cannot_be_converted_keeps_the_rows_before_it(bdb: t.Any) -
     items[BATCH_SIZE + 1]["i"] = "not a number"
     with pytest.raises(ValueError):
         BulkThing.bulk_insert(items)
-    # matches the number of rows pydal's loop inserted before the error
     assert bdb(bdb.bulk_thing).count() == BATCH_SIZE + 1
 
 
@@ -501,7 +489,6 @@ def test_statement_level_insert_triggers_keep_the_row_by_row_loop(bdb: t.Any) ->
     )
     try:
         BulkThing.bulk_insert([{"s": "a"}, {"s": "b"}])
-        # the trigger runs once per row's INSERT statement, as in pydal
         assert bdb.executesql("SELECT count(*) FROM bulk_audit;")[0][0] == 2
     finally:
         bdb.rollback()
@@ -529,8 +516,6 @@ def test_postgres_insert_side_effects_keep_the_row_by_row_loop(
 
     done: list[bool] = []
 
-    # a before-insert hook creates the side effects. TypeDAL checks for them after the hooks, matching what pydal would
-    # see.
     def create(row: t.Any) -> None:
         if not done:
             done.append(True)
@@ -568,7 +553,6 @@ def test_the_debug_handler_keeps_batching(bdb: t.Any, statements: list[str]) -> 
 def test_text_that_cannot_be_encoded_keeps_the_rows_before_it(bdb: t.Any) -> None:
     with pytest.raises(UnicodeEncodeError):
         BulkThing.bulk_insert([{"s": "valid"}, {"s": "lone \ud800 surrogate"}])
-    # matches the rows pydal's loop inserted before the error
     assert [r.s for r in bdb(bdb.bulk_thing).select()] == ["valid"]
 
 
@@ -598,12 +582,12 @@ def test_tables_that_are_not_plain_keep_the_row_by_row_loop(bdb: t.Any, case: st
         assert len(inserts(statements)) == 2
     finally:
         bdb.rollback()
-        if not is_postgres(bdb):  # SQLite DDL is not transactional here
+        if not is_postgres(bdb):  # rollback leaves the trigger in place on SQLite
             bdb.executesql("DROP TRIGGER IF EXISTS bulk_tr;")
 
 
 class Quiet(ExecutionHandler):
-    """Inherits all handler methods. It can still keep state, such as a count of its instances."""
+    """Inherits every handler method and can still keep state, such as a count of its instances."""
 
 
 def test_any_extra_handler_keeps_the_row_by_row_loop(bdb: t.Any, statements: list[str]) -> None:
@@ -630,8 +614,8 @@ def test_a_row_too_long_for_a_statement_with_returning_uses_pydals_insert(tmp_pa
     db = make_db(f"sqlite://{tmp_path / 'long.db'}", tmp_path, enable_typedal_caching=False)
     try:
         db.define(BulkBare)
-        text = "x" * 1000  # longer than the catalog query, which must still fit
-        # the limit fits pydal's statement but is too low for one with RETURNING
+        text = "x" * 1000
+        # set a limit that allows PyDAL's insert but rejects the statement with `RETURNING`
         limit = len(db.bulk_bare._insert(s=text).encode()) + 3
         db._adapter.connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, limit)
         rows = BulkBare.bulk_insert([{"s": text}, {"s": text}])
@@ -651,7 +635,7 @@ def test_sqlite_conflict_clauses_keep_the_row_by_row_loop(tmp_path: Path, statem
         db.define(BulkIgnoring, migrate=False)
         BulkIgnoring.insert(s="a")
         statements.clear()
-        BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])  # pydal's loop returns an id for each skipped row
+        BulkIgnoring.bulk_insert([{"s": "a"}, {"s": "a"}])
         assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()
@@ -666,7 +650,7 @@ def test_sqlite_quoted_table_names_keep_the_row_by_row_loop(tmp_path: Path, stat
     try:
         db.define(BulkQuoted, rname='"bulk quoted"')
         statements.clear()
-        BulkQuoted.bulk_insert([{"s": "a"}, {"s": "b"}])  # sqlite_master stores the name without its quotes
+        BulkQuoted.bulk_insert([{"s": "a"}, {"s": "b"}])
         assert len([s for s in statements if s.startswith("INSERT")]) == 2
     finally:
         db.close()

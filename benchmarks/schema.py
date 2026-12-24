@@ -1,5 +1,3 @@
-"""Benchmark schema, deterministic data generation and fast (untimed) seeding."""
-
 import datetime as dt
 import random
 import typing as t
@@ -31,7 +29,7 @@ class BenchPost(TypedTable):
 
 
 def define_pydal(db: DAL) -> None:
-    """Define the schema in plain pydal with the same column types and order as the TypeDAL models."""
+    """Define a plain PyDAL schema that matches the TypeDAL models' column types and order."""
     db.define_table("bench_author", Field("name"), Field("email"))
     db.define_table(
         "bench_post",
@@ -46,19 +44,14 @@ def define_pydal(db: DAL) -> None:
 
 
 def n_authors_for(n_posts: int) -> int:
-    """Return one author per group of ten posts (at least one)."""
     return max(1, n_posts // 10)
 
 
 def author_rows(n: int) -> list[dict[str, t.Any]]:
-    """Generate deterministic author rows."""
     return [{"name": f"author-{i}", "email": f"author-{i}@example.com"} for i in range(n)]
 
 
 def post_rows(n: int, n_authors: int, seed: int = SEED) -> list[dict[str, t.Any]]:
-    """
-    Generate deterministic post rows. Posts with even indexes are published, and author ids cycle through 1..n_authors.
-    """
     rng = random.Random(seed)
     return [
         {
@@ -75,7 +68,6 @@ def post_rows(n: int, n_authors: int, seed: int = SEED) -> list[dict[str, t.Any]
 
 
 def reset(db: DAL) -> None:
-    """Empty both tables and restart their id sequences, so every seed yields ids 1..n."""
     if db._dbname == "postgres":
         db.executesql('TRUNCATE "bench_post", "bench_author" RESTART IDENTITY CASCADE;')
     else:
@@ -89,11 +81,6 @@ _SQL_CACHE: dict[tuple[str, str, int, int], list[str]] = {}
 
 
 def _raw_insert(db: DAL, tablename: str, rows: list[dict[str, t.Any]], batch: int = 500) -> None:
-    """
-    Run multi-row INSERT statements directly with pydal's value encoding, without using the ORM.
-
-    Used only for untimed seeding.
-    """
     if not rows:
         return
     key = (db._dbname, tablename, len(rows), int(rows[-1].get("author", 0)))
@@ -116,7 +103,6 @@ def _insert_statements(db: DAL, tablename: str, rows: list[dict[str, t.Any]], ba
 
 
 def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict[str, t.Any]], list[dict[str, t.Any]]]:
-    """Reset the database tables, seed n_posts posts and their authors, and return the rows used to seed them."""
     reset(db)
     n_authors = n_authors or n_authors_for(n_posts)
     authors = author_rows(n_authors)
@@ -128,10 +114,8 @@ def seed(db: DAL, n_posts: int, n_authors: int | None = None) -> tuple[list[dict
 
 
 def new_typedal(uri: str, folder: str) -> TypeDAL:
-    """Create a TypeDAL instance with library defaults, ignoring the checkout's pyproject and environment config."""
     return TypeDAL(uri, folder=folder, migrate=True, use_pyproject=False, use_env=False, attempts=1)
 
 
 def new_pydal(uri: str, folder: str) -> DAL:
-    """Create a plain pydal instance with library defaults."""
     return DAL(uri, folder=folder, migrate=True, attempts=1)

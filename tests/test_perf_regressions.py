@@ -1,5 +1,3 @@
-"""The performance work accidentally changed these behaviours. Each must match 6.1."""
-
 import datetime as dt
 import decimal
 import pickle
@@ -37,8 +35,6 @@ class RegPost(TypedTable):
 
 
 class RegOwnRows(TypedTable):
-    """A model that handles `_rows` itself."""
-
     name: str
 
     @property
@@ -125,7 +121,7 @@ def test_cached_joins_keep_their_conditions_apart(db: t.Any) -> None:
         return sorted(post.title for author in builder.cache().collect() for post in author.posts)
 
     everything = ["a0", "a1", "a2", "b0", "b1", "b2"]
-    for _ in range(2):  # cache results, then read them back
+    for _ in range(2):
         assert titles(None) == everything
         assert titles(lambda author, post: post.title == "a1") == ["a1"]
         assert titles(lambda author, post: post.title == "b2") == ["b2"]
@@ -144,7 +140,6 @@ def test_exists_stops_at_the_first_match(db: t.Any, statements: list[str]) -> No
     assert RegPost.where(RegPost.title == "nope").exists() is False
     assert len(statements) == 2 and all("COUNT" not in sql and "LIMIT 1" in sql for sql in statements)
 
-    # a filter on a left-joined table still needs a count
     assert RegAuthor.join("posts").where(lambda _, posts: posts.title == "a1").exists() is True
     assert RegAuthor.join("posts").where(lambda _, posts: posts.title == "x").exists() is False
     assert "COUNT" in statements[-1]
@@ -186,9 +181,6 @@ def test_cached_joins_keep_inner_and_left_apart(db: t.Any, methods: tuple[t.Any,
 
 
 def assert_cached_apart(first: t.Callable[[], t.Any], second: t.Callable[[], t.Any]) -> None:
-    """
-    Check both call orders. Each call must match its uncached result when storing it and when loading it from the cache.
-    """
     expected = [first(), second()]
     assert expected[0] != expected[1]
     db = RegPost._db
@@ -236,7 +228,6 @@ def test_cached_queries_can_ignore_common_filters(db: t.Any) -> None:
         return run
 
     only_two = lambda _: table.id <= 2  # noqa: E731
-    # where() combines the new query with the builder's existing query. Replace the existing query to drop its filters.
     assert_cached_apart(with_filter(table, only_two, get(False)), with_filter(table, None, get(False)))
 
     builder = RegPost.where(table.id > 0)
@@ -320,8 +311,6 @@ def test_datetime_strings_parse_as_in_pydal(db: t.Any, raw: str) -> None:
 
 
 class RegNoisy(TypedTable):
-    """The model's own __setattr__ requires the regular hydration path."""
-
     name: str
     author: RegAuthor
 
@@ -342,7 +331,6 @@ def test_joins_with_a_customised_model(db: t.Any) -> None:
         assert [noisy.name for noisy in RegAuthor.where(name="a").join("noisy").first().noisy] == ["n"]
     finally:
         del RegAuthor._relationships["noisy"]
-    # unpickling RegNoisy also restores its instance methods through its own __setattr__
     assert pickle.loads(pickle.dumps(RegNoisy(1))).as_dict()["name"] == "n"  # noqa: S301
 
 
@@ -440,9 +428,6 @@ def test_a_first_row_that_cannot_be_rendered_inserts_nothing(db: t.Any) -> None:
     assert RegPost.count() == before
 
 
-# --- found by the second reviewer ------------------------------------------------------------------------------------
-
-
 def test_bulk_insert_returns_rows_of_the_own_tenant_only(db: t.Any) -> None:
     db.define(RegTenant)
     db.reg_tenant.request_tenant.default = 1
@@ -483,7 +468,7 @@ def test_a_field_made_readable_is_checked_for_pydantic(db: t.Any) -> None:
     @db.define()
     class RegUnfit(TypedTable, PydanticMixin):
         name: str
-        author = TypedField(RegAuthor, readable=False)  # RegAuthor has no PydanticMixin
+        author = TypedField(RegAuthor, readable=False)
 
     author = RegUnfit._table.author
     assert list(RegUnfit._pydantic_fields()) == ["id", "name"]
@@ -557,5 +542,5 @@ def test_a_model_that_makes_its_own_instances(db: t.Any, model: t.Any) -> None:
     for name in "abc":
         model.insert(name=name)
     assert model.first().made_by in model.__dict__
-    if model is not RegOwnFromRow:  # which is only for a single row
+    if model is not RegOwnFromRow:
         assert [row.made_by for row in model.collect()] == [model.first().made_by] * 3

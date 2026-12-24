@@ -1,4 +1,4 @@
-"""A per-adapter `parse` that makes parsing decisions once per column. pydal's `_parse` makes them for every value."""
+"""Parse rows faster by deciding once per column how to convert its values. PyDAL decides that for every value."""
 
 from __future__ import annotations
 
@@ -23,17 +23,15 @@ from .pydal_compat import (
 )
 from .types import Reference, Rows, Table
 
-# exact types that parse_value's "try value.decode()" leaves unchanged. Other types go through pydal's parse_value.
+# The decode step in `parse_value` leaves these exact types unchanged. Pass other types to PyDAL's `parse_value`.
 _PLAIN_TYPES: frozenset[type] = frozenset(
     {str, int, float, bool, bytes, dt.datetime, dt.date, dt.time, decimal.Decimal, list, dict}
 )
 
-# planning the columns costs about as much as parsing two rows in pydal's loop, so use that loop for smaller results
 _PLAN_MIN_ROWS = 3
 
 type Convert = t.Callable[[t.Any], t.Any]
 
-# pydal's own parser functions
 _BASIC_ID = BasicParser._id.f
 _BASIC_INT = BasicParser._integer.f
 _BASIC_BIGINT = BasicParser._bigint.f
@@ -47,9 +45,6 @@ _OBJECT_NEW = object.__new__
 
 
 def _parser_function(registered: t.Any) -> t.Callable[..., t.Any] | None:
-    """
-    Return the parser function from a pydal `ParserMethodWrapper` that takes no extra arguments. Otherwise, return None.
-    """
     if (
         type(registered) is ParserMethodWrapper
         and getattr(registered.call, "__func__", None) is ParserMethodWrapper._call
@@ -59,10 +54,9 @@ def _parser_function(registered: t.Any) -> t.Callable[..., t.Any] | None:
 
 
 def _boolean_converter(adapter: SQLAdapter, fallback: Convert) -> Convert:
-    """Compare the value with the dialect's true and false values before pydal's parser checks the first letter."""
     true, false = adapter.dialect.true, adapter.dialect.false
     if str(false)[:1].lower() == "t":
-        return fallback  # pydal would read this dialect's false as True
+        return fallback  # preserve PyDAL's behaviour for this dialect, where the false literal parses as `True`
 
     def to_bool(value: t.Any) -> t.Any:
         if value == true:
@@ -78,11 +72,6 @@ _PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", re.ASCII)
 
 
 def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
-    """
-    Parse `YYYY-MM-DD HH:MM:SS` with `fromisoformat`.
-
-    Fall back to pydal's parser for other values (it rounds fractions).
-    """
     fromisoformat = dt.datetime.fromisoformat
     plain_datetime = _PLAIN_DATETIME.fullmatch
 
@@ -90,7 +79,7 @@ def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
         if type(value) is str and plain_datetime(value):
             try:
                 return fromisoformat(value)
-            except ValueError:  # let pydal raise its own error for invalid values such as month 13
+            except ValueError:  # let PyDAL raise its own error for invalid values
                 pass
         return fallback(value)
 
@@ -100,7 +89,6 @@ def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
 def _convert_with_type(
     adapter: SQLAdapter, registered: t.Any, field_type: str
 ) -> tuple[frozenset[type], Convert | None]:
-    """Return the `_conversion` result for a parser that also takes the field type."""
     if (
         type(registered) is ParserMethodWrapper
         and getattr(registered.call, "__func__", None) is ParserMethodWrapper._call_with_extras
@@ -109,11 +97,10 @@ def _convert_with_type(
         referee = registered.extra(registered.parser, field_type)["referee"]  # noqa: S610 - PyDAL parser helper, not Django
         if "." in referee:
             return _PLAIN_OR_NONE, None
-        # a table that isn't defined (yet) only matters to pydal once a row refers to it
+        # leave undefined tables to PyDAL because it looks up the target table only when a row references it
         if not adapter.db._lazy_tables and referee in adapter.db.tables:
             table = adapter.db[referee]
 
-            # build the reference as pydal does, without looking up the table for each value
             def to_reference(value: t.Any) -> Reference:
                 ref = Reference(value)
                 ref._table, ref._record = table, None
@@ -128,7 +115,7 @@ _NOTHING: frozenset[type] = frozenset()
 _ONLY_NONE: frozenset[type] = frozenset({types.NoneType})
 _PLAIN_OR_NONE = _PLAIN_TYPES | _ONLY_NONE
 
-# for each pydal parser with a shortcut, list the types it leaves unchanged and the factory for a faster converter
+# for each PyDAL parser with a shortcut, list the types it leaves unchanged and a faster converter factory if available
 _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert], Convert] | None]] = {
     _BASIC_ID: (_ONLY_NONE | {int}, None),
     _BASIC_INT: (_ONLY_NONE | {int}, None),
@@ -146,17 +133,17 @@ _DELEGATES: dict[t.Any, tuple[str, t.Any]] = {
 
 def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tuple[frozenset[type], Convert | None]:
     """
-    Return `(unchanged, convert)` to describe how `adapter.parse_value` handles a column's values.
+    Return `(unchanged, convert)` for a column's `adapter.parse_value` shortcut.
 
-    Keep values of types in `unchanged` as they are and use `convert` for the other plain types (see _PLAIN_TYPES). Use
-    `parse_value` itself for values that neither covers.
+    Keep values whose exact types are in `unchanged`. Use `convert` for other types in `_PLAIN_TYPES` when a converter
+    is available. Pass remaining values to `parse_value`.
     """
-    # check for the exact str type because an SQLCustomType may also be a str
+    # check for the exact `str` type because an `SQLCustomType` can also be a `str`
     if type(field_type) is not str or field_type == "blob":
         return _NOTHING, None
     registry = adapter.parser.registered
     registered = registry.get(field_itype)
-    if registered is None:  # let pydal handle the missing entry in its defaultdict
+    if registered is None:
         return _NOTHING, None
     if getattr(registered, "__func__", None) is Parser._default:
         return _PLAIN_OR_NONE, None
@@ -165,7 +152,7 @@ def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tup
     if method is None:
         return _convert_with_type(adapter, registered, field_type)
 
-    convert = types.MethodType(method, registered.parser)  # bind the method as __call__ does through _call
+    convert = types.MethodType(method, registered.parser)
     if method in _DELEGATES:
         other_type, other_method = _DELEGATES[method]
         if _parser_function(registry.get(other_type)) is other_method:
@@ -175,11 +162,10 @@ def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tup
 
 
 def _operator_setter(adapter: SQLAdapter, table: Table, tablename: str) -> t.Callable[[t.Any, Row], None]:
-    """Return a function that handles the parsed id of a non-cacheable row as pydal's `_parse` does."""
     db = adapter.db
     record_operators = tuple(db.record_operators.items())
     lazy_tables = db._lazy_tables
-    has_references = bool(getattr(table, "_referenced_by", None))  # a 'nested_select' table has no _referenced_by
+    has_references = bool(getattr(table, "_referenced_by", None))  # a `nested_select` table has no `_referenced_by`
     add_operators = adapter._add_operators_to_parsed_row
     add_reference_sets = adapter._add_reference_sets_to_parsed_row
 
@@ -197,7 +183,6 @@ def _operator_setter(adapter: SQLAdapter, table: Table, tablename: str) -> t.Cal
 
 
 def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -> tuple[t.Any, ...]:
-    """Compute once per column what `_parse` computes for every value (see _parse_field_rows)."""
     tablename, fieldname, table, field, field_type, field_itype = tmp
     unchanged, convert = _conversion(adapter, field_type, field_itype)
     is_id = field_type == "id"
@@ -208,8 +193,9 @@ def _column_plan(adapter: SQLAdapter, tmp: tuple[t.Any, ...], cacheable: bool) -
         unchanged,
         convert,
         field.filter_out,
-        is_id and fieldname != "id" and "id" not in table.fields,  # backward compatible `id` alias
-        _operator_setter(adapter, table, tablename) if is_id and not cacheable else None,  # update_record, ...
+        # keep the `id` alias for callers that use it to read a renamed ID field
+        is_id and fieldname != "id" and "id" not in table.fields,
+        _operator_setter(adapter, table, tablename) if is_id and not cacheable else None,
     )
 
 
@@ -222,12 +208,13 @@ def fast_parse(
     cacheable: bool = False,
 ) -> Rows:
     """
-    Implement `SQLAdapter.parse` by making the column-level decisions of `_parse` and `parse_value` once per column.
+    Implement `SQLAdapter.parse`, but decide how to parse a column once instead of for every value.
     """
     if (
         not isinstance(rows, (list, tuple))
         or len(rows) < _PLAN_MIN_ROWS
-        # pydal's _parse builds an extra Row per row, which a custom class may notice
+        # use PyDAL's parser with custom `Row` classes, which may depend on the extra `Row` that `_parse` creates for
+        # each result
         or adapter.db.Row is not Row
         or not from_pydal(type(adapter.parser))
     ):
@@ -237,7 +224,7 @@ def fast_parse(
     if len(tmps) == len(colnames) and all(tmps):
         with paused_gc(len(rows)):
             new_rows = _parse_field_rows(adapter, rows, tmps, blob_decode, cacheable, fields_virtual, fields_lazy)
-    else:  # some columns aren't plain fields
+    else:
         new_rows = [
             adapter._parse(row, tmps, fields, colnames, blob_decode, cacheable, fields_virtual, fields_lazy)
             for row in rows
@@ -245,13 +232,12 @@ def fast_parse(
 
     db = adapter.db
     rowsobj = db.Rows(db, new_rows, colnames, rawrows=rows, fields=fields)
-    # old style virtual fields, as in pydal's parse
     for tablename, tmp in fields_virtual.items():
         table = tmp[0]
         for item in table.virtualfields:
             try:  # noqa: SIM105 - contextlib.suppress would also take matching exceptions out of an ExceptionGroup
                 rowsobj = rowsobj.setvirtualfields(**{tablename: item})
-            except (KeyError, AttributeError):  # avoid breaking virtualfields when a select returns only some fields
+            except (KeyError, AttributeError):
                 pass
     return t.cast(Rows, rowsobj)
 
@@ -265,7 +251,6 @@ def _parse_field_rows(
     fields_virtual: dict[str, t.Any],
     fields_lazy: dict[str, t.Any],
 ) -> list[t.Any]:
-    """Run the `_parse` loop for rows containing only table fields."""
     object_new = _OBJECT_NEW
     parse_value = adapter.parse_value
     plain_types = _PLAIN_TYPES
@@ -273,13 +258,11 @@ def _parse_field_rows(
     for index, tmp in enumerate(tmps):
         columns_by_table.setdefault(tmp[0], []).append((index, *_column_plan(adapter, tmp, cacheable)))
     plan = list(columns_by_table.items())
-    # group virtual fields by table in pydal's order. Usually there are none.
     virtuals = [(tablename, fields_virtual[tablename][1], fields_lazy[tablename][1]) for tablename in fields_virtual]
     has_virtuals = any(virtual or lazy for _, virtual, lazy in virtuals)
 
     new_rows: list[Row] = []
 
-    # in the hot loop, create Rows without Row.__init__ and fill their __dict__ directly without Row.__setitem__
     for row in rows:
         new_row = object_new(Row)
         tables = new_row.__dict__
@@ -319,7 +302,7 @@ def _parse_field_rows(
                 for name, virtual_field in virtual:
                     try:  # noqa: SIM105 - as above, an ExceptionGroup passes through as in pydal
                         new_row[tablename][name] = virtual_field.f(new_row)
-                    except (AttributeError, KeyError):  # not enough fields for the virtual field
+                    except (AttributeError, KeyError):
                         pass
                 for name, virtual_method in lazy:
                     try:  # noqa: SIM105
@@ -331,7 +314,7 @@ def _parse_field_rows(
 
 
 def install_parse(adapter: BaseAdapter) -> None:
-    """Use `fast_parse` on this adapter, if it is one of pydal's own that parses like most of them."""
+    """Install `fast_parse` on PyDAL SQL adapters that use `BaseAdapter.parse`."""
     cls = type(adapter)
     if isinstance(adapter, SQLAdapter) and from_pydal(cls) and cls.parse is BaseAdapter.parse:
         adapter.parse = types.MethodType(fast_parse, adapter)  # ty: ignore[invalid-assignment]

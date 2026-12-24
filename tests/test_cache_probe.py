@@ -1,7 +1,3 @@
-"""
-With the cache dependency probe, writes skip invalidation when no cached entry depends on the table they write to.
-"""
-
 import select
 import subprocess
 import sys
@@ -47,7 +43,6 @@ def pdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.
 
 
 def cache_statements(statements: list[str]) -> list[str]:
-    """Return statements that read or change the cache tables, excluding the probe."""
     return [s for s in statements if "typedal_cache" in s and "LIMIT 1" not in s]
 
 
@@ -78,7 +73,7 @@ def test_writes_without_cache_entries_only_probe(pdb: t.Any, statements: list[st
     probes = [s for s in statements if "typedal_cache_dependency" in s]
     assert (
         len(probes) == 6
-    )  # counts the check above, one probe per insert call (including one for the bulk insert), 1 update and 2 deletes
+    )
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == ["a2", "d", "e", "f"]
 
 
@@ -98,7 +93,6 @@ def test_every_table_has_its_own_probe(pdb: t.Any) -> None:
     assert _dependency_probe_sql(pdb, "probe_pet") == first
     assert _dependency_probe_sql(pdb, "other_table") != first
 
-    # once the query is cached, the probe finds the dependency
     assert not has_cache_dependencies(pdb, "probe_pet")
     names()
     assert has_cache_dependencies(pdb, "probe_pet")
@@ -108,14 +102,12 @@ def test_probe_sql_is_rebuilt_for_other_cache_tables(pdb: t.Any) -> None:
     first = _dependency_probe_sql(pdb, "probe_pet")
     known = vars(pdb)["_typedal_dependency_probes"]
     _, dep_table, _ = known["probe_pet"]
-    known["probe_pet"] = (object(), dep_table, "stale")  # as if the cache table was defined again
+    known["probe_pet"] = (object(), dep_table, "stale")
     assert _dependency_probe_sql(pdb, "probe_pet") == first
     assert known["probe_pet"][2] == first
 
 
 class OwnWhereDAL(TypeDAL):
-    """Queries depend on something that changes, like the current user."""
-
     lowest_id = 0
 
     def where(self, query: t.Any = None, ignore_common_filters: bool | None = None) -> t.Any:
@@ -140,14 +132,13 @@ def test_common_filters_on_the_cache_tables_disable_the_probe(pdb: t.Any, which:
     calls: list[str] = []
     table._common_filter = lambda query: calls.append("filter") or (table.id > 0)
     try:
-        # the probe can't determine dependencies here. Regular invalidation passes its own query to the filter.
         assert has_cache_dependencies(pdb, "probe_pet")
         statements.clear()
         ProbePet.insert(name="d")
     finally:
         table._common_filter = None
 
-    assert calls  # regular invalidation ran with the filter
+    assert calls
     assert not any("LIMIT 1" in s and "typedal_cache_dependency" in s for s in statements)
 
 
@@ -156,7 +147,7 @@ def test_hooks_on_the_cache_table_disable_the_probe(pdb: t.Any) -> None:
     seen: list[str] = []
     cache._table._before_delete.append(lambda s: seen.append("cache delete"))
     try:
-        assert has_cache_dependencies(pdb, "probe_pet")  # invalidation must run because the regular path calls the hook
+        assert has_cache_dependencies(pdb, "probe_pet")
         ProbePet.insert(name="d")
     finally:
         cache._table._before_delete.pop()
@@ -187,7 +178,7 @@ db.close()
 
 
 class Writer:
-    """Run a second connection in a subprocess and control it one line at a time."""
+    """Send one command per line to a second database connection in a subprocess."""
 
     def __init__(self, uri: str, folder: Path) -> None:
         folder.mkdir()
@@ -218,7 +209,6 @@ class Writer:
         assert self.read_line(60) == "ok"
 
     def wait_for_lock_on(self, db: t.Any, relation: str) -> None:
-        """Wait until the writer is blocked on the lock that `db` holds on `relation`."""
         query = f"SELECT 1 FROM pg_locks WHERE pid = {self.pid} AND NOT granted AND relation = '{relation}'::regclass;"
         for _ in range(600):
             if db.executesql(query):
@@ -251,13 +241,12 @@ def writer(compat_uri: str, tmp_path: Path, pdb: t.Any) -> t.Iterator[Writer]:
 
 @pytest.mark.parametrize(("command", "after"), [("insert d", "abcd"), ("delete a", "bc")])
 def test_read_committed_race_is_unchanged(pdb: t.Any, writer: Writer, command: str, after: str) -> None:
-    writer.send(command)  # invalidation has already run, and the write is still uncommitted
-    assert names() == ["a", "b", "c"]  # the reader caches the result it sees before the change is visible
+    writer.send(command)
+    assert names() == ["a", "b", "c"]
     pdb.commit()
     writer.send("commit")
     pdb.commit()
-    # a reader that caches a result before the writer commits keeps a stale entry, as before. The probe starts that
-    # window one statement earlier (accepted)
+    # a reader can keep a stale cache entry if it caches the result before the writer commits
     assert names() == ["a", "b", "c"]
     assert sorted(r.name for r in pdb(pdb.probe_pet).select()) == list(after)
 
@@ -266,22 +255,23 @@ def test_delete_waiting_on_a_lock_invalidates_afterwards(pdb: t.Any, writer: Wri
     pdb.executesql("LOCK TABLE probe_pet IN ACCESS EXCLUSIVE MODE;")
     writer.start("delete a")
     writer.wait_for_lock_on(pdb, "probe_pet")
-    assert names() == ["a", "b", "c"]  # this reader caches while the writer waits
-    pdb.commit()  # releases the lock so the writer can look up the ids, probe and delete
+    assert names() == ["a", "b", "c"]
+    pdb.commit()
     assert writer.read_line(60) == "ok"
     writer.send("commit")
     pdb.commit()
-    assert names() == ["b", "c"]  # the delete invalidated the entry after waiting for the lock
+    assert names() == ["b", "c"]
 
 
 @pytest.mark.parametrize(("command", "after"), [("insert d", "abcd"), ("update a z", "bcz"), ("delete a", "bc")])
 def test_writes_wait_for_a_locked_cache_table(pdb: t.Any, writer: Writer, command: str, after: str) -> None:
-    pdb.executesql("LOCK TABLE typedal_cache IN ACCESS EXCLUSIVE MODE;")  # as clear_cache's TRUNCATE does
+    # `clear_cache` takes the same lock with `TRUNCATE`
+    pdb.executesql("LOCK TABLE typedal_cache IN ACCESS EXCLUSIVE MODE;")
     writer.start(command)
-    writer.wait_for_lock_on(pdb, "typedal_cache")  # the probe waits for the lock just as regular invalidation did
-    assert names() == ["a", "b", "c"]  # the lock holder caches the result before the writer commits
+    writer.wait_for_lock_on(pdb, "typedal_cache")
+    assert names() == ["a", "b", "c"]
     pdb.commit()
-    assert writer.read_line(60) == "ok"  # the probe now finds the entry, and the write invalidates it
+    assert writer.read_line(60) == "ok"
     writer.send("commit")
     pdb.commit()
     assert names() == sorted(after)
@@ -300,7 +290,7 @@ def test_an_after_delete_hook_on_the_cache_table_disables_the_probe(pdb: t.Any) 
     cache_table = cache_models(pdb)[0]._table
     cache_table._after_delete.append(lambda s: None)
     try:
-        assert _dependency_probe_sql(pdb, "probe_pet") is None  # every invalidation still runs its delete
+        assert _dependency_probe_sql(pdb, "probe_pet") is None
     finally:
         cache_table._after_delete.pop()
 

@@ -280,7 +280,7 @@ class TypeDAL(_TypeDALBase):
         config: Optional[TypeDALConfig] = None,
         lazy_policy: LazyPolicy | None = None,
         async_workers: Optional[int] = None,  # default: `default_async_workers(pool_size)`
-        async_read_workers: Optional[int] = None,  # default 0: no read-only workers
+        async_read_workers: Optional[int] = None,
     ) -> None:
         """
         Adds some internal tables after calling pydal's default init.
@@ -321,7 +321,7 @@ class TypeDAL(_TypeDALBase):
         # session that awaits another one (a child task, say) waits for a worker that is only
         # released when it itself finishes. no threads are started until the first async call.
         self._async_workers = ConnectionWorkerPool(self, config.async_workers)
-        self._async_readers = None  # the read worker pool needs the adapter. See the end of `__init__`.
+        self._async_readers = None
 
         if config.folder:
             Path(config.folder).mkdir(exist_ok=True)

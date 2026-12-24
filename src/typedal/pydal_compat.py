@@ -59,10 +59,10 @@ else:  # pragma: no cover
 
 def from_pydal(cls: type) -> bool:
     """
-    Check whether the class of an adapter, dialect, parser or representer is PyDAL's own.
+    Check whether an adapter, dialect, parser, or representer class belongs to PyDAL.
 
-    The fast paths leave any class that an application registered to PyDAL. They don't look for methods of PyDAL's own
-    classes and objects that were replaced at runtime.
+    Custom classes use the regular PyDAL path. The fast paths assume PyDAL's own classes and instances still use their
+    original methods.
     """
     return cls.__module__.startswith("pydal.")
 

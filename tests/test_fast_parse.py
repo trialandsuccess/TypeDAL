@@ -1,5 +1,3 @@
-"""The row parser TypeDAL installs (typedal.parsing) returns exactly the same results as pydal's own `adapter.parse`."""
-
 import datetime as dt
 import decimal
 import typing as t
@@ -31,7 +29,6 @@ def db(compat_uri: str, tmp_path: Path) -> t.Iterator[TypeDAL]:
 
 
 def describe(value: t.Any) -> t.Any:
-    """Return the parsed value's exact type and contents in a form that can be compared."""
     if isinstance(value, Row):
         return ("Row", [(key, describe(item)) for key, item in value.__dict__.items()])
     if isinstance(value, LazySet):
@@ -50,12 +47,11 @@ def describe_rows(rows: Rows) -> t.Any:
 
 
 def assert_same_parse(db: TypeDAL, rows: Rows, **options: t.Any) -> None:
-    """Compare pydal's parse and the fast_parse per-column path on the same raw select rows."""
     adapter = db._adapter
-    assert adapter.parse.__func__ is fast_parse  # installed on this adapter
+    assert adapter.parse.__func__ is fast_parse
     raw, fields, colnames = rows.response, rows.fields, rows.colnames
     if 0 < len(raw) < parsing._PLAN_MIN_ROWS:
-        # pydal's loop handles small results. Repeat the rows to test the per-column path.
+        # Repeat the rows to exercise the per-column parser. Small results use PyDAL's loop.
         raw = list(raw) * parsing._PLAN_MIN_ROWS
     expected = SQLAdapter.parse(adapter, raw, fields, colnames, **options)
     actual = fast_parse(adapter, raw, fields, colnames, **options)
@@ -95,7 +91,6 @@ def define_everything(db: TypeDAL) -> None:
         Field("upload", "upload"),
         Field("secret", "password"),
         Field("custom", doubled),
-        # neon's failure cases: filter_out receives NULL as None and other values after the field type's parser runs
         Field("out_ratio", "double", filter_out=filter_out),
         Field("out_flag", "boolean", filter_out=filter_out),
         Field("out_amount", "integer", filter_out=filter_out),
@@ -142,7 +137,7 @@ def define_everything(db: TypeDAL) -> None:
         name="falsy", body="", amount=0, ratio=0.0, flag=False, tags=[], numbers=[], owners=[], custom=0,
         out_ratio=0.0, out_flag=False, out_amount=0, out_name="",
     )  # fmt: skip
-    db.thing.insert(name=None)  # everything NULL
+    db.thing.insert(name=None)
     db.note.insert(thing=full, text="one")
     db.note.insert(thing=full, text="two")
     db.commit()
@@ -154,8 +149,8 @@ def test_all_field_types(db: TypeDAL) -> None:
     assert_same_parse(db, db(thing).select())
     assert_same_parse(db, db(thing).select(), cacheable=True)
     assert_same_parse(db, db(thing).select(), blob_decode=False)
-    assert_same_parse(db, db(db.owner).select())  # selecting from the referenced table produces lazy sets
-    assert_same_parse(db, db(thing.id < 0).select())  # no rows
+    assert_same_parse(db, db(db.owner).select())
+    assert_same_parse(db, db(thing.id < 0).select())
     rows = db(thing).select(orderby=thing.id)
     assert [r.out_ratio for r in rows] == [("out", 2.5), ("out", 0.0), ("out", None)]
     assert [r.out_flag for r in rows] == [("out", True), ("out", False), ("out", None)]
@@ -170,8 +165,8 @@ def test_partial_and_joined_selects(db: TypeDAL) -> None:
     define_everything(db)
     thing, owner, note = db.thing, db.owner, db.note
     assert_same_parse(db, db(thing).select(thing.id, thing.name))
-    assert_same_parse(db, db(thing).select(thing.name, thing.flag))  # without an id, the row has no record operators
-    assert_same_parse(db, db(thing).select(thing.name, thing.name))  # the same column twice
+    assert_same_parse(db, db(thing).select(thing.name, thing.flag))
+    assert_same_parse(db, db(thing).select(thing.name, thing.name))
     assert_same_parse(db, db(thing).select(thing.ALL, owner.ALL, left=owner.on(thing.owner == owner.id)))
     assert_same_parse(db, db(owner).select(owner.ALL, thing.ALL, left=thing.on(thing.owner == owner.id)))
     assert_same_parse(db, db(thing.id == note.thing).select(thing.name, note.text, orderby=note.id))
@@ -195,13 +190,12 @@ def test_nested_select(db: TypeDAL) -> None:
     define_everything(db)
     thing = db.thing
     sub = db(thing.id > 0).nested_select(thing.id, thing.name).with_alias("sub")
-    assert_same_parse(db, db(sub.id > 0).select(sub.id, sub.name))  # a 'nested_select' table has no _referenced_by
+    # `nested_select` creates a table with no `_referenced_by`
+    assert_same_parse(db, db(sub.id > 0).select(sub.id, sub.name))
     assert_same_parse(db, db(thing.id == sub.id).select(sub.id, thing.name))
 
 
 class StrCustomType(SQLCustomType, str):
-    """An SQLCustomType that is also a str. Its decoder still runs, as in pydal."""
-
     def __new__(cls, **_kwargs: t.Any) -> "StrCustomType":
         return str.__new__(cls, "string")
 
@@ -225,7 +219,7 @@ def test_renamed_primary_key(db: TypeDAL) -> None:
         db.keyed.insert(name=name)
     rows = db(db.keyed).select()
     assert_same_parse(db, rows)
-    assert [r.id for r in rows] == [r.ident for r in rows]  # pydal's backward-compatible alias
+    assert [r.id for r in rows] == [r.ident for r in rows]
 
 
 def test_old_style_virtualfields(db: TypeDAL) -> None:
@@ -239,16 +233,10 @@ def test_old_style_virtualfields(db: TypeDAL) -> None:
     rows = db(db.owner).select()
     assert rows.first().shout == "FIRST"
     assert_same_parse(db, rows)
-    assert_same_parse(db, db(db.owner).select(db.owner.id))  # too few fields for the virtual field
+    assert_same_parse(db, db(db.owner).select(db.owner.id))
 
 
 def test_exception_groups_from_virtual_fields_propagate(db: TypeDAL) -> None:
-    """
-    Pydal skips a virtual field only for a plain AttributeError or KeyError.
-
-    An exception group containing either error propagates.
-    """
-
     def raise_group(_row: t.Any) -> t.Any:
         raise ExceptionGroup("virtual", [KeyError("x")])
 
@@ -272,7 +260,7 @@ def test_exception_groups_from_virtual_fields_propagate(db: TypeDAL) -> None:
     for name in "abc":
         db.methods.insert(name=name)
     assert_same_parse(db, db(db.methods).select())
-    assert "skipped" not in db(db.methods).select().first()  # a plain KeyError skips the virtual method, as in pydal
+    assert "skipped" not in db(db.methods).select().first()
     db.methods._virtual_methods[0].handler = grouped
     with pytest.raises(ExceptionGroup):
         db(db.methods).select()
@@ -360,7 +348,6 @@ def test_iterators_and_iterselect(db: TypeDAL) -> None:
 
 
 def test_values_of_unusual_types(db: TypeDAL) -> None:
-    """Values that aren't of the driver's usual types go through pydal's parse_value, as before."""
     define_everything(db)
     thing = db.thing
 
@@ -377,7 +364,6 @@ def test_values_of_unusual_types(db: TypeDAL) -> None:
 
 
 def test_custom_parser_types(db: TypeDAL) -> None:
-    """A field type without a registered parser, or with one added on this adapter's parser, parses as in pydal."""
     db.define_table("odd", Field("color", "string"), Field("mood", "string"))
     db.odd.color._itype = "unregistered"
     db.odd.mood._itype = "mood"
@@ -388,7 +374,7 @@ def test_custom_parser_types(db: TypeDAL) -> None:
         rows = db(db.odd).select()
         assert_same_parse(db, rows)
         assert [r.mood for r in rows] == ["string:ok"] * 3
-        assert "unregistered" in db._adapter.parser.registered  # pydal's defaultdict lookup still happened
+        assert "unregistered" in db._adapter.parser.registered
     finally:
         db._adapter.parser.registered.pop("mood", None)
         db._adapter.parser.registered.pop("unregistered", None)
@@ -424,8 +410,6 @@ def test_custom_row_class_keeps_pydals_loop(tmp_path: Path) -> None:
 
 
 class UpperParser(SQLiteParser):
-    """Converts every value itself."""
-
     def parse(self, value: t.Any, field_itype: t.Any, field_type: t.Any) -> t.Any:
         if field_type == "integer":
             return -value
@@ -433,8 +417,6 @@ class UpperParser(SQLiteParser):
 
 
 class UpperStringParser(SQLiteParser):
-    """Adds a parser for one type."""
-
     @for_type("string")
     def _string(self, value: str) -> str:
         return value.upper()
@@ -490,8 +472,6 @@ def test_custom_parsers_and_adapters_are_used(
 
 
 class OwnSetup(SQLite):
-    """Prepares its own methods when it is made."""
-
     def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
         super().__init__(*args, **kwargs)
         parse_value = self.parse_value
@@ -499,8 +479,6 @@ class OwnSetup(SQLite):
 
 
 class DelegatingParser:
-    """Not a pydal Parser, but forwards to one."""
-
     def __init__(self, adapter: t.Any) -> None:
         self.inner = SQLiteParser(adapter)
 

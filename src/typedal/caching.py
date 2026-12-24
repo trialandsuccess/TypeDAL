@@ -203,11 +203,10 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
     """
     Return SQL that yields a row if any cache entry depends on `table`.
 
-    Return None if only the regular path can check dependencies accurately.
+    Return None when the dependency check needs the regular invalidation path.
     """
     adapter = db._adapter
     if not isinstance(adapter, SQLAdapter) or not from_pydal(type(adapter)):
-        # non-SQL adapters can't run raw SQL, and an application's own adapter may do more when it deletes
         return None
 
     cache, dependency = cache_models(db)
@@ -218,21 +217,19 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
         or any(hook is not delete_uploaded_files for hook in cache_table._before_delete)
         or cache_table._after_delete
     ):
-        # skip the probe because filters see different predicates on the regular path and the cache delete runs these
-        # hooks
+        # use the regular delete path so filters see the delete predicates and the cache delete hooks run
         return None
 
-    from .core import TypeDAL  # import locally because core imports this module
+    from .core import TypeDAL  # import locally to avoid a circular import with `core`
 
-    # the statement only depends on the two tables, unless a TypeDAL subclass has its own `where`
+    # the default `where` builds the same SQL every time, so it can be reused
     remember = type(db).where is TypeDAL.where
     known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
     if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
         return found[2]
 
-    # otherwise, build the probe SQL on each call through `db.where`, as the regular path does, because an override may
-    # depend on context. The probe takes the same locks because it follows the first statement's structure (cache ids
-    # via a dependency subquery)
+    # A subclass's own `where` may depend on the current request, so build the SQL again for every call. The probe reads
+    # the same two tables as the invalidation, so it waits for the same locks.
     related = db.where(dep_table.table == table)._select(dep_table.entry)
     sql = str(
         db.where(cache_table.id.belongs(related))._select(cache_table.id, limitby=(0, 1), orderby_on_limitby=False)
@@ -246,7 +243,7 @@ def has_cache_dependencies(db: "TypeDAL", table: str) -> bool:
     """
     Check whether any cache entry may depend on `table`.
 
-    Return False if invalidating entries for the table would have no effect.
+    Return True if the check cannot rule out dependencies.
     """
     sql = _dependency_probe_sql(db, table)
     if sql is None:
@@ -268,7 +265,6 @@ def remove_cache(db: "TypeDAL", idx: int | t.Iterable[int], table: str) -> None:
 
 
 def _remove_cache_entries(db: "TypeDAL", idx: t.Iterable[int], table: str) -> None:
-    """Delete the cache entries that depend on these rows of `table`, without probing first."""
     cache, dependency = cache_models(db)
     related = dependency.where(table=table).where(lambda row: row.idx.belongs(idx)).select("entry").to_sql()
 
@@ -319,10 +315,9 @@ def _remove_cache(db: "TypeDAL", s: Set, tablename: str) -> None:
     """
     Used as the table._before_delete for every TypeDAL table (on by default).
     """
-    # look up ids first, as before, so the probe runs where the cache delete used to run and takes the same locks
     if plain_rows(s):
         indeces = t.cast(list[int], s.select("id", processor=first_column))
-    else:  # for a custom set, adapter, Row or Rows, build the ids from the selected rows, as before
+    else:
         indeces = s.select("id").column("id")
     if has_cache_dependencies(db, tablename):
         _remove_cache_entries(db, indeces, tablename)
@@ -345,18 +340,17 @@ def _remove_cache_after_update(db: "TypeDAL", rows: Set, tablename: str) -> None
 
 
 class _CacheInvalidationHook:
-    """Base for the cache invalidation hooks `db.define` adds to every TypeDAL table."""
-
     __slots__ = ("db", "tablename")
 
     def __init__(self, db: "TypeDAL", tablename: str) -> None:
-        """Bind the hook to its database and pydal table name."""
         self.db = db
         self.tablename = tablename
 
 
 class AfterInsertCacheHook(_CacheInvalidationHook):
-    """Handles `table._after_insert` because a new row may match any cached query for its table."""
+    """
+    Invalidate all cached queries for the table in `table._after_insert` because the new row could match any of them.
+    """
 
     __slots__ = ()
 
@@ -366,7 +360,7 @@ class AfterInsertCacheHook(_CacheInvalidationHook):
 
 
 class AfterUpdateCacheHook(_CacheInvalidationHook):
-    """Handles `table._after_update` by invalidating cache entries that depend on the updated rows."""
+    """Use `table._after_update` to invalidate cache entries that depend on the updated rows."""
 
     __slots__ = ()
 
@@ -376,7 +370,7 @@ class AfterUpdateCacheHook(_CacheInvalidationHook):
 
 
 class BeforeDeleteCacheHook(_CacheInvalidationHook):
-    """Handles `table._before_delete` by invalidating cache entries that depend on the rows about to be deleted."""
+    """Use `table._before_delete` to invalidate cache entries that depend on the rows being deleted."""
 
     __slots__ = ()
 
@@ -727,13 +721,13 @@ def calculate_stats(db: "TypeDAL") -> Stats[GenericStats]:
 
 def _memoize_key(value: t.Any) -> str:
     """
-    Describe an argument of a memoized function for its cache key.
+    Represent an argument in the cache key for a memoized function.
 
-    Use the row's data in addition to its id. The same row can be loaded with different fields or related rows, for
-    example because of a common filter.
+    Include the row's data as well as its ID. Two loads of the same row can return different fields or related rows, for
+    example when a common filter applies.
     """
     if isinstance(value, TypedTable):
-        # dict() uses keys(), which includes joined relationships and methods such as `update_record`
+        # `dict()` uses `keys()`, which includes joined relationships and methods such as `update_record`
         data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
         return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
     elif isinstance(value, TypedRows):

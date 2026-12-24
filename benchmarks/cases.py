@@ -1,17 +1,16 @@
 """
 Official benchmark cases.
 
-Each case uses an untimed `prepare` to set up a fresh, deterministic database state, one timed callable per API variant,
-and an untimed `verify` to fail the run if the result is wrong.
+Each case calls `prepare` to reset the database to a predictable state, times one function per API variant, then calls
+`verify` to fail the run if the result is wrong. Setup and verification are untimed.
 
-Variants:
-- pydal:           a plain `pydal.DAL` instance (reference baseline, own database)
-- mixed:           the TypeDAL instance used with pydal syntax (`db.table`, `db(query).select()`)
-- typedal:         the TypeDAL model API
-- typedal_execute: TypeDAL's query builder returning raw pydal rows (`.execute()`) without hydration
+- pydal uses a plain `pydal.DAL` instance with its own database as the baseline.
+- mixed uses the TypeDAL instance with PyDAL syntax (`db.table`, `db(query).select()`).
+- typedal uses the TypeDAL model API.
+- typedal_execute uses `.execute()` to return raw PyDAL rows without hydration.
 
-Read cases access every selected column of every row inside the timed region, so the measurement includes any work
-deferred until access.
+Read cases access every selected column in every row before the timer stops. This includes any work deferred until
+column access.
 """
 
 import math
@@ -26,8 +25,8 @@ from typedal.rows import TypedRows
 from . import schema
 from .schema import BenchAuthor, BenchPost
 
-# cap per-row cases by backend because they scale linearly. They run one statement per row (pydal `bulk_insert` loops
-# too), and on postgres each row takes a network round trip.
+# Each row runs a separate statement, even with PyDAL's `bulk_insert`. PostgreSQL needs a network round trip for each
+# statement, so it has a lower row limit.
 LOOP_CAP = {"sqlite": 10_000, "postgres": 1_000}
 
 
@@ -53,7 +52,7 @@ class Case:
     verify: t.Callable[[Ctx, DAL, dict[str, t.Any], t.Any], None]
     mutating: bool = False
     max_n: dict[str, int] | None = None
-    sizes: tuple[int, ...] | None = None  # overrides the profile's sizes
+    sizes: tuple[int, ...] | None = None
     extra: dict[str, t.Any] = field(default_factory=dict)
 
 
@@ -64,9 +63,6 @@ class VerificationError(AssertionError):
 def check(cond: bool, msg: str) -> None:
     if not cond:
         raise VerificationError(msg)
-
-
-# --- checksums -------------------------------------------------------------------------------
 
 
 def _post_sums(items: t.Iterable[tuple[int, dict[str, t.Any]]]) -> tuple[t.Any, ...]:
@@ -90,7 +86,6 @@ def expected_full(posts: list[dict[str, t.Any]], only_published: bool = False) -
 
 
 def consume_full(rows: t.Iterable[t.Any]) -> tuple[t.Any, ...]:
-    """Read every column of every post row/instance."""
     return _post_sums(
         (
             r.id,
@@ -113,15 +108,11 @@ def same_sums(got: tuple[t.Any, ...], want: tuple[t.Any, ...]) -> bool:
 
 
 def table_stats(db: DAL) -> tuple[int, int, int, int]:
-    """Return the row count, sum(id), sum(views), and published post count directly from SQL."""
     row = db.executesql(
         'SELECT COUNT(*), COALESCE(SUM("id"), 0), COALESCE(SUM("views"), 0), '
         'COALESCE(SUM(CASE WHEN "published" = \'T\' THEN 1 ELSE 0 END), 0) FROM "bench_post";'
     )[0]
     return tuple(int(v) for v in row)  # type: ignore[return-value]
-
-
-# --- prepares --------------------------------------------------------------------------------
 
 
 def prep_seed(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
@@ -130,19 +121,14 @@ def prep_seed(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
 
 
 def prep_seed_double(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    """Seed 2n posts, exactly n of them published."""
     authors, posts = schema.seed(db, 2 * n)
     return {"n": n, "authors": authors, "posts": posts, "db": db}
 
 
 def prep_insert(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
-    """Seed only the authors. The timed operation inserts the posts."""
     n_authors = schema.n_authors_for(n)
     schema.seed(db, 0, n_authors=n_authors)
     return {"n": n, "posts": schema.post_rows(n, n_authors), "db": db}
-
-
-# --- reads -----------------------------------------------------------------------------------
 
 
 def verify_full(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
@@ -223,7 +209,7 @@ def join_many_pydal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
         count += 1
         ids += r.bench_post.id
         names += len(r.bench_author.name)
-    return (count, ids, names, None)  # pydal returns flat rows without grouping by author
+    return (count, ids, names, None)
 
 
 def join_many_typedal(ctx: Ctx, s: dict[str, t.Any]) -> t.Any:
@@ -263,9 +249,6 @@ def prep_hydrate(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
     s = prep_seed(ctx, db, n)
     s["raw"] = BenchPost.select().execute()
     return s
-
-
-# --- writes ----------------------------------------------------------------------------------
 
 
 def verify_inserted(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
@@ -322,9 +305,6 @@ def verify_deleted(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None:
     check(deleted == n, f"delete reported {deleted} rows, expected {n}")
 
 
-# --- cold path -------------------------------------------------------------------------------
-
-
 def prep_nothing(ctx: Ctx, db: DAL, n: int) -> dict[str, t.Any]:
     return {"n": n}
 
@@ -348,9 +328,6 @@ def verify_connected(ctx: Ctx, db: DAL, s: dict[str, t.Any], got: t.Any) -> None
     if db is ctx.tdb:
         db.define(BenchAuthor, redefine=True, migrate=False)
         db.define(BenchPost, redefine=True, migrate=False)
-
-
-# --- registry --------------------------------------------------------------------------------
 
 
 def _commit(db: DAL, value: t.Any) -> t.Any:

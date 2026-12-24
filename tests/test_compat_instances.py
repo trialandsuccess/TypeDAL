@@ -1,9 +1,3 @@
-"""
-Pin how TypeDAL builds model instances and assigns class and instance methods before performance step 5.
-
-Step 5 makes hydration cheaper. These tests specify how instances must look and behave afterwards.
-"""
-
 import json
 import pickle
 import typing as t
@@ -106,8 +100,6 @@ def test_instance_dict_contents_and_order(idb: TypeDAL) -> None:
     from_id = InstThing(1)
     from_collect = InstThing.orderby(InstThing.id).collect().first()
 
-    # the row's keys come first, in order (PyDAL puts update_record and delete_record after id), followed by the bound
-    # methods:
     row_keys = ["id", "update_record", "delete_record", "name", "n", "owner"]
     assert list(from_first.__dict__) == ["_row", *row_keys, *METHODS, "_rows"]
     assert list(from_id.__dict__) == ["_row", *row_keys, *METHODS]
@@ -145,17 +137,15 @@ def test_dict_keys_iter_and_repr(idb: TypeDAL) -> None:
 def test_methods_on_the_class_and_on_an_instance(idb: TypeDAL) -> None:
     inst = first(InstThing)
 
-    # the class keeps its class methods regardless of how many instances are created:
     InstThing.collect()
     assert "tablename" in InstThing.as_dict()
     assert InstThing.as_json.__self__ is InstThing
     assert InstThing.update(InstThing.id == 2, name="b2") is not None
     assert InstThing(2).name == "b2"
 
-    # instance methods operate on the row:
     assert inst.update(name="local") is inst
     assert inst.name == "local" and inst._row.name == "local"
-    assert InstThing(1).name == "a"  # update() doesn't write
+    assert InstThing(1).name == "a"
 
     assert inst.update_record(name="saved") is inst
     assert inst.name == "saved" and InstThing(1).name == "saved"
@@ -171,8 +161,7 @@ def test_methods_on_the_class_and_on_an_instance(idb: TypeDAL) -> None:
 def test_delete_record_after_update_record(idb: TypeDAL) -> None:
     inst = first(InstThing)
     inst.update_record(name="saved")
-    # raise RuntimeError if a precondition fails so that only the known stale-instance symptom counts as the expected
-    # failure:
+    # raise `RuntimeError` if the update or delete fails so only the stale instance counts as the expected failure
     if InstThing(1).name != "saved":
         raise RuntimeError("update_record did not write")
     if inst.delete_record() != 1 or InstThing(1) is not None:
@@ -188,7 +177,7 @@ def test_assigning_attributes(idb: TypeDAL) -> None:
     inst.update_record()
     assert InstThing(1).name == "changed"
 
-    inst.n = lambda: 1  # callables stay on the instance only
+    inst.n = lambda: 1
     assert callable(inst.n) and inst._row.n == 1
     inst.not_a_column = 5
     assert "not_a_column" not in inst._row
@@ -215,7 +204,6 @@ def test_overridden_setup_instance_methods(idb: TypeDAL) -> None:
     without = first(InstWithoutSuper)
     assert without.extra == "own only"
     assert "as_dict" not in without.__dict__
-    # without the instance variant, as_dict resolves to the classmethod (the table definition):
     assert "tablename" in without.as_dict()
 
 

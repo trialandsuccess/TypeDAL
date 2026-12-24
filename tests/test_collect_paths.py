@@ -1,5 +1,3 @@
-"""Tests that first() and chunk() skip the count, and that collect() pauses garbage collection."""
-
 import asyncio
 import gc
 import threading
@@ -49,9 +47,6 @@ def counts(statements: list[str]) -> list[str]:
     return [sql for sql in statements if "COUNT(" in sql.upper()]
 
 
-# --- first() and chunk() ---------------------------------------------------------------------------------------------
-
-
 def test_first_sends_one_statement_and_no_count(pdb: t.Any, statements: list[str]) -> None:
     found = PathOwner.where(PathOwner.name != "owner 0").orderby(PathOwner.id).first()
     assert found is not None and found.name == "owner 1"
@@ -94,7 +89,7 @@ def test_chunk_pages_without_counting(pdb: t.Any, statements: list[str]) -> None
         ["owner 4"],
     ]
     assert not counts(statements)
-    assert len(statements) == 4  # three pages with rows and the empty one that ends the loop
+    assert len(statements) == 4
 
 
 def test_chunk_async_pages_without_counting(pdb: t.Any, statements: list[str]) -> None:
@@ -115,9 +110,6 @@ def test_paginate_still_counts(pdb: t.Any, statements: list[str]) -> None:
     assert len(counts(statements)) == 1
 
 
-# --- collect() builds its SQL once -----------------------------------------------------------------------------------
-
-
 def test_prepare_select_gives_pydals_sql_and_rows(pdb: t.Any) -> None:
     table = pdb.path_pet
     cases: list[tuple[t.Any, list[t.Any], dict[str, t.Any]]] = [
@@ -136,7 +128,6 @@ def test_prepare_select_gives_pydals_sql_and_rows(pdb: t.Any) -> None:
 
 
 def metadata_sql(db: t.Any, query: t.Any, fields: list[t.Any], attributes: dict[str, t.Any]) -> str:
-    """Return the SQL pydal reports running for this select."""
     db(query).select(*fields, **attributes)
     return t.cast(str, db._lastsql[0])
 
@@ -148,8 +139,6 @@ def test_metadata_sql_is_the_statement_that_ran(pdb: t.Any, statements: list[str
 
 
 class OwnSelectSet(UpdateSet):
-    """Gives other rows."""
-
     def select(self, *a: t.Any, **k: t.Any) -> t.Any:
         rows = super().select(*a, **k)
         rows.records.reverse()
@@ -157,8 +146,6 @@ class OwnSelectSet(UpdateSet):
 
 
 class OwnSqlSet(UpdateSet):
-    """Gives other SQL."""
-
     def _select(self, *a: t.Any, **k: t.Any) -> str:
         return "/* own */ " + super()._select(*a, **k)
 
@@ -203,7 +190,7 @@ def test_pydals_cache_option_is_used(pdb: t.Any) -> None:
     sql, run = prepare_select(pdb(pdb.path_owner.id > 0), [pdb.path_owner.ALL], attributes)
     assert not cached
     assert len(run()) == 5
-    assert [type(value) for value in cached.values()] == [Rows]  # parsed, because of `cacheable`
+    assert [type(value) for value in cached.values()] == [Rows]
 
 
 def test_sqlite_for_update_is_left_to_pydal(pdb: t.Any, statements: list[str]) -> None:
@@ -213,14 +200,10 @@ def test_sqlite_for_update_is_left_to_pydal(pdb: t.Any, statements: list[str]) -
     table = pdb.path_owner
     sql, run = prepare_select(pdb(table.id > 0), [table.ALL], {"for_update": True})
     assert not statements
-    # pydal opens the SQLite transaction as part of the select, then issues the SQL that SQLite rejects here
     with pytest.raises(sqlite3.OperationalError):
         run()
     assert statements == ["BEGIN IMMEDIATE TRANSACTION;", sql]
     pdb.rollback()
-
-
-# --- the garbage collector pause -------------------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -234,7 +217,7 @@ def test_rows_are_built_with_the_collector_paused(pdb: t.Any, gc_state: None, mo
     gc.enable()
     monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 5)
     during: list[bool] = []
-    pdb.path_owner.name.filter_out = lambda value: during.append(gc.isenabled()) or value  # called for every parsed row
+    pdb.path_owner.name.filter_out = lambda value: during.append(gc.isenabled()) or value
     for builder in (PathOwner.where(PathOwner.id > 0), PathOwner.join("pets")):
         assert len(builder.collect()) == 5
     assert during and not any(during)
@@ -242,7 +225,6 @@ def test_rows_are_built_with_the_collector_paused(pdb: t.Any, gc_state: None, mo
 
 
 def test_init_callbacks_run_with_the_collector_on(pdb: t.Any, gc_state: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Application code can take any amount of time to run."""
     gc.enable()
     monkeypatch.setattr(_gc, "GC_PAUSE_MIN_ROWS", 1)
     during: list[bool] = []
@@ -307,7 +289,7 @@ def test_nested_pauses_resume_once(gc_state: None) -> None:
     with paused_gc(GC_PAUSE_MIN_ROWS):
         with paused_gc(GC_PAUSE_MIN_ROWS):
             assert not gc.isenabled()
-        assert not gc.isenabled()  # the inner block starts and ends with garbage collection disabled
+        assert not gc.isenabled()
     assert gc.isenabled()
 
 
@@ -318,11 +300,6 @@ def test_few_rows_do_not_pause_the_collector(gc_state: None) -> None:
 
 
 def test_a_pause_is_not_extended_by_other_threads(gc_state: None) -> None:
-    """
-    Under constant load, there is always another thread building rows.
-
-    The collector still needs to run between threads' pauses.
-    """
     gc.enable()
     first_entered, second_entered, first_exited = threading.Event(), threading.Event(), threading.Event()
     seen_by_second: list[bool] = []

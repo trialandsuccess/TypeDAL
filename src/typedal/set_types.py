@@ -77,15 +77,15 @@ def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
 
 
 def is_raw_condition(condition: object) -> t.TypeIs[Expression | str]:
-    """Check for a condition PyDAL doesn't treat as a Query, such as `sql_expression()` or a SQL string."""
+    """Check for a raw condition (`sql_expression()` or a SQL string), which PyDAL doesn't treat as a Query."""
     return isinstance(condition, (PydalExpression, str)) and not isinstance(condition, PydalField) and bool(condition)
 
 
 def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool | None = None) -> Query:
     """
-    Convert a raw condition to a Query because PyDAL applies common and tenant filters only to a Query.
+    Convert a raw condition to a Query so PyDAL applies common and tenant filters.
 
-    Wrap the condition in parentheses because the filters are added with AND and the condition can contain OR.
+    Group the condition so an OR inside it stays grouped when PyDAL adds filters with AND.
     """
 
     def grouped(raw: Expression | str, query_env: dict[str, t.Any] | None = None) -> str:
@@ -97,7 +97,11 @@ def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool |
 
 
 def _contains_raw_sql(node: object) -> bool:
-    """Check for raw SQL anywhere in the query. Raw SQL can reference tables PyDAL doesn't know about."""
+    """
+    Check for raw SQL anywhere in the query.
+
+    Raw SQL can refer to tables that PyDAL can't identify from the query.
+    """
     if not isinstance(node, (PydalQuery, PydalExpression)) or isinstance(node, PydalField):
         return False
     if isinstance(node.op, str) or getattr(node.op, "__name__", None) == "raw":
@@ -131,7 +135,7 @@ class UpdateSet(Set):
         if is_raw_condition(query):
             query = as_query(self.db, query, ignore_common_filters)
         rows = super().where(query, ignore_common_filters=ignore_common_filters)
-        # narrowing an AffectedSet can change which rows match its affected_ids, so rebuild the set from the query
+        # rebuild the set from the narrower query because some `affected_ids` may no longer match
         return set_for(self.db, rows.query)
 
     def _update_row(self, fields: dict[str, t.Any]) -> tuple[Table, OpRow]:
@@ -180,10 +184,9 @@ class UpdateSet(Set):
 
 class RawSet(UpdateSet):
     """
-    Represent a Set whose raw SQL query may reference tables PyDAL can't identify.
+    Apply common and tenant filters to tables selected by a Set that uses raw SQL.
 
-    PyDAL applies common and tenant filters for the tables it finds in the query. This Set also applies those filters
-    for the selected tables.
+    PyDAL only applies these filters to tables it can identify in the query. Raw SQL may refer to other tables.
     """
 
     def _filtered(self, fields: tuple[t.Any, ...], attributes: dict[str, t.Any]) -> UpdateSet:

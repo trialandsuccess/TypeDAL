@@ -37,9 +37,6 @@ def _sh(*cmd: str) -> str:
         return ""
 
 
-# --- postgres --------------------------------------------------------------------------------
-
-
 def _docker() -> str:
     return os.environ.get("BENCH_DOCKER", "docker")
 
@@ -74,7 +71,6 @@ def pg_stop() -> None:
 
 
 def pg_recreate_databases(uri: str) -> dict[str, t.Any]:
-    """Drop and create the benchmark databases, so every run starts from the same empty state."""
     import psycopg2
 
     conn = psycopg2.connect(f"{uri.rstrip('/')}/postgres")
@@ -90,9 +86,6 @@ def pg_recreate_databases(uri: str) -> dict[str, t.Any]:
         info[setting] = cur.fetchone()[0]
     conn.close()
     return info
-
-
-# --- metadata --------------------------------------------------------------------------------
 
 
 def environment() -> dict[str, t.Any]:
@@ -135,9 +128,6 @@ def environment() -> dict[str, t.Any]:
             "branch": _sh("git", "-C", str(REPO), "rev-parse", "--abbrev-ref", "HEAD"),
         },
     }
-
-
-# --- commands --------------------------------------------------------------------------------
 
 
 def _settings(args: argparse.Namespace) -> dict[str, t.Any]:

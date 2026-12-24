@@ -1,9 +1,3 @@
-"""
-TypeDAL must parse rows the same way as plain PyDAL for every field type, including NULL values, and every select shape.
-
-The reference is a plain `pydal.DAL` on the same database with the same table definitions (cloned field by field).
-"""
-
 import datetime as dt
 import decimal
 import typing as t
@@ -43,7 +37,6 @@ class CompatItem(TypedTable):
 
 
 def define_pydal_tables(db: DAL, log: list[t.Any]) -> None:
-    """Define tables with every PyDAL field type, some with filter_out, and a custom type that logs decoder calls."""
     custom = SQLCustomType(
         type="string",
         native="text",
@@ -183,7 +176,7 @@ def fill(db: TypeDAL) -> None:
         full |= dict(jb={"n": {"x": [1, {"y": None}]}, "s": "t"}, fo_jb={"k": [2]})
         edge |= dict(jb=[], fo_jb=None)
     db.p_thing.insert(**full)
-    db.p_thing.insert()  # every column NULL (or its default)
+    db.p_thing.insert()
     db.p_thing.insert(**edge)
     db.p_thing.insert(s=None, o=None, fo_f=None, fo_b=None)
 
@@ -280,7 +273,6 @@ def test_select_matches_pydal(dbs: tuple[TypeDAL, DAL, list[t.Any], list[t.Any]]
     actual = norm(SELECTS[name](db))
 
     assert actual == expected
-    # filter_out and custom decoders see the same values in the same order:
     assert db_log == ref_log
 
 
@@ -343,7 +335,6 @@ def test_models_hydrate_from_the_same_rows(dbs: tuple[TypeDAL, DAL, list[t.Any],
             assert norm(getattr(item, name)) == norm(row[name])
             assert norm(item[name]) == norm(row[name])
 
-    # filter_out also runs for NULL values on model fields:
     assert [(i.fo_f, i.fo_b) for i in items] == [
         (("FO", 1.0), ("FO", False)),
         (("FO", None), ("FO", None)),

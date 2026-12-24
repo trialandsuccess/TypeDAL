@@ -1731,7 +1731,7 @@ async def test_a_connection_that_settles_neither_way_is_discarded(db_async: Type
 
     await _wait_until(lambda: pool._created == 0)
     assert pool._idle == []  # dropped, not handed to the next borrower
-    # the slot is free before the connection is closed, and until then SQLite keeps the table locked:
+    # wait for the discarded connection to close because SQLite holds the table lock after the pool frees the slot
     await _wait_until(lambda: not any(thread.name.endswith("-discard") for thread in threading.enumerate()))
 
     # and the pool is no smaller for it: the next call simply opens a fresh worker.
@@ -1958,17 +1958,8 @@ async def test_worker_shutdown_closes_its_connection_without_a_pool(tmp_path: Pa
         db.close()
 
 
-# --- flat calls are started by the pool itself (ConnectionWorkerPool.submit) -----------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_a_flat_call_gives_its_worker_back_before_the_caller_resumes(db_async: TypeDAL):
-    """
-    The worker thread returns the worker to the pool.
-
-    If the caller resumed first, its next call would find the pool empty and open a second connection even for strictly
-    sequential code.
-    """
     db = db_async
     pool = db._async_workers
 
@@ -1984,7 +1975,6 @@ async def test_a_flat_call_gives_its_worker_back_before_the_caller_resumes(db_as
 
 @pytest.mark.asyncio
 async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: TypeDAL):
-    """Waiting sessions and flat calls get workers in the order they queued."""
     db = db_async
     pool = db._async_workers
     pool._max_workers = 1
@@ -2015,7 +2005,6 @@ async def test_flat_calls_and_worker_claims_share_one_queue_in_order(db_async: T
 
 @pytest.mark.asyncio
 async def test_a_flat_call_cancelled_while_queued_never_runs(db_async: TypeDAL):
-    """If the call is cancelled before a worker becomes free, the statement must never reach the database."""
     db = db_async
     pool = db._async_workers
     pool._max_workers = 1
@@ -2041,7 +2030,6 @@ async def test_a_flat_call_cancelled_while_queued_never_runs(db_async: TypeDAL):
 
 @pytest.mark.asyncio
 async def test_a_flat_call_cancelled_while_running_still_settles(db_async: TypeDAL):
-    """Cancelling the await leaves the thread running. The job finishes, commits and frees its worker."""
     db = db_async
     pool = db._async_workers
 
@@ -2062,16 +2050,15 @@ async def test_a_flat_call_cancelled_while_running_still_settles(db_async: TypeD
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not pool._idle  # the worker is still busy and unavailable to other callers
+    assert not pool._idle
 
     proceed.set()
     await _wait_until(lambda: len(pool._idle) == 1)
-    assert await AsyncThingHandoff.count_async() == 1  # any worker can see the committed row
+    assert await AsyncThingHandoff.count_async() == 1
 
 
 @pytest.mark.asyncio
 async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
-    """Queued flat calls get the same explicit error as queued worker claims."""
     db = db_async
     pool = db._async_workers
     pool._max_workers = 1
@@ -2093,7 +2080,6 @@ async def test_pool_shutdown_fails_queued_flat_calls(db_async: TypeDAL):
 
 @pytest.mark.asyncio
 async def test_a_cancelled_claim_leaves_the_queue(db_async: TypeDAL):
-    """A caller that stops waiting for a worker doesn't get one later."""
     pool = db_async._async_workers
     pool._max_workers = 1
     worker = await pool.acquire_async()
@@ -2110,7 +2096,6 @@ async def test_a_cancelled_claim_leaves_the_queue(db_async: TypeDAL):
 
 @pytest.mark.asyncio
 async def test_a_worker_whose_thread_is_gone_is_replaced(db_async: TypeDAL):
-    """The call that gets a worker with a stopped thread fails. The next call gets a new worker."""
     pool = db_async._async_workers
     await run_async(db_async, lambda: None)
     pool._idle[0]._executor.shutdown()
@@ -2124,7 +2109,6 @@ async def test_a_worker_whose_thread_is_gone_is_replaced(db_async: TypeDAL):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fails", ["the call", "the commit"])
 async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, monkeypatch, fails: str):
-    """A failed rollback may leave the transaction open, so the pool discards that worker."""
     db = db_async
     pool = db._async_workers
     await run_async(db, lambda: None)
@@ -2133,7 +2117,7 @@ async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, m
     def broken() -> None:
         raise RuntimeError("connection is broken")
 
-    with monkeypatch.context() as patch:  # the connection works again for the call after this
+    with monkeypatch.context() as patch:
         patch.setattr(db, "rollback", broken)
         patch.setattr(db, "commit", broken)
         with pytest.raises(RuntimeError, match="broken"):
@@ -2146,11 +2130,6 @@ async def test_a_connection_that_wont_roll_back_is_replaced(db_async: TypeDAL, m
 
 @pytest.mark.asyncio
 async def test_calls_queued_behind_a_held_worker_survive_close_async(db_async: TypeDAL):
-    """
-    `close_async` retires the worker in use.
-
-    When it returns to the pool, callers that queued after `close_async` get a new worker.
-    """
     db = db_async
     pool = db._async_workers
     pool._max_workers = 1

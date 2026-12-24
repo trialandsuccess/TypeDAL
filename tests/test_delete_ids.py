@@ -1,5 +1,3 @@
-"""Deletes fetch the ids they need as raw values, without building a Row per id."""
-
 import typing as t
 from pathlib import Path
 
@@ -70,14 +68,14 @@ def test_custom_parsing_still_builds_the_ids(tmp_path: Path, monkeypatch: pytest
         db.define(DeleteItem)
         for name in "abc":
             DeleteItem.insert(name=name)
-        db.delete_item.id.filter_out = lambda value: value * 10  # cache dependencies are stored under these ids
+        db.delete_item.id.filter_out = lambda value: value * 10
         query = DeleteItem.where(DeleteItem.name != "").cache()
         assert sorted(r.name for r in query.collect()) == ["a", "b", "c"]
         assert query.collect().metadata["cache"]["status"] == "cached"
 
         assert db(db.delete_item.name == "a").delete() == 1
-        assert sorted(r.name for r in query.collect()) == ["b", "c"]  # the cache hook found the dependency
-        assert DeleteItem.where(name="b").delete() == [20]  # custom parsing produced the returned id
+        assert sorted(r.name for r in query.collect()) == ["b", "c"]
+        assert DeleteItem.where(name="b").delete() == [20]
     finally:
         db.close()
 

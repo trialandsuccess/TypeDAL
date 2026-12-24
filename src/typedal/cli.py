@@ -128,9 +128,9 @@ def _get_question[T](prop: str, annotation: t.Type[T]) -> AnyDict | None:  # pra
 
 def _only_from_environment(config: TypeDALConfig, config_file: str | None, section: AnyDict) -> set[str]:
     """
-    Return settings from the environment or `.env` that are absent from `[tool.typedal]`.
+    Return the settings that come from the environment or `.env` instead of `[tool.typedal]`.
 
-    Setup leaves those settings in place and writes only project settings to pyproject.toml.
+    Setup leaves them there and writes only project settings to `pyproject.toml`.
     """
     without_env = load_config(config_file, _use_env=False)
     in_section = {key.replace("-", "_") for key in section}
@@ -337,19 +337,18 @@ def generate_migrations(
 @contextlib.contextmanager
 def _as_environment(config: "MigrateConfig") -> Generator[None]:
     """
-    Make the environment match this config.
+    Temporarily put the migration settings in the environment.
 
-    When edwh-migrate runs, it rereads its options from the environment and gives them precedence over the supplied
-    config.
+    edwh-migrate reads its options again when it runs and gives environment values precedence over the supplied config.
     """
     before = dict(os.environ)
     options = {
         name.upper(): value
         for name, value in asdict(config, with_top_level_key=False).items()
-        # TypeDAL has no setting for these, so they can only come from the environment
+        # leave migration ordering and `use_typedal` to the environment because TypeDAL has no settings for them
         if value is not None and name not in ("migration_ordering_mode", "use_typedal")
     }
-    options["DB_URI"] = config.migrate_uri  # another name for the same option
+    options["DB_URI"] = config.migrate_uri
     for name in before:
         if name.upper() in options:
             del os.environ[name]

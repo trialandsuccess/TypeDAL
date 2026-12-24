@@ -1,5 +1,3 @@
-"""Runs the cases for one backend in this process and returns raw measurements."""
-
 import gc
 import statistics
 import tempfile
@@ -13,16 +11,15 @@ from . import schema
 from .cases import CASES, Case, Ctx
 
 PROFILES: dict[str, dict[str, t.Any]] = {
-    # official scoring profile
     "full": {"sizes": [1, 10, 100, 1_000, 10_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # adds a size of 100k rows to `full` and requires several GB of free memory
+    # adds a 100,000-row case to `full` and needs several GB of free memory
     "large": {"sizes": [1, 10, 100, 1_000, 10_000, 100_000], "min_reps": 5, "max_reps": 30, "budget_s": 1.0},
-    # use for quick runs during development. Avoid using the results to support performance claims.
+    # Use this profile for quick runs during development. Avoid using its timings to support performance claims.
     "quick": {"sizes": [100, 10_000], "min_reps": 3, "max_reps": 10, "budget_s": 0.3},
-    # verifies one repetition per cell as a correctness smoke test without producing useful timings
+    # checks correctness with one run per benchmark configuration
     "check": {"sizes": [1, 10, 1_000], "min_reps": 1, "max_reps": 1, "budget_s": 0.0, "warmup": 0},
 }
-SLOW_CELL_S = 1.0  # use only `SLOW_MIN_REPS` measured repetitions if the warm-up takes longer than this threshold
+SLOW_CELL_S = 1.0
 SLOW_MIN_REPS = 3
 MEMORY_MIN_N = 1_000
 
@@ -89,7 +86,7 @@ def run_cell(
         c0, t0 = time.process_time_ns(), time.perf_counter_ns()
         result = fn(ctx, state)
         t1, c1 = time.perf_counter_ns(), time.process_time_ns()
-        case.verify(ctx, db, state, result)  # raises on wrong results
+        case.verify(ctx, db, state, result)
         del result
         return t1 - t0, c1 - c0
 
@@ -145,14 +142,12 @@ def run_cell(
 
 
 def _plan(backend: str, st: Settings) -> list[tuple[Case, int, str, bool]]:
-    """Return the (case, n, variant, measure_memory) cells in the order they will run."""
     plan = []
     for case in CASES:
         if st.cases and case.name not in st.cases:
             continue
         sizes = [n for n in case.sizes or st.sizes if not case.max_n or n <= case.max_n.get(backend, n)]
         for n in sizes:
-            # run one `tracemalloc` pass for each case and variant at the case's largest size
             memory = st.memory and n == max(sizes) and n >= MEMORY_MIN_N
             for variant in case.variants:
                 if not st.variants or variant in st.variants:
@@ -186,7 +181,7 @@ def run_backend(backend: str, pg_uri: str | None, st: Settings, log: t.Callable[
                 prefix = f"[{i:>3}/{len(plan)} {_clock(time.perf_counter() - started):>7}]"
                 try:
                     results.append(run_cell(ctx, case, variant, n, st, lambda m: log(prefix + m), memory=memory))
-                except Exception as e:  # log the exception and record the cell as failed
+                except Exception as e:
                     log(f"{prefix}  {case.name:<20} {variant:<16} n={n:<7} FAILED: {type(e).__name__}: {e}")
                     for db in (ctx.pdb, ctx.tdb):
                         try:
