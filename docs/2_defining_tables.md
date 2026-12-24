@@ -137,8 +137,20 @@ class Child(Base):
 ```
 
 Since 7.0, redeclaring a field also updates its column definition, including settings such as the type, `notnull` or
-`length`. Run `typedal migrations.generate` and review the result before you deploy. If the parent model sets
-`readable=False` or `writable=False`, repeat those settings in the new declaration.
+`length`. When you redeclare a field, run `typedal migrations.generate` and review the result before you deploy. If the
+parent model sets `readable=False` or `writable=False`, repeat those settings in the new declaration.
+
+If your models already redeclared inherited fields before you upgraded to 7.0, the upgrade itself can change those
+columns. `migrations.generate` uses the installed version of TypeDAL to read both versions of your model code, so it
+can't show changes caused by the upgrade itself. Run the code below with each version of TypeDAL and compare the output:
+
+```python
+for table in db:
+    for field in table:
+        print(field, field.type, field.length, field.notnull, field.unique)
+```
+
+Write a migration for any differences before you deploy.
 
 ### Unknown names
 
