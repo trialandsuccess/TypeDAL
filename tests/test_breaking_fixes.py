@@ -1,4 +1,4 @@
-"""Tests for fixes that existing code can notice. The docs mark each of them as BREAKING."""
+"""Tests for fixes that existing code can notice."""
 
 import asyncio
 import contextlib

@@ -135,18 +135,15 @@ class Child(Base):
     score = TypedField(int, default=2)
 ```
 
-> **BREAKING after 6.1.4:** the inherited declaration used to take precedence, so redeclaring a field had no effect. If
-> your models redeclare fields, column settings such as type, `notnull` and `length` can change. Run
-> `typedal migrations.generate` and review the result before you deploy. Repeat `readable=False` or `writable=False` for
-> fields hidden or protected in the parent.
+Since 7.0, redeclaring a field also updates its column definition, including settings such as the type, `notnull` or
+`length`. Run `typedal migrations.generate` and review the result before you deploy. If the parent model sets
+`readable=False` or `writable=False`, repeat those settings in the new declaration.
 
 ### Unknown names
 
-`MyTable.no_such_field` raises an `AttributeError`, so `hasattr(MyTable, name)` and `getattr(MyTable, name, default)` work as
-for any class.
-
-> **BREAKING after 6.1.4:** accessing an unknown attribute used to return `None`. Code that relies on this, such as
-> `if MyTable.deleted_at:` in a shared mixin, has to use `getattr(MyTable, "deleted_at", None)`.
+Since 7.0, `MyTable.no_such_field` raises an `AttributeError`. You can use `hasattr(MyTable, name)` to check for a field
+or `getattr(MyTable, name, default)` to supply a default. In shared code such as a mixin, use
+`getattr(MyTable, "deleted_at", None)` if only some models have the field.
 
 ### One model on several databases
 
@@ -155,8 +152,8 @@ A model class belongs to the database that defined it last. For an earlier datab
 operations that go through the model, such as loading a relationship or calling `render()`, use the database that
 defined the model last.
 
-> **BREAKING after 6.1.4:** `db1.person.insert()` and other writes through the table of an earlier database now go to `db1`.
-> They used to go to the database that defined the model last.
+Since 7.0, writes through the table of an earlier database also go to that database. For example, `db1.person.insert()`
+writes to `db1`.
 
 # Hooks
 

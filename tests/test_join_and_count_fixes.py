@@ -1,4 +1,4 @@
-"""Tests for joins, counts, rows, inheritance and hooks. The docs mark what existing code can notice as BREAKING."""
+"""Tests for joins, counts, rows, inheritance and hooks."""
 
 import copy
 import functools

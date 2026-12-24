@@ -176,17 +176,13 @@ related table. In this example, `Tag` is connected to `Post` and vice versa via 
 use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly), since these use
 aliases under the hood, which prevents conflicts when joining the same table multiple times.
 
-A relationship with `on` uses a left join by default. If you request an inner join with `join="inner"` or
+A relationship with `on` uses a left join by default. Since 7.0, if you request an inner join with `join="inner"` or
 `.join("tags", method="inner")`, every join in the relationship's list uses an inner join, so only matching rows remain.
 
-> **BREAKING after 6.1.4:**
->
-> - `join="inner"` and `method="inner"` were ignored for relationships with `on`, so rows without a match were included.
-> - A left join using `condition` through a pivot table used to combine every row with every row of the pivot table. It
->   returned no rows if the pivot table was empty. `where(Post.id == None)` also returned tags that had posts.
-> - `Tagged.join("tag.posts")` now loads all posts for the tag. It used to load just the post for that `Tagged` row, or
->   none. This applies when a `condition` or `condition_and` compares the query's starting table with both sides of the
->   join.
+A left join with a `condition` through a pivot table keeps rows without a match, even if the pivot table is empty.
+
+`Tagged.join("tag.posts")` loads all posts for the tag. This applies when a `condition` or `condition_and` compares the
+query's starting table with both sides of the join.
 
 ## Lazy Loading and Explicit Relationships
 
@@ -214,9 +210,9 @@ If `lazy=None` (the default), the relationship uses the database's default lazy 
 `TypeDAL`'s `lazy_policy` option (see [7. Advanced Configuration](./7_configuration.md) for configuration details),
 which defaults to `"tolerate"`.
 
-> **BREAKING after 6.1.4:** the policy also applies when a relationship shares its name with a table that references the
-> current table, as `sidekick` does above. Without a join, `hero.sidekick` used to return PyDAL's `Set` of referencing
-> rows. You can still get that set as `hero._row.sidekick`, or as `hero.sidekick` if no relationship has that name.
+Since 7.0, the policy also applies when a relationship and a table that references the current table share a name, such
+as `sidekick` in the example above. Use `hero._row.sidekick` to get PyDAL's `Set` of referencing rows. If no
+relationship has that name, you can use `hero.sidekick`.
 
 ### Explicit Relationships
 

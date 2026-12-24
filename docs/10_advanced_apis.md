@@ -159,11 +159,11 @@ row, errors = User.validate_and_update_or_insert(User.email == "a@example.com", 
 Behavior notes:
 
 - `update_or_insert(...)` returns the resulting instance.
-
-> **BREAKING after 6.1.4:** a column named `key` is an ordinary column in `Model(key=...)`, `update_or_insert(key=...)`,
-> `update_or_insert({"key": ...})` and `validate_and_update({"key": ...})`. These calls used to treat its value as the
-> row ID.
 - `validate_and_*` methods return `(instance_or_none, errors_or_none)`.
+
+Since 7.0, if a table has a column named `key`, `Setting(key="theme")` looks up the row whose `key` is `"theme"`.
+`update_or_insert(key=...)`, `update_or_insert({"key": ...})` and `validate_and_update({"key": ...})` also treat `key`
+as a column name. Use `Setting(1)` to look up a row by its ID.
 
 ## Reordering table fields
 

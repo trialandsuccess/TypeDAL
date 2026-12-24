@@ -93,12 +93,13 @@ Can be used in multiple ways:
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
 
-> **BREAKING after 6.1.4:** `.where()` uses the lambda's return value unless it is `None`.
-> - `False` matches no rows. It used to be ignored, so `lambda row: flag and row.x == 1` returned every row when `flag`
->   was `False`. Use `lambda row: row.x == 1 if flag else None` to apply the filter only when `flag` is set.
-> - Any other value that isn't a condition raises a `ValueError`. An empty string, `0` or an empty list used to be
->   ignored, as in `lambda row: search and row.name == search`. A string with SQL used to work. Use
->   `db.sql_expression()` for that.
+Since 7.0, the result of a `.where()` lambda determines how the query filters rows.
+
+- Return `None` to skip the condition. To filter only when `flag` is set, use
+  `lambda row: row.x == 1 if flag else None`.
+- Return `False` to match no rows.
+- Return a condition to filter by it. Other values, such as an empty string, `0`, an empty list or a string with SQL,
+  raise a `ValueError`. For raw SQL, use `db.sql_expression()`.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -166,10 +167,9 @@ Person.where(expr).collect()
 
 Expressions can be used in `where()`, `select()`, `orderby()`, and other query methods.
 
-> **BREAKING after 6.1.4:** TypeDAL wraps a raw expression in parentheses when combining it with other conditions.
-> `.where(owner=1).where(db.sql_expression("a OR b"))` now means `owner = 1 AND (a OR b)`. The same applies to
-> `update()`, `delete()`, `condition_and=` and `db(query & expression)`. It used to mean `(owner = 1 AND a) OR b`. The
-> generated SQL text changes too.
+Since 7.0, TypeDAL wraps a raw expression in parentheses when it combines the expression with other conditions. For
+example, `.where(owner=1).where(db.sql_expression("a OR b"))` means `owner = 1 AND (a OR b)`. The same applies to
+`update()`, `delete()`, `condition_and=` and `db(query & expression)`.
 
 ### join
 
@@ -209,19 +209,6 @@ published.join("articles.comments")  # still an inner join, with only published 
 You can combine `select(join=..., left=...)` with relationships. In the join conditions, a plain table reference refers
 to the table joined through the relationship, as in `where()`. If several relationships join the same table, TypeDAL
 raises `AliasedTableMismatchError`.
-
-> **BREAKING after 6.1.4:** TypeDAL now applies all joins and join options that you ask for, so queries can return
-> different rows. Before:
->
-> - `join(method=..., condition_and=...)` ignored both arguments when you omitted the relationship names.
-> - `condition_and` was ignored for relationships with `on=`. For `"articles.comments"`, it applied to the articles
->   instead of the comments.
-> - A query as `condition` combined every row with every other row, and a query as `condition_and` was ignored.
-> - Joining a relationship again dropped its earlier nested relationships and options.
-> - An inner join nested under a left join combined every row with every other row or raised `ImplicitCrossJoinError`.
-> - `select(left=...)` was ignored next to any joined relationship, and `select(join=...)` next to a relationship with
->   an inner join.
-> - Selecting fields from an unrelated table next to a `join()` did not raise an `ImplicitCrossJoinError`.
 
 For more details about relationships and joins, see [4. Relationships](./4_relationships.md).
 
@@ -277,11 +264,9 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
 
-> **BREAKING after 6.1.4:** the query builder's `delete()` and `update()` affect only the rows selected by `limitby` in
-> `orderby` order. These are the same rows `collect()` returns, so inner joins affect which rows fall within the limit.
-> Previously, both methods ignored the limit and affected every matching row. A builder with `groupby` or `having`
-> raises a `ValueError` because neither applies to writes. `_delete()` and `_update()` also select row IDs when a limit
-> is set.
+Since 7.0, `delete()` and `update()` on a query builder affect only the rows within `limitby`. These are the same rows
+that `collect()` returns, so `orderby` and inner joins affect which rows fall within the limit. With `groupby` or
+`having`, both methods raise a `ValueError`.
 
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.
@@ -401,11 +386,11 @@ The Query Builder has a few operations that don't return a new builder instance:
 
 Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first()` on a model (e.g. `User.all()`).
 
-> **BREAKING after 6.1.4:** `count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct`
-> and the joins in `select(join=..., left=...)` into account. They used to ignore these options.
-> `count(distinct=<field>)` together with `groupby` or `having` raises a `ValueError`.
->
-> `rows.find()` and `rows.exclude()` return no rows when nothing matches. They used to return all of them.
+Since 7.0, `count()`, `exists()` and the totals from `paginate()` take `groupby`, `having`, `distinct` and the joins in
+`select(join=..., left=...)` into account. If you use `count(distinct=<field>)` with `groupby` or `having`, it raises a
+`ValueError`.
+
+If no rows match, `rows.find()` and `rows.exclude()` return an empty result.
 
 #### Chunking and windowed iteration
 
@@ -501,10 +486,9 @@ assert "password_hash" not in row
 
 With `.cache()`, `init` runs only for rows fetched from the database. The cache stores the rows as `init` left them.
 
-> **BREAKING after 6.1.4:** a target that isn't defined on a database itself uses the database it was last used with.
-> You can use such a target for the same table on several databases. `View.where()` and `View.count()` use the most
-> recent database. They used to keep using the first one. Using a model from another database as a target raises a
-> `ValueError`. `update_record_async()` and `delete_record_async()` always use the database that the row came from.
+Since 7.0, you can use a target that isn't defined on a database for the same table on several databases. `View.where()`
+and `View.count()` use the database where you last used the target. `update_record_async()` and `delete_record_async()`
+always use the database that returned the row. Using a model from another database as a target raises a `ValueError`.
 
 ## Update
 

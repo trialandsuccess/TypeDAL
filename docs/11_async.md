@@ -201,16 +201,15 @@ Entering the same session object again joins the outer block in the same way. Th
 as an argument to a helper that enters it. Only one task can use a session object at a time. Entering it in another task
 raises a `RuntimeError`.
 
-> **BREAKING after 6.1.4:** entering the same session object in a nested block used to discard its writes without an
-> error. Those writes now commit at the end of the outer block.
+Writes in the inner block are committed at the end of the outer block.
 
 ### Context variables
 
-> **BREAKING after 6.1.4:** code that runs on a worker thread sees the caller's `ContextVar`s, as with
-> `asyncio.to_thread()`. This applies to hooks, common filters, `where()` lambdas and `run_sync()` callbacks. They used
-> to see the default value or get a `LookupError`. A filter on the current user or tenant can now select different rows.
-> Values set on the worker thread are discarded after the call, even if the next call uses the same session.
-> `await db.run_sync(user.set, "alice")` no longer affects later calls. Set the value in the task itself.
+Since 7.0, code that runs on a worker thread sees the caller's `ContextVar` values, as with `asyncio.to_thread()`. This
+applies to hooks, common filters, `where()` lambdas and `run_sync()` callbacks.
+
+The worker discards any values set during the call, even if the next call uses the same session. For example,
+`await db.run_sync(user.set, "alice")` has no effect on later calls. Set the value in the calling task.
 
 ## Concurrency and connections
 
