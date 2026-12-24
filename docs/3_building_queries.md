@@ -107,6 +107,48 @@ When using multiple `.where()` calls, they will be ANDed together:
 When passing multiple arguments to a single `.where()`, they will be ORed:
 `.where({"id": 5}, {"id": 6})` equals `(table.id == 5) | (table.id == 6)`
 
+#### Searching in lists
+
+`contains()` finds rows by the items in a list. It works on `list[str]` and `list[int]` fields and on
+[PostgreSQL arrays](./2_defining_tables.md#postgresql-arrays). This is how it works on an `ArrayField`:
+
+```python
+Article.where(Article.tags.contains("news"))  # also finds "News"
+Article.where(Article.tags.contains(["news", "sports"]))  # any of these
+Article.where(Article.tags.contains(["news", "sports"], all=True))  # all of these
+Article.where(Article.tags.contains("news", case_sensitive=True))  # only "news", can use an index
+Article.where(Article.scores.contains(5))  # can use an index
+```
+
+It only matches whole items, and `%` and `_` are ordinary characters. An empty list matches no rows, also with
+`all=True`. An `ArrayField` has some extra methods:
+
+```python
+Article.where(Article.tags.overlaps(["news", "sports"]))  # any of these, matching case
+Article.where(Article.tags.contains_all(["news", "sports"]))  # all of these, matching case
+Article.where(Article.tags.len() > 3)  # by the number of items
+Article.where(Article.tags.like("%new%"))  # by part of an item: searches the text {news,sports}
+```
+
+Without an index, PostgreSQL reads the whole table for each search. Create a GIN index in a migration:
+
+```sql
+CREATE INDEX article_tags_idx ON article USING gin (tags);
+```
+
+These searches can use it:
+
+| search                                     | uses a GIN index |
+|--------------------------------------------|------------------|
+| `contains()` on `int` and `uuid.UUID`      | yes              |
+| `contains(..., case_sensitive=True)`       | yes              |
+| `contains_all()` and `overlaps()`          | yes              |
+| `contains()` on `str`, which ignores case  | no               |
+| `like()`, `ilike()`, `len()` and `==`      | no               |
+
+If you need a fast search that ignores case, store the items in lowercase and search for `value.lower()` with
+`case_sensitive=True`. PostgreSQL can still choose to read the whole table when it's small or when most rows match.
+
 ### select
 
 Here you can enter any number of fields as arguments: database columns by name ('id'), by field reference (Table.id),
