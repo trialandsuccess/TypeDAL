@@ -127,11 +127,6 @@ def _get_question[T](prop: str, annotation: t.Type[T]) -> AnyDict | None:  # pra
 
 
 def _only_from_environment(config: TypeDALConfig, config_file: str | None, section: AnyDict) -> set[str]:
-    """
-    Return the settings that come from the environment or `.env` instead of `[tool.typedal]`.
-
-    Setup leaves them there and writes only project settings to `pyproject.toml`.
-    """
     without_env = load_config(config_file, _use_env=False)
     in_section = {key.replace("-", "_") for key in section}
     return {
@@ -336,11 +331,7 @@ def generate_migrations(
 
 @contextlib.contextmanager
 def _as_environment(config: "MigrateConfig") -> Generator[None]:
-    """
-    Temporarily put the migration settings in the environment.
-
-    edwh-migrate reads its options again when it runs and gives environment values precedence over the supplied config.
-    """
+    # edwh-migrate rereads environment variables at runtime and gives them priority over the supplied config
     before = dict(os.environ)
     options = {
         name.upper(): value

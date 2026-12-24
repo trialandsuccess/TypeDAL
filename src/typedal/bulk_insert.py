@@ -77,7 +77,9 @@ def _can_batch(table: Table) -> bool:
         and from_pydal(type(adapter.dialect))
         and type(table).bulk_insert is PydalTable.bulk_insert
         and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
+        # with autocommit, PyDAL keeps the rows it inserted before a failing row
         and not _autocommit(adapter.connection)
+        # a custom handler may expect to see one INSERT per row
         and not _custom_handlers(adapter)
         and not any(_custom_type(field.type) for field in table)
         and not hasattr(table, "_on_insert_error")
@@ -111,20 +113,10 @@ def _plain_table(table: Table, values: list[t.Any]) -> bool:
 
 
 def _custom_handlers(adapter: t.Any) -> bool:
-    """
-    Check for custom execution handlers, which may count or inspect each INSERT.
-
-    Batching gives those handlers one statement per batch.
-    """
     return any(handler not in _BUILTIN_HANDLERS for handler in adapter.execution_handlers)
 
 
 def _autocommit(connection: t.Any) -> bool:
-    """
-    Check whether each statement commits independently.
-
-    If it does, PyDAL's row-by-row loop keeps the rows it inserted before a failure.
-    """
     if isinstance(connection, sqlite3.Connection) and connection.isolation_level is None:
         return True
     return getattr(connection, "autocommit", False) is True
@@ -193,17 +185,10 @@ def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:
 
 
 def _needs_binding(row_values: t.Any, rendered: str) -> bool:
-    """Check whether a row needs bound parameters for a NUL character, NaN, or infinity."""
     return "\x00" in rendered or any(isinstance(value, float) and not math.isfinite(value) for _, value in row_values)
 
 
 def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.Iterator[tuple[str, t.Any]]:
-    """
-    Yield inserts in row order: `(sql, None)` for a batch, or `("", row)` for a row PyDAL has to insert alone.
-
-    If a row can't be rendered, yield the rows before it first, because PyDAL's row-by-row loop would have inserted
-    them.
-    """
     adapter = table._db._adapter
     render = _row_renderer(adapter)
     max_bytes = _max_sql_bytes(adapter.connection)
@@ -222,6 +207,7 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
                 # force a single-row insert so PyDAL can bind the row's parameters
                 size = max_bytes + 1  # pragma: no cover - only on newer PyDAL
         except Exception:
+            # insert the rows before the failing one, as PyDAL does
             if batch:
                 yield prefix + ",".join(batch) + suffix, None
             raise
@@ -235,6 +221,7 @@ def _statements(table: Table, values: list[t.Any], returning: list[t.Any]) -> t.
             batch_bytes = len((prefix + suffix).encode())
 
         if not row_values or batch_bytes + size > max_bytes:
+            # yield empty SQL to have PyDAL insert this row on its own
             yield "", row_values
             continue
         batch.append(rendered)
@@ -257,8 +244,8 @@ def bulk_insert_rows(
     if not _can_batch(table):
         return None
 
-    # PyDAL prepares every row's defaults and computed fields before running any before-insert hooks. It inserts the
-    # rows before running any after-insert hooks.
+    # Follow PyDAL's order. Compute defaults for every row, run all before-insert hooks, insert all rows, then run all
+    # after-insert hooks.
     adapter = table._db._adapter
     data = [table._fields_and_values_for_insert(item) for item in items]
     if any(hook(row) for row in data for hook in table._before_insert):

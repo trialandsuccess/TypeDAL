@@ -131,12 +131,6 @@ _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert],
 
 
 def _conversion(adapter: SQLAdapter, field_type: t.Any, field_itype: str) -> tuple[frozenset[type], Convert | None]:
-    """
-    Return `(unchanged, convert)` for a column's `adapter.parse_value` shortcut.
-
-    Keep values whose exact types are in `unchanged`. Use `convert` for other types in `_PLAIN_TYPES` when a converter
-    is available. Pass remaining values to `parse_value`.
-    """
     # check for the exact `str` type because an `SQLCustomType` can also be a `str`
     if type(field_type) is not str or field_type == "blob":
         return _NOTHING, None

@@ -276,15 +276,13 @@ except ImportError:
 
 
 class _PydanticFields(t.NamedTuple):
-    """Store fields for serialization and check `readable` each time because it can change."""
-
     fields: dict[str, tuple[t.Any, t.Any]]  # maps each field name to its type and model attribute
     relationship_names: frozenset[str]
-    checked: set[str]  # fields whose types have passed the Pydantic compatibility check
+    checked: set[str]
 
     def readable(self, model: type["PydanticMixin"]) -> t.Iterator[tuple[str, t.Any]]:
-        """Yield the name and type of each currently readable field."""
         for field_name, (field_type, _) in self.fields.items():
+            # check each field's `readable` setting every time because it can change
             if not model._is_readable(field_name):
                 continue
             if field_name not in self.checked:

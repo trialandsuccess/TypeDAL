@@ -143,7 +143,6 @@ def read_workers_supported(adapter: t.Any) -> bool:
 
 
 def _refuse_recycling(_adapter: t.Any) -> None:
-    """Raise an error to keep PyDAL from returning the connection to its pool."""
     raise RuntimeError("this connection must not be reused")
 
 
@@ -238,18 +237,13 @@ class ConnectionWorkerPool:
         return len(self._workers)
 
     def _add_worker(self) -> ConnectionWorker:
-        """Create a worker. The caller must hold `self._lock`."""
+        """The caller must hold `self._lock`."""
         worker = self._worker_class(self._db, f"{self._name}-{len(self._workers) + 1}")
         self._workers.add(worker)
         return worker
 
     def _claim(self, waiter: Waiter) -> ConnectionWorker | None:
-        """
-        Return an idle worker or create one if the pool has room.
-
-        If the pool is full and every worker is busy, queue `waiter` and return `None`. The caller must hold
-        `self._lock`.
-        """
+        """The caller must hold `self._lock`."""
         if self._idle:
             return self._idle.pop()
         if len(self._workers) < self._max_workers:
@@ -283,12 +277,11 @@ class ConnectionWorkerPool:
             job.future.set_exception(e)
 
     def _discard_elsewhere(self, worker: ConnectionWorker) -> None:
-        """Discard `worker` on a separate thread so the worker never has to shut itself down."""
-
         def _do_discard() -> None:
             with contextlib.suppress(Exception):
                 self.discard(worker)
 
+        # a worker can't wait for its own thread to stop
         threading.Thread(target=_do_discard, name=f"{self._name}-discard", daemon=True).start()
 
     def _run(self, worker: ConnectionWorker, job: "FlatJob[t.Any]") -> None:
@@ -552,7 +545,6 @@ class AsyncSession:
         return self._turn
 
     async def _acquire(self, turn: asyncio.Lock) -> ConnectionWorker:
-        """Return the session's worker, acquiring one if needed. The caller must hold `turn`."""
         if self._turn is turn:
             worker = self._worker or await self._db._async_workers.acquire_async()
             if self._turn is turn:
@@ -713,8 +705,6 @@ class BlockingAccessHandler(ExecutionHandler):
 
 
 class _UnsettledConnectionError(Exception):
-    """Signals `ConnectionWorkerPool._run` to discard a worker if its connection is lost or rollback fails."""
-
     def __init__(self, original: BaseException) -> None:
         self.original = original
 

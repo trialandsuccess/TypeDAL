@@ -147,11 +147,6 @@ def append_joined(record: _TypedTable | Row, name: str, value: t.Any) -> None:
 
 
 def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[int] | None]) -> None:
-    """
-    Update stored IDs after an in-place edit to a joined list, such as `post.tags.append(tag)`.
-
-    Keep any stored IDs that the join left out of the list.
-    """
     for name, before in joined.items():
         records, stored = record.__dict__.get(name), row.__dict__[name]
         if before is None or records is stored or not isinstance(records, list):
@@ -161,6 +156,7 @@ def _store_changed_lists(record: _TypedTable, row: Row, joined: dict[str, list[i
         if ids == before:
             continue
 
+        # keep the IDs of records that the join left out
         left_out = {int(idx) for idx in stored or ()}.difference(before)
         if left_out:
             kept = [int(idx) for idx in stored if int(idx) in left_out or int(idx) in ids]
@@ -267,12 +263,7 @@ class TableMeta(type):
         self._upsert_hook_registrations = []
 
     def _borrow(self, db: TypeDAL, table: Table, permissions: Permissions | None) -> None:
-        """
-        Bind a `collect_into` target to another model's table.
-
-        The target can also move to the same table in another database. Assign attributes directly because `__setattr__`
-        would copy the target's permissions to that table.
-        """
+        # `setattr` would also change the permissions of the table
         type.__setattr__(self, "_relationships", self._relationships or {})
         type.__setattr__(self, "_permissions", merge_permissions(permissions))
         type.__setattr__(self, "_upsert_hook_registrations", [])
@@ -374,9 +365,7 @@ class TableMeta(type):
         return self(row)
 
     def _find(self: t.Type[T_MetaInstance], row_or_id: t.Any) -> T_MetaInstance | None:
-        """
-        Load a model instance without checking read permission so write methods can return the row they wrote.
-        """
+        """Skip the read permission check. Use only in methods that return the row they wrote."""
         if row_or_id is None or isinstance(row_or_id, (Row, TypedTable)):
             return self(row_or_id)
         row = self._ensure_table_defined()(row_or_id)
@@ -999,12 +988,6 @@ class TableMeta(type):
     def _refuse_csv_updates(
         self, table: Table, unique: str, transform: t.Callable[[AnyDict], AnyDict] | None
     ) -> t.Callable[[AnyDict], AnyDict]:
-        """
-        Wrap a CSV `transform` to reject lines that would update an existing row.
-
-        PyDAL matches imported lines to existing rows by `unique`.
-        """
-
         def checked(line: AnyDict) -> AnyDict:
             if unique in line and table._db(table[unique] == line[unique]).count():
                 require_permission(self._permissions, "update")
@@ -1898,11 +1881,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         return await run_async(cls._ensure_db(), update, query, **fields)
 
     def _own_db(self) -> TypeDAL:
-        """
-        Return the database this row came from.
-
-        The model may now be bound to a different database.
-        """
+        # use the record's database because the model may now be bound to a different one
         updater = self._row.get("update_record") if self._row else None
         return updater.db if isinstance(updater, RecordUpdater) else type(self)._ensure_db()
 

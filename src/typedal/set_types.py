@@ -97,11 +97,6 @@ def as_query(db: DAL, condition: Expression | str, ignore_common_filters: bool |
 
 
 def _contains_raw_sql(node: object) -> bool:
-    """
-    Check for raw SQL anywhere in the query.
-
-    Raw SQL can refer to tables that PyDAL can't identify from the query.
-    """
     if not isinstance(node, (PydalQuery, PydalExpression)) or isinstance(node, PydalField):
         return False
     if isinstance(node.op, str) or getattr(node.op, "__name__", None) == "raw":

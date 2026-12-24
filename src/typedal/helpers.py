@@ -68,23 +68,15 @@ def _cls_annotations(c: type) -> dict[str, type]:  # pragma: no cover
 
 
 def _merge_mro(cls: type, contents: t.Callable[[type], t.Mapping[str, t.Any]]) -> AnyDict:
-    """
-    Merge a class's own and inherited contents.
-
-    For duplicate names, take the value closest to `cls` in the MRO. Keep the name order from the reversed MRO to
-    preserve column order.
-    """
     per_class = [contents(c) for c in reversed_mro(cls)]
     nearest: AnyDict = {}
     for found in per_class:
         nearest.update(found)
+    # the order of the merged fields determines the table's column order
     return {name: nearest[name] for name in ChainMap(*per_class)}  # type: ignore
 
 
 def _all_annotations(cls: type) -> dict[str, type]:
-    """
-    Collect the annotations of cls and its superclasses.
-    """
     return _merge_mro(cls, _cls_annotations)
 
 

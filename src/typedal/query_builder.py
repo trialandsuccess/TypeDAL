@@ -86,9 +86,9 @@ class JoinedTable:
     tablename: str  # the original, unaliased table name
     aliased: bool
     relation: Relationship[t.Any]
-    parent: t.Any  # this table joins to the builder's model or to another relationship's table
+    parent: t.Any
     inner: bool  # always False below a left join, because an inner join there would drop rows without a related record
-    around: frozenset[str]  # the names of the root table and the tables of ancestor relationships
+    tables_above: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -97,7 +97,6 @@ class Joins:
 
     inner: list[Expression | Table]
     left: list[Expression | Table]
-    # include these left join conditions on the root table in the count query's WHERE clause
     left_conditions: list[QueryLike]
 
 
@@ -240,12 +239,6 @@ def _link_alias(table: Table, path: str) -> Table:
 
 
 def _as_join_condition(condition: t.Any, option: str) -> t.Callable[[t.Any, t.Any], t.Any]:
-    """
-    Convert `condition=` or `condition_and=` to a function that takes the parent and related table.
-
-    As in `where()`, table references without aliases resolve to the joined tables. Use a function for a self join so
-    each side has its own argument.
-    """
     if isinstance(condition, Expression) and is_raw_sql(condition):
         condition = as_query(condition.db, condition)
     if not isinstance(condition, Query):
@@ -269,11 +262,6 @@ def _joined_again(
     condition_and: Condition,
     replaces: bool = False,
 ) -> Relationship[t.Any]:
-    """
-    Merge repeated joins of the same relationship and keep nested relationships from both.
-
-    Use the latest value supplied for each option. Apply `condition_and` only at the specified level of the path.
-    """
     joined = (new if replaces else old).clone()
     joined.join = new.join if method or (replaces and new.on) else old.join
     given = condition_and is not None and new.condition_and is condition_and
@@ -295,11 +283,6 @@ def _all_of(parts: list[t.Any]) -> t.Any:
 
 
 def _is_about(condition: t.Any, tables: t.AbstractSet[str]) -> bool:
-    """
-    Check whether a condition uses only columns from `tables`.
-
-    Return `False` for raw SQL or a subquery.
-    """
     if isinstance(condition, Field):
         return condition.tablename in tables
     elif isinstance(condition, (list, tuple, set)):
@@ -339,19 +322,14 @@ def _on_through(first: Table, second: tuple[t.Any, list[Table], t.Any, bool], qu
 
 
 def _join_through(table: Table, links: list[Table], condition: Query) -> Expression:
-    """
-    Build `LEFT JOIN (link JOIN table ON ...) ON ...` to join `table` together with its link tables.
-
-    An unmatched row appears once, with NULLs. Put the condition in a tuple so PyDAL skips adding the ON clause's tables
-    to FROM as cross joins.
-    """
     own = {part._tablename for part in (table, *links)}
     parts = _and_parts(condition)
     linked = [part for part in parts if _is_about(part, own)]
     rest = [part for part in parts if not _is_about(part, own)]
-    # the outer ON clause has at least one condition because a link table is compared with a table outside the group
-    on = _all_of(rest)
-    return Expression(table._db, _on_through, table, (on, links, _all_of(linked), use_common_filters(condition)))
+    # Wrap the conditions in a tuple. Otherwise PyDAL adds the tables it finds in ON to FROM, causing a cross join.
+    return Expression(
+        table._db, _on_through, table, (_all_of(rest), links, _all_of(linked), use_common_filters(condition))
+    )
 
 
 def _in_order(joins: list[Expression | Table]) -> list[Expression | Table]:
@@ -385,9 +363,8 @@ def _as_fields(db: TypeDAL, args: list[t.Any]) -> list[t.Any]:
 
 
 def _with_name(field: Expression, name: str) -> Expression:
-    # PyDAL wraps a string in an expression with no first operand and a callable operator
-    is_text = field.first is None and callable(field.op)
-    if getattr(field.op, "__name__", None) == "_as" or (is_text and _HAS_ALIAS.search(str(field))):
+    is_plain_string = field.first is None and callable(field.op)
+    if getattr(field.op, "__name__", None) == "_as" or (is_plain_string and _HAS_ALIAS.search(str(field))):
         return field
     return field.with_alias(name)
 
@@ -1115,21 +1092,21 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         parent: t.Any,
         path: str,
         parent_inner: bool,
-        around: frozenset[str],
+        tables_above: frozenset[str],
         own: set[str],
         joined: list[JoinedTable],
     ) -> None:
         table, aliased = self._join_table(relation, key, parent, own)
         tablename = relation.get_table(self._get_db())._tablename
         inner = parent_inner and (relation.join or DEFAULT_JOIN_OPTION) == "inner"
-        entry = JoinedTable(path, t.cast(Table, table), tablename, aliased, relation, parent, inner, around)
+        entry = JoinedTable(path, t.cast(Table, table), tablename, aliased, relation, parent, inner, tables_above)
         joined.append(entry)
 
         if relation.nested:
-            around |= {entry.table._tablename}
+            tables_above |= {entry.table._tablename}
             for nested_name, nested in relation.nested.items():
                 self._collect_joined_tables(
-                    nested, nested_name, table, f"{path}.{nested_name}", inner, around, own, joined
+                    nested, nested_name, table, f"{path}.{nested_name}", inner, tables_above, own, joined
                 )
 
     def _alias_rewrites(self, joined: list[JoinedTable]) -> dict[str, Table]:
@@ -1232,17 +1209,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return [join for join in left_joins if _name_of(join) in required]
 
     def _build_joins(self, resolved: ResolvedQuery, *used: t.Any, left: bool = True) -> Joins:
-        """
-        Build ON expressions for relationship joins and joins passed to `select(join=..., left=...)`.
-
-        Pass fields and options that reference joined tables in `used`. Pass `left=False` to omit left joins.
-        """
         own_inner = _as_join_list(self.select_kwargs.get("join"))
         own_left = _as_join_list(self.select_kwargs.get("left")) if left else []
         joins = Joins([], [], [])
         entries = [entry for entry in resolved.joined if left or entry.inner]
 
-        # reserve the link table names from `on=` joins before naming the other joins
+        # build the `on=` joins first to reserve the link table names they choose
         own = self._own_join_names()
         given = {entry.path: self._on_joins(entry, own) for entry in entries if entry.relation.on}
         taken = own | {entry.table._tablename for entry in entries}
@@ -1264,11 +1236,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     @staticmethod
     def _on_joins(entry: JoinedTable, own: set[str]) -> list[Expression]:
-        """
-        Build the joins for an `on=` relationship and apply its `condition_and` to the related table's join.
-
-        Use aliases for tables in `own` because `select()` already joins them by name.
-        """
         relation = entry.relation
         on = relation.on(entry.parent, entry.table)  # ty: ignore[not-callable, invalid-argument-type]
         joins = [join for join in (on if isinstance(on, list) else [on]) if isinstance(join, Expression)]
@@ -1297,13 +1264,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         own: set[str],
         taken: set[str],
     ) -> tuple[Query, list[Table]]:
-        """
-        Return the relationship's join condition and its link tables.
-
-        The condition compares each link table with the parent, as with `Tagged` in
-        `(Tagged.tag == tag.id) & (Tagged.article == article.id)`. Each link table belongs to this join, so give it an
-        alias if its name is already in `taken`.
-        """
         relation, parent, table = entry.relation, entry.parent, entry.table
         if not relation.condition:
             raise ValueError(f"Relationship {entry.path!r} has no condition to join on")
@@ -1323,12 +1283,12 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         above = t.cast(str, parent._tablename)
         again = {
             other
-            for other in names & entry.around
+            for other in names & entry.tables_above
             if other != above and _compares(_and_parts(condition), other, above, name)
         }
-        around = entry.around - again
-        anchors = {_find_table(parents, other) for other in names & around}
-        others = names - around - {name}
+        tables_above = entry.tables_above - again
+        anchors = {_find_table(parents, other) for other in names & tables_above}
+        others = names - tables_above - {name}
         links = {other for other in others if other in again or _find_table(parents, other) in anchors}
         links -= self._elsewhere(resolved, own) - again if links else set()
         if not links:
@@ -1366,8 +1326,8 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             # so PyDAL can find it by name. Newer PyDAL always needs this, because it can't translate the grouped join
             # from `_join_through`.
             parts = _and_parts(condition)
-            near = [part for part in parts if _is_about(part, names | entry.around)]
-            far = [part for part in parts if not _is_about(part, names | entry.around)]
+            near = [part for part in parts if _is_about(part, names | entry.tables_above)]
+            far = [part for part in parts if not _is_about(part, names | entry.tables_above)]
             if len(links) == 1 and near and far:
                 split = [copy.copy(_all_of(near)), copy.copy(_all_of(far))]
                 for part in split:
@@ -1380,9 +1340,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
     def _check_own_joins(
         self, given: list[Expression | Table], joins: Joins, own: set[str], resolved: ResolvedQuery
     ) -> None:
-        """
-        Reject a `select()` join that would create a cross join by referencing a table missing from the query.
-        """
         known = own | {_name_of(join) for join in (*joins.inner, *joins.left)} | resolved.rewrites.keys()
         known |= _walk_tables(resolved.query, set(), {}) | {self._ensure_table_defined()._tablename}
         known |= {table._ensure_table_defined()._tablename for table in self.cross_joins}
@@ -1403,12 +1360,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         own: set[str],
         resolved: ResolvedQuery,
     ) -> None:
-        """
-        Combine the joins from `select(join=..., left=...)` with the relationship joins.
-
-        In a `select()` join condition, use the relationship's alias for an unaliased table unless `select()` joins that
-        table itself.
-        """
         tables = {name: table for name, table in resolved.rewrites.items() if name not in own}
         self._check_own_joins([*inner, *left], joins, own, resolved)
 
@@ -1566,28 +1517,21 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return load_from_cache(key, self._get_db())
 
     def _cache_key_query(self) -> str:
-        """
-        Return query SQL for the cache key, using relationship paths in place of aliases that vary by process.
-
-        Include the common and tenant filters PyDAL applies at execution time because they can vary by request.
-        """
         resolved = self._resolve()
         query = resolved.query
         for table in self.cross_joins:
             query &= table.id > 0
+        # include common and tenant filters in the cache key because they can change between requests
         if use_common_filters(query):
             adapter = self._get_db()._adapter
             query = adapter.common_filter(query, list(adapter.tables(query).values()))
 
+        # alias names differ per process
         return _replace_names(query, _alias_paths(resolved.joined))
 
     def _cache_key_options(self) -> AnyDict:
-        """
-        Return the select options for the cache key, keeping the order of an `orderby` list.
-
-        The cache key ignores the order of lists.
-        """
         options: AnyDict = {**self.select_kwargs}
+        # the cache key ignores list order, so encode the `orderby` terms as a string to preserve their order
         if isinstance(orderby := options.get("orderby"), (list, tuple)):
             options["orderby"] = " then ".join(map(str, orderby))
         return options
@@ -1767,11 +1711,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         )
 
     def _restrict_instances(self, instances: t.Iterable[_TypedTable], into: t.Type[_TypedTable]) -> None:
-        """
-        Give the instances that `collect_into()` returns the permissions of their source table.
-
-        The target class can be used with several databases, so its own permissions can be different.
-        """
         if into is self.model:
             return
         permissions = merge_permissions(self.model._permissions)
@@ -1826,6 +1765,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         # Build joins and handle field selection
         options = [select_kwargs.get(option) for option in ("orderby", "groupby", "having")]
         joins = self._build_joins(resolved, query, _as_fields(self._get_db(), select_args), *options)
+        # check the requested fields before `_select_related_fields` turns them into strings
         given = self._checked_fields(resolved, select_args)
         select_args = self._select_related_fields(select_args, joined)
 
@@ -1846,11 +1786,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
 
     @staticmethod
     def _checked_fields(resolved: ResolvedQuery, select_args: list[t.Any]) -> list[t.Any]:
-        """
-        Return fields for _validate_joins before _update_select_args_with_alias turns them into strings.
-
-        Skip fields that reference tables already covered by relationship joins.
-        """
         joined = {entry.tablename for entry in resolved.joined}
         fields = [resolved.rewrite(arg) for arg in select_args if not isinstance(arg, str)]
         return [field for field in fields if joined.isdisjoint(_walk_tables(field, set(), {}))]
@@ -2135,7 +2070,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         joins: Joins,
         joined: list[JoinedTable],
     ) -> str:
-        """COUNT over a subquery, since pydal's count() can't LEFT JOIN."""
         self._validate_joins(query, [], [self.model.id], {"join": joins.inner, "left": joins.left}, joined)
         options: SelectKwargs = {"distinct": bool(distinct)}
         if joins.left:
@@ -2158,11 +2092,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         # subquery is generated by pydal
 
     def _count_groups_sql(self, db: TypeDAL, distinct: bool | Field | TypedField[t.Any], records: bool = False) -> str:
-        """
-        Build SQL to count `groupby` groups that pass `having`.
-
-        With `records` enabled, count distinct root table records in those groups.
-        """
         if isinstance(distinct, (Field, Expression)):
             raise ValueError("count(distinct=<field>) can't be combined with groupby or having")
 
@@ -2261,7 +2190,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         return self.__execute_count(db, query, distinct)
 
     def __limit(self, limit: int, page: int = 1) -> "QueryBuilder[T_MetaInstance]":
-        """Limit the query to one page and leave the page count to __paginate."""
         metadata: Metadata = {}
         if (cache := self.metadata.get("cache")) and cache.get("enabled"):
             # reload the cached page when the number of matching rows changes
@@ -2387,11 +2315,9 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         to: t.Any = None,
     ) -> bool:
         """
-        Check whether a read worker can run this query, and run it again if the database rejects it.
+        Queries can run again if the database rejects them on a read worker.
 
-        The query may only send SELECTs and may not run application code, except to build the query. This rules out
-        caching, hooks, `init` callbacks, custom parsing, models that build their own instances, `for_update` and custom
-        execution handlers.
+        Allow only SELECTs, and run application code only while building the query.
         """
         db = self._get_db()
         if db._async_readers is None:

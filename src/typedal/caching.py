@@ -200,11 +200,6 @@ def _determine_dependencies(instance: TypedRows[t.Any], rows: Rows, depends_on: 
 
 
 def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
-    """
-    Return SQL that yields a row if any cache entry depends on `table`.
-
-    Return None when the dependency check needs the regular invalidation path.
-    """
     adapter = db._adapter
     if not isinstance(adapter, SQLAdapter) or not from_pydal(type(adapter)):
         return None
@@ -222,7 +217,6 @@ def _dependency_probe_sql(db: "TypeDAL", table: str) -> str | None:
 
     from .core import TypeDAL  # import locally to avoid a circular import with `core`
 
-    # the default `where` builds the same SQL every time, so it can be reused
     remember = type(db).where is TypeDAL.where
     known: dict[str, tuple[t.Any, t.Any, str]] = vars(db).setdefault("_typedal_dependency_probes", {})
     if remember and (found := known.get(table)) and found[0] is cache_table and found[1] is dep_table:
@@ -720,14 +714,9 @@ def calculate_stats(db: "TypeDAL") -> Stats[GenericStats]:
 
 
 def _memoize_key(value: t.Any) -> str:
-    """
-    Represent an argument in the cache key for a memoized function.
-
-    Include the row's data as well as its ID. Two loads of the same row can return different fields or related rows, for
-    example when a common filter applies.
-    """
     if isinstance(value, TypedTable):
-        # `dict()` uses `keys()`, which includes joined relationships and methods such as `update_record`
+        # Include the row data in the cache key because the same row can be loaded with different fields or related
+        # rows. Leave out methods such as `update_record`.
         data = {name: val for name, val in dict(value).items() if not (callable(val) or isinstance(val, LazySet))}
         return f"{type(value).__qualname__}:{value._table}{_memoize_key(data)}"
     elif isinstance(value, TypedRows):
