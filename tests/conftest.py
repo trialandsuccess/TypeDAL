@@ -89,16 +89,17 @@ def db_uri(request: pytest.FixtureRequest, tmp_path: Path) -> str:
 @pytest.fixture
 def async_workers() -> int | None:
     """
-    The number of async workers of `db_concurrent` and `db_async`.
+    Set the number of async workers for `db_concurrent` and `db_async`.
 
-    Change it for one test with `@pytest.mark.parametrize("async_workers", [1])`, or for a file with its own fixture.
+    Use `@pytest.mark.parametrize("async_workers", [1])` for one test. Define an `async_workers` fixture in a test file
+    to set the count for that file.
     """
     return None
 
 
 @pytest.fixture
 def db_concurrent(db_uri: str, tmp_path: Path, async_workers: int | None) -> Iterator[TypeDAL]:
-    """A SQLite file or PostgreSQL, where one connection can read while another one writes."""
+    """Provide a SQLite file or PostgreSQL so one connection can read while another writes."""
     db = make_db(db_uri, tmp_path, enable_typedal_caching=False, async_workers=async_workers)
     yield db
     drop_all(db)
@@ -106,7 +107,6 @@ def db_concurrent(db_uri: str, tmp_path: Path, async_workers: int | None) -> Ite
 
 @pytest.fixture
 def db_cached(db_uri: str, tmp_path: Path) -> Iterator[TypeDAL]:
-    """The same databases as `db_concurrent`, with caching."""
     db = make_db(db_uri, tmp_path, enable_typedal_caching=True)
     yield db
     drop_all(db)
@@ -114,7 +114,6 @@ def db_cached(db_uri: str, tmp_path: Path) -> Iterator[TypeDAL]:
 
 @pytest.fixture(params=["sqlite:memory", "sqlite", "postgres"])
 def db_async(request: pytest.FixtureRequest, tmp_path: Path, async_workers: int | None) -> Iterator[TypeDAL]:
-    """The databases of `db_concurrent`, and SQLite in memory."""
     db = make_db(database_uri(request, tmp_path), tmp_path, enable_typedal_caching=False, async_workers=async_workers)
     yield db
     drop_all(db)

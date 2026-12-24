@@ -33,7 +33,8 @@ def drop_all(db: t.Any) -> None:
         db._shutdown_async_workers()
         db.rollback()
         if is_postgres(db):
-            db.executesql("SET lock_timeout = '5s';")  # a connection that a test left open would block this forever
+            # limit how long teardown waits to drop tables if a test leaves a connection open
+            db.executesql("SET lock_timeout = '5s';")
             for name in reversed(list(db.tables)):
                 db[name].drop("cascade")
             db.commit()

@@ -99,7 +99,7 @@ CACHE_MODELS = (CacheOwner, CachePet, CacheOther)
 
 @pytest.fixture
 def restored_models() -> t.Iterator[None]:
-    # cache hits set instance methods on the classes
+    # restore the model classes after each test because cache hits set instance methods on the classes
     snapshot = {model: set(model.__dict__) for model in CACHE_MODELS}
     yield
     for model, keys in snapshot.items():
