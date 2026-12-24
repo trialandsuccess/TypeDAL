@@ -142,8 +142,8 @@ def test_delete_selects_ids_through_the_execution_handlers(rdb: t.Any, statement
         # Match only TypeDAL's `select("id")`, not SQLite's internal delete lookup.
         return sum(s.startswith('SELECT id FROM "write_item" ') for s in sent)
 
-    # `_remove_cache` selects IDs on both delete paths, and `QueryBuilder.delete` selects them once more
-    assert id_selects(builder) == 2
+    # `_remove_cache` selects IDs on both delete paths; `QueryBuilder.delete` gets them from the delete itself
+    assert id_selects(builder) == 1
     assert id_selects(raw) == 1
     assert any(s.startswith('DELETE FROM "write_item"') for s in builder)
     assert any(s.startswith('DELETE FROM "write_item"') for s in raw)

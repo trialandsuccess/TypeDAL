@@ -1839,6 +1839,9 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         require_permission(getattr(self, "_permissions", None), "delete")
         row = self._ensure_matching_row()
         result = row.delete_record()
+        if not result:
+            # a before_delete hook cancelled it
+            return t.cast(int, result)
         self.__dict__ = {}  # empty self, since row is no more.
         self._row = None  # just to be sure
         self._setup_instance_methods()

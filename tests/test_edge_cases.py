@@ -13,7 +13,7 @@ from pydal import Field
 from pydal.validators import IS_NOT_EMPTY
 
 from src.typedal import TypeDAL, TypedField, TypedTable, relationship
-from src.typedal.extensions import _coerce_decimal, install_decimal_guard
+from src.typedal.extensions import _coerce_decimal, install_value_guard
 from src.typedal.helpers import all_annotations, sql_expression
 from src.typedal.mixins import HAS_UNIQUE_SLUG, SlugMixin
 from src.typedal.updates import SQLUpdateDialect
@@ -101,16 +101,16 @@ def test_decimal_coercion_passes_empty_values_to_pydal(db: TypeDAL) -> None:
     assert db(table.price == "").count() == 0
 
 
-def test_decimal_guard_is_installed_once_and_skips_adapters_without_representer(db: TypeDAL) -> None:
+def test_value_guard_is_installed_once_and_skips_adapters_without_representer(db: TypeDAL) -> None:
     representer = db._adapter.representer
     guarded = representer.represent
-    install_decimal_guard(db._adapter)
+    install_value_guard(db._adapter)
     assert representer.represent is guarded
 
     class NoRepresenter:
         pass
 
-    install_decimal_guard(NoRepresenter())  # nothing to patch, no error
+    install_value_guard(NoRepresenter())  # nothing to patch, no error
 
 
 def test_unsupported_update_returning_dialect_raises(db: TypeDAL) -> None:

@@ -12,7 +12,14 @@ import types
 import typing as t
 import warnings
 
-from pydal.validators import IS_IN_SET, ValidationError, Validator
+from pydal.validators import (
+    IS_DECIMAL_IN_RANGE,
+    IS_IN_SET,
+    IS_NULL_OR,
+    DefaultValidatorProxy,
+    ValidationError,
+    Validator,
+)
 
 from .constants import BASIC_MAPPINGS
 from .core import TypeDAL, evaluate_forward_reference, resolve_annotation
@@ -117,6 +124,12 @@ class TableDefinitionBuilder:
 
         cache_dependency = self.db._config.caching and kwargs.pop("cache_dependency", True)
         table: Table = self.db.define_table(tablename, *fields.values(), **kwargs)
+
+        for column in table or ():
+            if column.type_name == "decimal" and isinstance(column.requires, DefaultValidatorProxy):
+                # PyDAL's default goes through float, which loses digits
+                validator = IS_DECIMAL_IN_RANGE()
+                column.requires = DefaultValidatorProxy(validator if column.notnull else IS_NULL_OR(validator))
 
         for name, typed_field in typedfields.items():
             field = fields[name]
