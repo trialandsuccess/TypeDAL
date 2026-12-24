@@ -219,6 +219,8 @@ typedal setup        # full setup wizard
 typedal setup --minimal  # skip non-essential prompts
 ```
 
+Settings that come from the environment or `.env` are not written to `pyproject.toml`, and setup doesn't ask for them.
+
 View your current active configuration:
 
 ```bash

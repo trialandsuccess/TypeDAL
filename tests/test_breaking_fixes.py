@@ -2,6 +2,9 @@
 
 import asyncio
 import contextvars
+import os
+import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -10,9 +13,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from edwh_migrate import Config as MigrateConfig
 
 from src.typedal import TypeDAL, TypedTable, relationship
 from src.typedal.asynchronous import current_session
+from src.typedal.cli import _as_environment
+from src.typedal.config import TypeDALConfig
 
 
 @pytest.fixture
@@ -500,3 +506,73 @@ def test_a_session_belongs_to_one_task(events: t.Any, monkeypatch: pytest.Monkey
     asyncio.run(asyncio.wait_for(main(), 20))
     db.rollback()
     assert [row.tag for row in events.collect()] == ["mine"]
+
+
+# --- migrations ---
+
+MIGRATION = """
+from edwh_migrate import migration
+
+@migration
+def break_20260101_001(db):
+    db.executesql("CREATE TABLE thing(id INT PRIMARY KEY)")
+    return True
+"""
+
+PYPROJECT = """[tool.typedal]
+database = "sqlite://app.db"
+dialect = "sqlite"
+flag_location = "flags"
+migrate_table = "app_table"
+output = "migrations.py"
+"""
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["migrations.run"], "app.db"),
+        (["migrations.run", "--db-uri", "sqlite://flag.db"], "flag.db"),
+        (["migrations.fake", "--all"], "app.db"),
+    ],
+    ids=["run", "flag", "fake"],
+)
+@pytest.mark.parametrize("variable", ["DB_URI", "MIGRATE_URI"])
+def test_migrations_use_the_config(tmp_path: Path, variable: str, args: list[str], expected: str) -> None:
+    (tmp_path / "databases").mkdir()
+    (tmp_path / "migrations.py").write_text(MIGRATION)
+    (tmp_path / "pyproject.toml").write_text(PYPROJECT)
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.lower().removeprefix("typedal_") not in TypeDALConfig.__annotations__
+    }
+    env |= {variable: "sqlite://environment.db", "PYTHONPATH": str(Path(__file__).parent.parent)}
+
+    # a process of its own, because edwh-migrate keeps its config and migrations
+    command = [sys.executable, "-c", "from src.typedal.cli import app; app()", *args]
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
+
+    found = {path.name for path in tmp_path.glob("databases/*.db")}
+    assert found == {expected}, result.stdout + result.stderr
+    with sqlite3.connect(tmp_path / "databases" / expected) as connection:
+        tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert tables - {"sqlite_sequence"} == {"app_table"} | ({"thing"} if args[0] == "migrations.run" else set())
+
+
+def test_the_environment_matches_the_migrate_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    MigrateConfig.clear()
+    config = MigrateConfig.load({"migrate_uri": "sqlite://app.db", "create_flag_location": False, "redis_host": None})
+    monkeypatch.setenv("db_uri", "sqlite://environment.db")
+    monkeypatch.setenv("CREATE_FLAG_LOCATION", "1")
+    monkeypatch.setenv("REDIS_HOST", "redis")  # typedal has no value for this one
+    monkeypatch.setenv("MIGRATION_ORDERING_MODE", "intertwined")  # and no setting for this one
+
+    with _as_environment(config):
+        assert os.environ["DB_URI"] == os.environ["MIGRATE_URI"] == "sqlite://app.db"
+        assert "db_uri" not in os.environ and os.environ["REDIS_HOST"] == "redis"
+        assert os.environ["MIGRATION_ORDERING_MODE"] == "intertwined"
+        config.update_from_env()
+    assert config.migrate_uri == "sqlite://app.db" and config.create_flag_location is False
+    assert os.environ["db_uri"] == "sqlite://environment.db" and "DB_URI" not in os.environ
+    MigrateConfig.clear()

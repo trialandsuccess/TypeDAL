@@ -2,6 +2,8 @@
 Typer CLI for TypeDAL.
 """
 
+import contextlib
+import os
 import sys
 import typing as t
 import warnings
@@ -14,6 +16,9 @@ from configuraptor.helpers import is_optional
 
 from .helpers import match_strings
 from .types import AnyDict
+
+if t.TYPE_CHECKING:
+    from edwh_migrate import Config as MigrateConfig
 
 try:
     import pydal2sql  # noqa: F401
@@ -120,6 +125,21 @@ def _get_question[T](prop: str, annotation: t.Type[T]) -> AnyDict | None:  # pra
     return question.copy()  # type: ignore
 
 
+def _only_from_environment(config: TypeDALConfig, config_file: str | None, section: AnyDict) -> set[str]:
+    """
+    The settings that come from the environment or `.env` and not from the `[tool.typedal]` section.
+
+    They stay where they are: setup only writes the settings of the project itself to pyproject.toml.
+    """
+    without_env = load_config(config_file, _use_env=False)
+    in_section = {key.replace("-", "_") for key in section}
+    return {
+        prop
+        for prop in TypeDALConfig.__annotations__
+        if prop not in in_section and getattr(config, prop, None) != getattr(without_env, prop, None)
+    }
+
+
 def get_question[T](prop: str, annotation: t.Type[T], default: T | None) -> T | None:  # pragma: no cover
     """
     Generate a question based on a config property and prompt the user for it.
@@ -164,6 +184,7 @@ def setup(
     toml_contents = toml_path.read_text()
     # tomli has native Python types, tomlkit doesn't but preserves comments
     toml_obj: AnyDict = tomli.loads(toml_contents)
+    from_env = _only_from_environment(config, config_file, toml_obj.get("tool", {}).get("typedal", {}))
 
     if "[tool.pydal2sql]" in toml_contents:
         mapping = {"": ""}  # <- placeholder
@@ -194,6 +215,10 @@ def setup(
             data.pop(prop, None)
             continue
 
+        if prop in from_env:
+            data.pop(prop, None)
+            continue
+
         if (minimal and getattr(config, prop, None) not in (None, "")) or is_optional(annotation):
             # property already present or not required, SKIP!
             data[prop] = getattr(config, prop, None)
@@ -215,7 +240,8 @@ def setup(
         data[prop] = answer
 
     for prop in TypeDALConfig.__annotations__:
-        transform(data, prop)
+        if prop in data:
+            transform(data, prop)
 
     with toml_path.open("r") as f:
         old_contents: AnyDict = tomlkit.load(f)
@@ -307,6 +333,32 @@ def generate_migrations(
             )
 
 
+@contextlib.contextmanager
+def _as_environment(config: "MigrateConfig") -> t.Generator[None]:
+    """
+    Make the environment match this config.
+
+    edwh-migrate reads its options from the environment again when it runs, over the config it is given.
+    """
+    before = dict(os.environ)
+    options = {
+        name.upper(): value
+        for name, value in asdict(config, with_top_level_key=False).items()
+        # TypeDAL has no setting for these, so they can only come from the environment
+        if value is not None and name not in ("migration_ordering_mode", "use_typedal")
+    }
+    options["DB_URI"] = config.migrate_uri  # another name for the same option
+    for name in before:
+        if name.upper() in options:
+            del os.environ[name]
+    os.environ.update({name: str(value) for name, value in options.items()})
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
 @app.command(name="migrations.run")
 @with_exit_code(hide_tb=IS_DEBUG)
 def run_migrations(
@@ -361,7 +413,8 @@ def run_migrations(
     if dry_run:
         print("Would run `migrate` with config", asdict(migrate_config), file=sys.stderr)
     else:  # pragma: no cover
-        edwh_migrate.console_hook([], config=migrate_config)
+        with _as_environment(migrate_config):
+            edwh_migrate.console_hook([], config=migrate_config)
     return True
 
 
@@ -407,21 +460,23 @@ def fake_migrations(
         _skip_none=True,
     )
 
-    migrations = edwh_migrate.list_migrations(migrate_config)
+    with _as_environment(migrate_config):
+        migrations = edwh_migrate.list_migrations(migrate_config)
 
     migration_names = list(migrations.keys())
 
     to_fake = migration_names if all else match_strings(names or [], migration_names)
 
-    try:
-        db = edwh_migrate.setup_db(config=migrate_config)
-    except edwh_migrate.migrate.DatabaseNotYetInitialized:
-        db = edwh_migrate.setup_db(
-            config=migrate_config,
-            migrate=True,
-            migrate_enabled=True,
-            remove_migrate_tablefile=True,
-        )
+    with _as_environment(migrate_config):
+        try:
+            db = edwh_migrate.setup_db(config=migrate_config)
+        except edwh_migrate.migrate.DatabaseNotYetInitialized:
+            db = edwh_migrate.setup_db(
+                config=migrate_config,
+                migrate=True,
+                migrate_enabled=True,
+                remove_migrate_tablefile=True,
+            )
 
     previously_migrated = (
         db(
