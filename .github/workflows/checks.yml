@@ -7,8 +7,6 @@ jobs:
   check:
     name: Python ${{ matrix.python }}, pydal ${{ matrix.pydal.name }}
     runs-on: ubuntu-latest
-    # the 'latest' job installs a pydal outside the supported range; it may fail without failing the workflow
-    continue-on-error: ${{ matrix.pydal.unsupported }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,4 +42,16 @@ jobs:
       # what `edwh fmt` would change: import order and formatting
       - run: ruff check --select I . && ruff format --check .
       # pytest with coverage over src/; [tool.coverage.report] fail_under enforces 100%
+      # The 'latest' job installs a pydal outside the supported range, so its tests may fail. This is set on the step
+      # because a job-level continue-on-error keeps the workflow green but still shows the job as a red check on the PR.
       - run: edwh test.run
+        id: tests
+        continue-on-error: ${{ matrix.pydal.unsupported }}
+      - name: report unsupported pydal result
+        if: matrix.pydal.unsupported
+        run: |
+          if [ "${{ steps.tests.outcome }}" = "success" ]; then
+            echo "::notice title=pydal latest passes::All tests pass on ${{ matrix.pydal.spec }}; the cap in pyproject.toml can probably be lifted."
+          else
+            echo "::warning title=pydal latest still fails::Tests fail on ${{ matrix.pydal.spec }}, as expected for an unsupported version."
+          fi
