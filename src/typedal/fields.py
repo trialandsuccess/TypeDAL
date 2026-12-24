@@ -14,6 +14,7 @@ import uuid
 
 import pydal
 from pydal.helpers.classes import SQLCustomType
+from pydal.validators import IS_LIST_OF_STRINGS, ValidationError
 
 from .core import TypeDAL
 from .types import (
@@ -21,6 +22,7 @@ from .types import (
     Expression,
     Field,
     FieldSettings,
+    FieldSettingsWithoutNotnull,
     FileSystemLike,
     Query,
     T_annotation,
@@ -658,6 +660,289 @@ def UUIDField(**kw: t.Unpack[FieldSettings]) -> TypedField[uuid.UUID]:
     """
     kw["type"] = NativeUUIDField
     return TypedField(uuid.UUID, **kw)
+
+
+# python element type -> postgres element type
+ARRAY_ELEMENT_TYPES: dict[type, str] = {
+    str: "text",
+    int: "bigint",
+    uuid.UUID: "uuid",
+}
+
+
+def _as_items(value: t.Any) -> list[t.Any]:
+    """
+    Wrap a single value in a list, like pydal does for list:* fields.
+    """
+    return list(value) if isinstance(value, (list, tuple, set, frozenset)) else [value]
+
+
+def _is_blank(item: t.Any) -> bool:
+    return item is None or not str(item).strip()
+
+
+class NativeArrayType(SQLCustomType):
+    """
+    Native Postgres array column that poses as pydal's list:* type for forms and validators.
+    """
+
+    def __init__(self, element: type) -> None:
+        """
+        Build the custom type for a supported element type (see ARRAY_ELEMENT_TYPES).
+        """
+        if element not in ARRAY_ELEMENT_TYPES:
+            supported = ", ".join(supported.__name__ for supported in ARRAY_ELEMENT_TYPES)
+            raise TypeError(f"Unsupported array element type {element}; choose one of: {supported}")
+
+        self.element = element
+        self.list_type = "list:integer" if element is int else "list:string"
+        # type="text" makes pydal quote and escape the output of `encode`:
+        super().__init__(
+            type="text", native=f"{ARRAY_ELEMENT_TYPES[element]}[]", encoder=self.encode, decoder=self.decode
+        )
+
+    @property
+    def field_class(self) -> type[Field]:
+        """Pydal Field class to build for this type (see TableDefinitionBuilder.build_field)."""
+        return NativeArrayField
+
+    def literal(self, items: t.Iterable[t.Any]) -> str:
+        """
+        Write items as a Postgres array literal, such as {"a","b"}. It still has to be quoted as an SQL string.
+        """
+        # quote every item, because an unquoted NULL means something else and spaces would be lost
+        escaped = (str(item).replace("\\", "\\\\").replace('"', '\\"') for item in items)
+        return "{" + ",".join(f'"{item}"' for item in escaped) + "}"
+
+    def encode(self, value: t.Any) -> str | None:
+        """
+        Encode a list (or a single value) without its blank and None items; None itself stays NULL.
+        """
+        if value is None:
+            return None
+        return self.literal(self.convert(item) for item in _as_items(value) if not _is_blank(item))
+
+    def convert(self, item: t.Any) -> t.Any:
+        """
+        Convert one item to the element type, or raise a ValueError.
+        """
+        if self.element is uuid.UUID:  # only accepts strings
+            return item if isinstance(item, uuid.UUID) else uuid.UUID(str(item))
+        return self.element(item)
+
+    def decode(self, value: list[t.Any] | str | None) -> list[t.Any] | None:
+        """
+        Turn the driver's value into a list of `element`, with NULL as None.
+        """
+        if value is None:
+            return None
+        if isinstance(value, str):
+            # psycopg2 returns uuid[] as a '{...}' string; uuids are never quoted in it:
+            value = [item for item in value[1:-1].split(",") if item not in ("", "NULL")]
+        return [self.convert(item) for item in value if item is not None]
+
+    def startswith(self, text: str | tuple[str, ...] | None = None, *args: t.Any) -> bool:
+        """Pretend to be list:* so pydal and py4web treat this as a list field."""
+        return text is not None and self.list_type.startswith(text, *args)
+
+    def split(self, *args: t.Any) -> list[str]:
+        """Forms call field.type.split(), so behave like the list:* type string."""
+        return self.list_type.split(*args)
+
+
+class IS_ARRAY_OF(IS_LIST_OF_STRINGS):
+    """
+    Validate a list (or the text from a form) for an ArrayField, keeping None and [] apart.
+    """
+
+    def __init__(self, element: type, nullable: bool = False, error_message: str | None = None) -> None:
+        """
+        With `nullable`, None and an empty form value stay None; otherwise they become [].
+        """
+        names: dict[type, str] = {str: "strings", int: "integers", uuid.UUID: "UUIDs"}
+        super().__init__(error_message or f"Enter a list of {names[element]}")
+        self.array_type = NativeArrayType(element)
+        self.nullable = nullable
+
+    def validate(self, value: t.Any, record_id: t.Any = None) -> list[t.Any] | None:
+        """
+        Return the converted items, or raise a ValidationError.
+        """
+        if value is None or value == "":
+            return None if self.nullable else []
+        if not isinstance(value, str):
+            value = [item for item in _as_items(value) if not _is_blank(item)]
+        items = super().validate(value, record_id)
+        try:
+            return [self.array_type.convert(item) for item in items if not _is_blank(item)]
+        except ValueError as e:
+            raise ValidationError(self.translator(self.error_message)) from e
+
+
+def _array_type(field: Field) -> NativeArrayType:
+    return t.cast(NativeArrayType, field.type)
+
+
+def _adapter(field: Field) -> t.Any:
+    return t.cast(TypeDAL, field.db)._adapter
+
+
+def _array_match(first: Field, second: t.Any, operator: str, query_env: dict[str, t.Any] | None = None) -> str:
+    """
+    Compare with an array operator (@> or &&), which can use a GIN index.
+    """
+    adapter = _adapter(first)
+    column = adapter.expand(first, query_env=query_env or {})
+    native = _array_type(first).native
+    if not isinstance(second, Expression):
+        value = adapter.adapt(_array_type(first).literal(second))
+    elif isinstance(second.type, NativeArrayType):
+        value = adapter.expand(second, query_env=query_env or {})
+    else:
+        value = f"ARRAY[{adapter.expand(second, query_env=query_env or {})}]"
+    # cast, since e.g. ARRAY[integer] is integer[] and bigint[] @> integer[] doesn't exist
+    return f"({column} {operator} {value}::{native})"
+
+
+def _array_match_ignoring_case(
+    first: Field, second: t.Any, all_items: bool, query_env: dict[str, t.Any] | None = None
+) -> str:
+    adapter = _adapter(first)
+    column = adapter.expand(first, query_env=query_env or {})
+    if isinstance(second, Expression):
+        value = adapter.expand(second, query_env=query_env or {})
+        if isinstance(second.type, NativeArrayType):
+            operator = "@>" if all_items else "&&"
+            return f"(lower({column}::text)::text[] {operator} lower({value}::text)::text[])"
+        values = [f"({value})::text"]
+    else:
+        values = [adapter.adapt(item) for item in second]
+    # cheap substring prefilter (strpos has no wildcards), then the exact check on the lowercased array;
+    # ILIKE ANY would treat % and _ in elements as wildcards
+    matches = (
+        f"(strpos(lower(array_to_string({column}, chr(1))), lower({value})) > 0"
+        f" AND lower({value}) = ANY(lower({column}::text)::text[]))"
+        for value in values
+    )
+    return "(" + (" AND " if all_items else " OR ").join(matches) + ")"
+
+
+def _array_match_nothing(first: Field, query_env: dict[str, t.Any] | None = None) -> str:
+    # NULL for a NULL column, like the other searches, so that `~` doesn't match those rows either
+    return f"({_adapter(first).expand(first, query_env=query_env or {})} IS NULL AND NULL)"
+
+
+def _array_cardinality(first: Field, query_env: dict[str, t.Any] | None = None) -> str:
+    # not array_length(col, 1), which is NULL for an empty array
+    return f"cardinality({_adapter(first).expand(first, query_env=query_env or {})})"
+
+
+class NativeArrayField(Field):
+    """
+    Pydal Field for native Postgres arrays, with array-aware query operators.
+    """
+
+    @property
+    def default(self) -> t.Any:
+        """
+        The default, as a new list each time: hooks can change the row they get.
+
+        It's a list instead of a callable, so that the column gets a DEFAULT and can be added to a table with rows.
+        """
+        return list(self._default) if isinstance(self._default, list) else self._default
+
+    @default.setter
+    def default(self, value: t.Any) -> None:
+        self._default = value
+
+    def contains(self, value: t.Any, all: bool = False, case_sensitive: bool = False) -> Query:  # noqa: A002
+        """
+        Match whole items; a list matches rows with any of its items, or all of them with all=True.
+
+        Text ignores case by default. That can't use an index, unlike case_sensitive=True and other element types.
+        """
+        return self._match(value, all_items=all, case_sensitive=case_sensitive)
+
+    def contains_all(self, values: t.Any) -> Query:
+        """`col @> values`: the array holds every one of `values` (matching case)."""
+        return self._match(values, all_items=True, case_sensitive=True)
+
+    def overlaps(self, values: t.Any) -> Query:
+        """`col && values`: the array holds at least one of `values` (matching case)."""
+        return self._match(values, all_items=False, case_sensitive=True)
+
+    def _match(self, value: t.Any, all_items: bool, case_sensitive: bool) -> Query:
+        items = value if isinstance(value, Expression) else self._search_items(value, all_items)
+        if not isinstance(items, Expression) and not items:
+            return Query(self.db, _array_match_nothing, self)
+        if case_sensitive or _array_type(self).element is not str:
+            return Query(self.db, _array_match, self, items, operator="@>" if all_items else "&&")
+        return Query(self.db, _array_match_ignoring_case, self, items, all_items=all_items)
+
+    def _search_items(self, value: t.Any, all_items: bool) -> list[t.Any]:
+        """
+        Convert the searched items, following pydal: skip "", and let an item that can't be stored match nothing.
+        """
+        items = []
+        for item in _as_items(value):
+            if item == "":
+                continue
+            try:
+                items.append(self._search_item(item))
+            except ValueError:
+                if all_items:
+                    return []
+        return items
+
+    def _search_item(self, item: t.Any) -> t.Any:
+        array_type = _array_type(self)
+        if _is_blank(item):
+            raise ValueError("blank items are never stored")
+        if array_type.element is not int:
+            return array_type.convert(item)
+        # via str, so that 1.5 doesn't match 1
+        number = int(item) if isinstance(item, int) else int(str(item))
+        if not -(2**63) <= number < 2**63:
+            raise ValueError("out of range for bigint")
+        return number
+
+    def like(self, value: t.Any, case_sensitive: bool = True, escape: str | None = None) -> Query:
+        """Match the array's text form, e.g. {a,b}; pydal would otherwise cast it to CHAR(512)."""
+        return self.cast("text").like(value, case_sensitive=case_sensitive, escape=escape)
+
+    def len(self) -> Expression:
+        """Number of elements; LENGTH() only exists for strings."""
+        return Expression(self.db, _array_cardinality, self, None, "integer")
+
+
+@t.overload
+def ArrayField[T: (str, int, uuid.UUID)](
+    element: type[T], *, notnull: t.Literal[False], **kw: t.Unpack[FieldSettingsWithoutNotnull]
+) -> TypedField[list[T] | None]:
+    """Nullable: None is stored as NULL."""
+
+
+@t.overload
+def ArrayField[T: (str, int, uuid.UUID)](
+    element: type[T], *, notnull: bool = True, **kw: t.Unpack[FieldSettingsWithoutNotnull]
+) -> TypedField[list[T]]:
+    """Required (the default)."""
+
+
+def ArrayField(
+    element: type[t.Any], *, notnull: bool = True, **kw: t.Unpack[FieldSettingsWithoutNotnull]
+) -> TypedField[t.Any]:
+    """
+    Database type is a native Postgres array (e.g. text[]), Python type is list[element]. Only works on PostgreSQL.
+
+    The element type is str, int or uuid.UUID. A required field defaults to [], one with notnull=False to None.
+    """
+    settings: FieldSettings = {**kw, "notnull": notnull, "type": NativeArrayType(element)}
+    settings.setdefault("requires", IS_ARRAY_OF(element, nullable=not notnull))
+    if notnull:
+        settings.setdefault("default", [])
+    python_type: t.Any = types.GenericAlias(list, (element,))
+    return TypedField(python_type if notnull else python_type | None, **settings)
 
 
 # note: import at the end to prevent circular imports:

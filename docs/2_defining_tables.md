@@ -50,6 +50,81 @@ Any keyword arguments you would pass to `db.define_table`, you can also pass to 
 | `Field('name', 'bigint')`                            | ×                                           | ×                                                                   | `name = TypedField()`                                                 | `name = BigintField()`                          |
 | `Field('name', 'big-id')`                            | ×                                           | ×                                                                   | ×                                                                     | ×                                               |
 | `Field('name', 'big-reference')`                     | ×                                           | ×                                                                   | ×                                                                     | ×                                               |
+| ×                                                    | ×                                           | ×                                                                   | ×                                                                     | `name = ArrayField(str)` (PostgreSQL only)      |
+
+### PostgreSQL arrays
+
+`ArrayField` stores a list in a native PostgreSQL array (`text[]`, `bigint[]` or `uuid[]`), where `list[str]` and
+`list[int]` store one text value such as `|a|b|`:
+
+```python
+import uuid
+
+from typedal.fields import ArrayField
+
+
+@db.define()
+class Article(TypedTable):
+    tags = ArrayField(str)  # list[str], defaults to []
+    scores = ArrayField(int)
+    editors = ArrayField(uuid.UUID)
+    keywords = ArrayField(str, notnull=False)  # list[str] | None, defaults to None
+```
+
+Use it on PostgreSQL when you search in lists on a large table, because those searches can use an index. It's also
+easier to work with from SQL and from other programs. Stay with `list[str]` if your models also have to work on another
+database: defining a table with an `ArrayField` raises a `NotImplementedError` anywhere else. Other element types than
+`str`, `int` and `uuid.UUID` raise a `TypeError`.
+
+Values are stored like PyDAL does for `list:string` and `list:integer`, so your code can stay the same:
+
+- `None` is stored as `NULL` and `[]` as an empty array, and they're read back that way.
+- Blank items (`""`, `"  "`) are dropped, but the spaces in `" b "` are kept.
+- A single value becomes a list with one item: `tags="news"` stores `["news"]`.
+
+There are a few differences:
+
+- `None` items are dropped, where PyDAL stores the text `"None"`.
+- A single `""` is stored as `[]` (PyDAL: `NULL`) and a single `0` as `[0]` (PyDAL: `[]`).
+- `validate_and_insert()` and forms also keep `[]` for a nullable field, where PyDAL turns it into `None`.
+
+`typedal migrations.generate` creates `text[]`, `bigint[]` and `uuid[]` columns. When you add a required field to an
+existing table, it writes `NOT NULL` without a default, which PostgreSQL refuses if the table has rows. Change that line
+to `NOT NULL DEFAULT '{}'`.
+
+See [Searching in lists](./3_building_queries.md#searching-in-lists) for the queries and the index.
+
+#### Migrating from `list:string`
+
+Changing `ListStringField()` to `ArrayField(str)` doesn't convert the column. PyDAL's automatic migrations and
+`typedal migrations.generate` both skip it, so write that migration yourself:
+
+```sql
+-- list:string to text[]
+ALTER TABLE article ALTER COLUMN tags DROP DEFAULT;
+ALTER TABLE article ALTER COLUMN tags TYPE text[] USING array_remove(
+    regexp_replace(
+        regexp_split_to_array(
+            substr(tags, 2, greatest(length(tags) - 2, 0)), -- without the outer pipes
+            '(?<![|])[|](?![|])' -- a single pipe separates items, a double one is part of an item
+        )::text,
+        '\u001F?[|][|]\u001F?', '|', 'g' -- PyDAL marks a pipe at the start or end of an item with U+001F
+    )::text[],
+    '' -- an empty list is stored as ||, which leaves one empty item
+);
+ALTER TABLE article ALTER COLUMN tags SET DEFAULT '{}';
+
+-- list:integer to bigint[]
+ALTER TABLE article ALTER COLUMN scores DROP DEFAULT;
+ALTER TABLE article ALTER COLUMN scores TYPE bigint[] USING string_to_array(trim(BOTH '|' FROM scores), '|')::bigint[];
+ALTER TABLE article ALTER COLUMN scores SET DEFAULT '{}';
+
+-- optional, see 'Searching in lists'
+CREATE INDEX article_tags_idx ON article USING gin (tags);
+```
+
+`NULL` stays `NULL`. `ALTER COLUMN ... TYPE` rewrites the table and locks it meanwhile. In the model, change the field to
+`ArrayField` in the same release, because the old field can't read the new column.
 
 ### Enum fields
 

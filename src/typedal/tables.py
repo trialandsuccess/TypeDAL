@@ -19,6 +19,7 @@ import weakref
 import pydal
 from pydal._globals import DEFAULT
 from pydal.helpers.classes import SQLALL, RecordDeleter, RecordUpdater, SQLCallableList
+from pydal.helpers.serializers import serializers
 from pydal.objects import LazySet
 
 from .asynchronous import run_async
@@ -1569,7 +1570,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
         model_data = {}
 
         if self._row:
-            model_data = self._row.as_json()
+            model_data = _row_as_json(self._row)
 
         details = model_name
         details += f"({model_data})"
@@ -1901,7 +1902,7 @@ class TypedTable(_TypedTable, metaclass=TableMeta):
                 for relationship in relationships:
                     result[relationship] = self.get(relationship)
 
-        result["_row"] = self._row.as_json() if self._row else ""
+        result["_row"] = _row_as_json(self._row) if self._row else ""
         return result
 
     def __setstate__(self, state: AnyDict) -> None:
@@ -2044,6 +2045,15 @@ def row_as_dict(row: Row) -> AnyDict:
         elif value_type not in _AS_DICT_DROPS:
             return row.as_dict()
     return result
+
+
+def _row_as_json(row: Row) -> str:
+    """Return the same as `row.as_json()`, but with support for the UUIDs in an ArrayField."""
+
+    def default(value: t.Any) -> t.Any:
+        return str(value) if isinstance(value, uuid.UUID) else serializers._json_parse(value)
+
+    return json.dumps(row.as_dict(), default=default)
 
 
 def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:

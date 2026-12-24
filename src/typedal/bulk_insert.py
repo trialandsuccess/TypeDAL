@@ -12,7 +12,7 @@ from pydal.objects import Table as PydalTable
 
 from .asynchronous import BlockingAccessHandler
 from .caching import AfterInsertCacheHook, _dependency_probe_sql
-from .fields import NativePointField, NativeTimestampField, NativeUUIDField
+from .fields import NativeArrayType, NativePointField, NativeTimestampField, NativeUUIDField
 from .pydal_compat import DebugHandler, SQLAdapter, binds_values, from_pydal
 from .types import Reference, Rows, Table
 from .updates import parse_returned
@@ -63,6 +63,8 @@ _STR_TYPES = frozenset(("string", "text"))
 
 
 def _custom_type(field_type: t.Any) -> bool:
+    if type(field_type) is NativeArrayType:  # every ArrayField has its own instance; a subclass may differ
+        return False
     return isinstance(field_type, SQLCustomType) and not any(field_type is own for own in _PURE_TYPES)
 
 

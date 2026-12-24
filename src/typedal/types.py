@@ -271,11 +271,9 @@ class Metadata(t.TypedDict):
     iterating: t.NotRequired[bool]
 
 
-class FieldSettings(t.TypedDict, total=False):
+class FieldSettingsWithoutNotnull(t.TypedDict, total=False):
     """
-    The supported keyword arguments for `pydal.Field()`.
-
-    Other arguments can be passed.
+    `FieldSettings` for functions with their own `notnull` parameter, such as `ArrayField`.
     """
 
     type: str | type | SQLCustomType
@@ -285,7 +283,6 @@ class FieldSettings(t.TypedDict, total=False):
     requires: list[AnyCallable | t.Any | Validator] | Validator | AnyCallable
     ondelete: str
     onupdate: str
-    notnull: bool
     unique: bool
     uploadfield: bool | str
     widget: AnyCallable
@@ -314,6 +311,16 @@ class FieldSettings(t.TypedDict, total=False):
     custom_qualifier: t.Any
     map_none: t.Any
     rname: str
+
+
+class FieldSettings(FieldSettingsWithoutNotnull, total=False):
+    """
+    The supported keyword arguments for `pydal.Field()`.
+
+    Other arguments can be passed.
+    """
+
+    notnull: bool
 
 
 class DefineKwargs(t.TypedDict, total=False):

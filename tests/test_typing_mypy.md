@@ -334,6 +334,30 @@ typedal = TypeDAL()
 accepts_pydal_dal(typedal)
 ```
 
+# 11. Array Fields
+
+```python only=mypy
+import uuid
+
+from typedal import TypeDAL, TypedTable
+from typedal.fields import ArrayField
+
+db = TypeDAL()
+
+
+@db.define
+class Arrays(TypedTable):
+    tags = ArrayField(str)
+    ids = ArrayField(uuid.UUID, default=[], notnull=True)
+    maybe_nums = ArrayField(int, notnull=False)
+
+
+reveal_type(Arrays.tags)  # revealed: typedal.fields.TypedField[list[str]]
+reveal_type(Arrays().tags)  # revealed: list[str]
+reveal_type(Arrays().ids)  # revealed: list[uuid.UUID]
+reveal_type(Arrays().maybe_nums)  # revealed: list[int] | None
+```
+
 # Parity with test_mypy.py
 
 There are still a few tests missing in this file:

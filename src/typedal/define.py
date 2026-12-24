@@ -17,7 +17,7 @@ from pydal.validators import IS_IN_SET, ValidationError, Validator
 from .constants import BASIC_MAPPINGS
 from .core import TypeDAL, evaluate_forward_reference, resolve_annotation
 from .enum_helpers import enum_value_type, make_enum_filter_out
-from .fields import TypedField, is_typed_field
+from .fields import NativeArrayType, TypedField, is_typed_field
 from .helpers import (
     all_annotations,
     all_dict,
@@ -153,9 +153,21 @@ class TableDefinitionBuilder:
         """Convert annotation to pydal Field."""
         fname = to_snake(fname)
         if converted_type := self.annotation_to_pydal_fieldtype(ftype, kw):
+            if isinstance(converted_type, NativeArrayType):
+                self.require_postgres(fname)
             return self.build_field(fname, converted_type, **kw)
         else:
             raise NotImplementedError(f"Unsupported type {ftype}/{type(ftype)}")
+
+    def require_postgres(self, fname: str) -> None:
+        """Raise if this database has no native arrays, instead of failing on the first query."""
+        engine = self.db._adapter.dbengine
+        # pydal2sql defines tables on a dummy database, whose engine is "None"
+        if engine not in ("postgres", "None"):
+            raise NotImplementedError(
+                f"Field `{fname}` is an ArrayField, which only works on PostgreSQL (this database is {engine}). "
+                f"Use ListStringField or ListIntegerField instead."
+            )
 
     def annotation_to_pydal_fieldtype(
         self,
@@ -228,4 +240,5 @@ class TableDefinitionBuilder:
     def build_field(cls, name: str, field_type: str, **kw: t.Any) -> Field:
         """Create a pydal Field with default kwargs."""
         kw_combined = TypeDAL.default_kwargs | kw
-        return Field(name, field_type, **kw_combined)
+        field_class: type[Field] = getattr(field_type, "field_class", Field)
+        return field_class(name, field_type, **kw_combined)
