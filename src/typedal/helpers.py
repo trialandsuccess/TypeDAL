@@ -31,6 +31,9 @@ if t.TYPE_CHECKING:
     from . import TypeDAL, TypedField, TypedTable
 
 
+_NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
+
+
 def is_union(some_type: type | types.UnionType) -> bool:
     """
     Check if a type is some type of Union.
@@ -655,9 +658,6 @@ def sql_expression(
         safe_sql,
         type=output_type,  # optional type hint
     )
-
-
-_NORMALIZE_TABLE_KEY_PATTERN = re.compile(r"^([a-zA-Z_]+)_(\d{5,})$")
 
 
 @functools.lru_cache(maxsize=1024)

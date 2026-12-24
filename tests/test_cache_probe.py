@@ -24,6 +24,28 @@ from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db
 __all__ = ["compat_uri"]
 
 
+WRITER = """
+import sys
+from src.typedal import TypeDAL
+from tests.test_cache_probe import ProbePet
+db = TypeDAL(sys.argv[1], folder=sys.argv[2], migrate=False, use_pyproject=False, use_env=False, attempts=1)
+db.define(ProbePet)
+print("pid", db.executesql("SELECT pg_backend_pid();")[0][0], flush=True)
+for line in sys.stdin:
+    cmd, *args = line.split()
+    if cmd == "insert":
+        ProbePet.insert(name=args[0])
+    elif cmd == "update":
+        db(db.probe_pet.name == args[0]).update(name=args[1])
+    elif cmd == "delete":
+        db(db.probe_pet.name == args[0]).delete()
+    elif cmd == "commit":
+        db.commit()
+    print("ok", flush=True)
+db.close()
+"""
+
+
 class ProbePet(TypedTable):
     name: str
 
@@ -151,28 +173,6 @@ def test_hooks_on_the_cache_table_disable_the_probe(pdb: t.Any) -> None:
         cache._table._before_delete.pop()
 
     assert seen == ["cache delete"]
-
-
-WRITER = """
-import sys
-from src.typedal import TypeDAL
-from tests.test_cache_probe import ProbePet
-db = TypeDAL(sys.argv[1], folder=sys.argv[2], migrate=False, use_pyproject=False, use_env=False, attempts=1)
-db.define(ProbePet)
-print("pid", db.executesql("SELECT pg_backend_pid();")[0][0], flush=True)
-for line in sys.stdin:
-    cmd, *args = line.split()
-    if cmd == "insert":
-        ProbePet.insert(name=args[0])
-    elif cmd == "update":
-        db(db.probe_pet.name == args[0]).update(name=args[1])
-    elif cmd == "delete":
-        db(db.probe_pet.name == args[0]).delete()
-    elif cmd == "commit":
-        db.commit()
-    print("ok", flush=True)
-db.close()
-"""
 
 
 class Writer:

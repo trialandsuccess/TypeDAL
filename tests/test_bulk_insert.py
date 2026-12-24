@@ -21,6 +21,52 @@ from .compat_support import adapters, compat_uri, drop_all, is_postgres, make_db
 __all__ = ["compat_uri"]
 
 
+ITEMS: list[dict[str, t.Any]] = [
+    dict(
+        s='it\'s "quoted" \\ back; -- not a comment',
+        i=-(2**31),
+        f=1.5e-300,
+        b=True,
+        dec=decimal.Decimal("12345678.90"),
+        d=dt.date(1999, 12, 31),
+        tm=dt.time(23, 59, 59),
+        dtm=dt.datetime(2020, 2, 29, 12, 0, 0, 123456),
+        j={"a": [1, None, "ü"], "b": {"c": True}},
+        ls=["x", "y|z", ""],
+        li=[1, -2, 3],
+        bl=b"\x00\xff'\"",
+        owner=1,
+        stamp="given",
+    ),
+    dict(s="ü€😀", i=0, f=0.0, b=False, dec=decimal.Decimal("0"), j=[], ls=[], li=[]),
+    dict(s=None, i=None, f=None, b=None, j=None, owner=None),
+    dict(s=""),
+]
+SIDE_EFFECTS = {
+    "row trigger": [
+        "CREATE FUNCTION bulk_side_fn() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql;",
+        "CREATE TRIGGER bulk_side_tr AFTER INSERT ON bulk_thing FOR EACH ROW EXECUTE FUNCTION bulk_side_fn();",
+    ],
+    "insert rule": [
+        "CREATE TABLE bulk_side (n integer);",
+        "CREATE RULE bulk_side_rule AS ON INSERT TO bulk_thing DO ALSO INSERT INTO bulk_side VALUES (1);",
+    ],
+    "self reference": ["ALTER TABLE bulk_thing ADD COLUMN parent integer REFERENCES bulk_thing (id);"],
+}
+NOT_PLAIN = {
+    "sqlite": {
+        "trigger": ["CREATE TRIGGER bulk_tr AFTER INSERT ON bulk_thing BEGIN SELECT changes(); END;"],
+        "self reference": ["ALTER TABLE bulk_thing ADD COLUMN parent INTEGER REFERENCES bulk_thing (id);"],
+        "database default": ["ALTER TABLE bulk_thing ADD COLUMN extra TEXT DEFAULT 'x';"],
+    },
+    "postgres": {
+        "child table": ["CREATE TABLE bulk_child () INHERITS (bulk_thing);"],
+        "check constraint": ["ALTER TABLE bulk_thing ADD CONSTRAINT bulk_check CHECK (i IS NULL OR i > 0);"],
+        "database default": ["ALTER TABLE bulk_thing ADD COLUMN at timestamptz DEFAULT statement_timestamp();"],
+    },
+}
+
+
 class BulkOwner(TypedTable):
     name: str
 
@@ -60,29 +106,6 @@ def bdb(compat_uri: str, tmp_path: Path, statements: list[str]) -> t.Iterator[t.
         yield db
     finally:
         drop_all(db)
-
-
-ITEMS: list[dict[str, t.Any]] = [
-    dict(
-        s='it\'s "quoted" \\ back; -- not a comment',
-        i=-(2**31),
-        f=1.5e-300,
-        b=True,
-        dec=decimal.Decimal("12345678.90"),
-        d=dt.date(1999, 12, 31),
-        tm=dt.time(23, 59, 59),
-        dtm=dt.datetime(2020, 2, 29, 12, 0, 0, 123456),
-        j={"a": [1, None, "ü"], "b": {"c": True}},
-        ls=["x", "y|z", ""],
-        li=[1, -2, 3],
-        bl=b"\x00\xff'\"",
-        owner=1,
-        stamp="given",
-    ),
-    dict(s="ü€😀", i=0, f=0.0, b=False, dec=decimal.Decimal("0"), j=[], ls=[], li=[]),
-    dict(s=None, i=None, f=None, b=None, j=None, owner=None),
-    dict(s=""),
-]
 
 
 def inserts(statements: list[str]) -> list[str]:
@@ -494,19 +517,6 @@ def test_statement_level_insert_triggers_keep_the_row_by_row_loop(bdb: t.Any) ->
         bdb.rollback()
 
 
-SIDE_EFFECTS = {
-    "row trigger": [
-        "CREATE FUNCTION bulk_side_fn() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql;",
-        "CREATE TRIGGER bulk_side_tr AFTER INSERT ON bulk_thing FOR EACH ROW EXECUTE FUNCTION bulk_side_fn();",
-    ],
-    "insert rule": [
-        "CREATE TABLE bulk_side (n integer);",
-        "CREATE RULE bulk_side_rule AS ON INSERT TO bulk_thing DO ALSO INSERT INTO bulk_side VALUES (1);",
-    ],
-    "self reference": ["ALTER TABLE bulk_thing ADD COLUMN parent integer REFERENCES bulk_thing (id);"],
-}
-
-
 @pytest.mark.parametrize("commands", SIDE_EFFECTS.values(), ids=SIDE_EFFECTS.keys())
 def test_postgres_insert_side_effects_keep_the_row_by_row_loop(
     bdb: t.Any, commands: list[str], statements: list[str]
@@ -554,20 +564,6 @@ def test_text_that_cannot_be_encoded_keeps_the_rows_before_it(bdb: t.Any) -> Non
     with pytest.raises(UnicodeEncodeError):
         BulkThing.bulk_insert([{"s": "valid"}, {"s": "lone \ud800 surrogate"}])
     assert [r.s for r in bdb(bdb.bulk_thing).select()] == ["valid"]
-
-
-NOT_PLAIN = {
-    "sqlite": {
-        "trigger": ["CREATE TRIGGER bulk_tr AFTER INSERT ON bulk_thing BEGIN SELECT changes(); END;"],
-        "self reference": ["ALTER TABLE bulk_thing ADD COLUMN parent INTEGER REFERENCES bulk_thing (id);"],
-        "database default": ["ALTER TABLE bulk_thing ADD COLUMN extra TEXT DEFAULT 'x';"],
-    },
-    "postgres": {
-        "child table": ["CREATE TABLE bulk_child () INHERITS (bulk_thing);"],
-        "check constraint": ["ALTER TABLE bulk_thing ADD CONSTRAINT bulk_check CHECK (i IS NULL OR i > 0);"],
-        "database default": ["ALTER TABLE bulk_thing ADD COLUMN at timestamptz DEFAULT statement_timestamp();"],
-    },
-}
 
 
 @pytest.mark.parametrize("case", ["trigger", "self reference", "database default", "child table", "check constraint"])

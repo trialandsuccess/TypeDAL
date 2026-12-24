@@ -25,7 +25,7 @@ from .types import Reference, Rows, Table
 
 # The decode step in `parse_value` leaves these exact types unchanged. Pass other types to PyDAL's `parse_value`.
 _PLAIN_TYPES: frozenset[type] = frozenset(
-    {str, int, float, bool, bytes, dt.datetime, dt.date, dt.time, decimal.Decimal, list, dict}
+    (str, int, float, bool, bytes, dt.datetime, dt.date, dt.time, decimal.Decimal, list, dict)
 )
 
 _PLAN_MIN_ROWS = 3
@@ -42,6 +42,17 @@ _BASIC_REFERENCE = BasicParser._reference.f
 _DT_DATETIME = DateTimeParser._datetime.f
 _SQLITE_DATETIME = SQLiteParser._datetime.f
 _OBJECT_NEW = object.__new__
+
+
+_PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", re.ASCII)
+_NOTHING: frozenset[type] = frozenset()
+_ONLY_NONE: frozenset[type] = frozenset((types.NoneType,))
+_PLAIN_OR_NONE = _PLAIN_TYPES | _ONLY_NONE
+# these parsers pass the value to the parser registered for another type, which may be custom
+_DELEGATES: dict[t.Any, tuple[str, t.Any]] = {
+    _BASIC_BIGINT: ("integer", _BASIC_INT),
+    _BASIC_DOUBLE: ("float", _BASIC_FLOAT),
+}
 
 
 def _parser_function(registered: t.Any) -> t.Callable[..., t.Any] | None:
@@ -66,9 +77,6 @@ def _boolean_converter(adapter: SQLAdapter, fallback: Convert) -> Convert:
         return fallback(value)
 
     return to_bool
-
-
-_PLAIN_DATETIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d", re.ASCII)
 
 
 def _datetime_converter(_adapter: SQLAdapter, fallback: Convert) -> Convert:
@@ -111,10 +119,6 @@ def _convert_with_type(
     return _ONLY_NONE, lambda value: registered(value, field_type)
 
 
-_NOTHING: frozenset[type] = frozenset()
-_ONLY_NONE: frozenset[type] = frozenset({types.NoneType})
-_PLAIN_OR_NONE = _PLAIN_TYPES | _ONLY_NONE
-
 # for each PyDAL parser with a shortcut, list the types it leaves unchanged and a faster converter factory if available
 _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert], Convert] | None]] = {
     _BASIC_ID: (_ONLY_NONE | {int}, None),
@@ -123,11 +127,6 @@ _SHORTCUTS: dict[t.Any, tuple[frozenset[type], t.Callable[[SQLAdapter, Convert],
     _BASIC_BOOL: (_ONLY_NONE | {bool}, _boolean_converter),
     _DT_DATETIME: (_ONLY_NONE, _datetime_converter),
     _SQLITE_DATETIME: (_ONLY_NONE | {dt.datetime}, _datetime_converter),
-}
-# these parsers pass the value to the parser registered for another type, which may be custom
-_DELEGATES: dict[t.Any, tuple[str, t.Any]] = {
-    _BASIC_BIGINT: ("integer", _BASIC_INT),
-    _BASIC_DOUBLE: ("float", _BASIC_FLOAT),
 }
 
 

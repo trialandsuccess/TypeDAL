@@ -52,6 +52,10 @@ __all__ = [
 ]
 
 
+READ_ONLY_REFUSED = "25006"
+type Waiter = "concurrent.futures.Future[ConnectionWorker] | FlatJob[t.Any]"
+
+
 class ConnectionWorker:
     """
     One OS thread and, once it has run its first statement, one pydal connection.
@@ -171,9 +175,6 @@ def psycopg2_extensions() -> t.Any:
     return extensions
 
 
-READ_ONLY_REFUSED = "25006"
-
-
 def run_read_only[T](db: "TypeDAL", call: t.Callable[[], T]) -> T:
     """
     Run `call` on the read worker's thread in read-only autocommit mode.
@@ -202,9 +203,6 @@ class FlatJob[T]:
         """Pair `call` with a fresh future."""
         self.call = call
         self.future: concurrent.futures.Future[T] = concurrent.futures.Future()
-
-
-type Waiter = "concurrent.futures.Future[ConnectionWorker] | FlatJob[t.Any]"
 
 
 class ConnectionWorkerPool:

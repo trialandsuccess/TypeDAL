@@ -61,6 +61,38 @@ if t.TYPE_CHECKING:
     from .rows import PaginatedRows, TypedRows
 
 
+_MODEL_BINDINGS = frozenset(("_db", "_table", "_relationships", "_upsert_hook_registrations"))
+_AS_DICT_KEEPS = frozenset((types.NoneType, str, int, float, bool, list, dict, dt.date, dt.datetime, dt.time))
+_AS_DICT_CONVERTS: dict[type, t.Callable[[t.Any], t.Any]] = {Reference: int, decimal.Decimal: float}
+_AS_DICT_DROPS = frozenset((RecordUpdater, RecordDeleter, LazySet))
+_BACK_REFERENCES: "weakref.WeakKeyDictionary[type, tuple[t.Any, tuple[str, ...]]]" = weakref.WeakKeyDictionary()
+# read the class attribute directly because `TableMeta.__getattribute__` gives columns with the same name priority
+_type_getattribute = type.__getattribute__
+_STR_ONLY = {str}
+# methods that `_setup_instance_methods` assigns to every instance
+_INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
+_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", "_nested", *_INSTANCE_METHODS)
+_HYDRATION_HOOKS = frozenset(
+    (
+        "__new__",
+        "__init__",
+        "__setattr__",
+        "__setitem__",
+        "_ensure_table_defined",
+        "_setup_instance_methods",
+        "from_row",
+    )
+)
+_STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
+# attributes that `Row` resolves on the class before checking the instance, such as `__class__` and `__dict__`
+_ROW_DATA_DESCRIPTORS = frozenset(
+    name
+    for klass in Row.__mro__
+    for name, found in vars(klass).items()
+    if hasattr(type(found), "__set__") or hasattr(type(found), "__delete__")
+)
+
+
 def reorder_fields(
     table: Table,
     fields: t.Iterable[str | TypedField[t.Any] | Field],
@@ -179,9 +211,6 @@ def lookup_row(table: Table, values: AnyDict) -> Row | None:
     options = {name: value for name, value in values.items() if name in ("_orderby", "_for_update")}
     fields = ((getattr(table, name), value) for name, value in values.items() if name not in options)
     return table(match_fields(fields), **options)
-
-
-_MODEL_BINDINGS = frozenset(("_db", "_table", "_relationships", "_upsert_hook_registrations"))
 
 
 class TableMeta(type):
@@ -2037,11 +2066,6 @@ def _plain_storage(storage: dict[t.Any, t.Any]) -> bool:
     )
 
 
-_AS_DICT_KEEPS = frozenset({types.NoneType, str, int, float, bool, list, dict, dt.date, dt.datetime, dt.time})
-_AS_DICT_CONVERTS: dict[type, t.Callable[[t.Any], t.Any]] = {Reference: int, decimal.Decimal: float}
-_AS_DICT_DROPS = frozenset({RecordUpdater, RecordDeleter, LazySet})
-
-
 def row_as_dict(row: Row) -> AnyDict:
     """Return the same as `row.as_dict()`, but faster for rows that hold only ordinary values."""
     storage = row.__dict__
@@ -2058,9 +2082,6 @@ def row_as_dict(row: Row) -> AnyDict:
         elif value_type not in _AS_DICT_DROPS:
             return row.as_dict()
     return result
-
-
-_BACK_REFERENCES: "weakref.WeakKeyDictionary[type, tuple[t.Any, tuple[str, ...]]]" = weakref.WeakKeyDictionary()
 
 
 def back_reference_names(cls: type[_TypedTable]) -> tuple[str, ...]:
@@ -2096,26 +2117,6 @@ def drop_back_references(own: dict[str, t.Any], names: tuple[str, ...]) -> None:
             del own[name]
 
 
-# read the class attribute directly because `TableMeta.__getattribute__` gives columns with the same name priority
-_type_getattribute = type.__getattribute__
-_STR_ONLY = {str}
-# methods that `_setup_instance_methods` assigns to every instance
-_INSTANCE_METHODS = ("as_dict", "__json__", "as_json", "as_xml", "update", "delete_record", "update_record")
-_INSTANCE_ATTRIBUTES = ("_row", "_rows", "_with", "_nested", *_INSTANCE_METHODS)
-_HYDRATION_HOOKS = frozenset(
-    {
-        "__new__",
-        "__init__",
-        "__setattr__",
-        "__setitem__",
-        "_ensure_table_defined",
-        "_setup_instance_methods",
-        "from_row",
-    }
-)
-_STOCK_HYDRATION: "weakref.WeakKeyDictionary[type, bool]" = weakref.WeakKeyDictionary()
-
-
 def _customises_hydration(klass: type) -> bool:
     own = vars(klass)
     return not _HYDRATION_HOOKS.isdisjoint(own) or any(
@@ -2139,15 +2140,6 @@ def stock_hydration(cls: type) -> bool:
             _customises_hydration(klass) for klass in cls.__mro__ if klass not in (TypedTable, _TypedTable, object)
         )
         return stock
-
-
-# attributes that `Row` resolves on the class before checking the instance, such as `__class__` and `__dict__`
-_ROW_DATA_DESCRIPTORS = frozenset(
-    name
-    for klass in Row.__mro__
-    for name, found in vars(klass).items()
-    if hasattr(type(found), "__set__") or hasattr(type(found), "__delete__")
-)
 
 
 # note: at the bottom to prevent circular import issues:

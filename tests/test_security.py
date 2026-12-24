@@ -15,6 +15,57 @@ from src.typedal.fields import JSONField
 from src.typedal.mixins import Mixin, PydanticMixin
 
 
+CURRENT = {"tenant": 1}
+READS: dict[str, t.Callable[[t.Any, t.Any], t.Any]] = {
+    "id": lambda person, salary: salary(1),
+    "query": lambda person, salary: salary(salary.id == 1),
+    "filters": lambda person, salary: salary(amount=5000),
+    "item": lambda person, salary: salary[1],
+    "key": lambda person, salary: salary[{"id": 1}],
+    "collect": lambda person, salary: salary.collect(),
+    "left join": lambda person, salary: person.join("salary").collect(),
+    "inner join": lambda person, salary: person.join("salary", method="inner").first(),
+    "on join": lambda person, salary: person.join("salary_on").paginate(limit=1),
+    "join execute": lambda person, salary: person.join("salary").execute(),
+    "join everything": lambda person, salary: person.join().collect(),
+    "count joined": lambda person, salary: person.join("salary", method="inner").count(),
+    "count filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).count(),
+    "exists filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).exists(),
+    "lazy allow": lambda person, salary: person(1).salary,
+    "lazy tolerate": lambda person, salary: person(1).lazy_salary,
+    "select": lambda person, salary: person.where(salary.person == person.id).select(salary.ALL).execute(),
+    "select by name": lambda person, salary: person.where(salary.person == person.id).select("salary.amount").execute(),
+    "orderby": lambda person, salary: person.where(salary.person == person.id).orderby(salary.amount).collect(),
+    "select left": lambda person, salary: person.select(left=salary.on(salary.person == person.id)).execute(),
+    "cross join": lambda person, salary: person.cross_join(salary).collect(),
+    "subquery": lambda person, salary: person.where(person.id.belongs(salary.select(salary.person))).collect(),
+    "rows join": lambda person, salary: person.collect().join(salary.person),
+    "cached": lambda person, salary: person.join("salary").cache().collect(),
+    "upsert": lambda person, salary: salary.upsert({"amount": 5000}),
+}
+TENANT_TITLES = {1: ["child of one", "one"], 2: ["hidden child", "two"]}
+HIDDEN_VALUE = "not for output"
+SHOWN = {"id": 1, "name": "a"}
+SHOWN_PLAIN = SHOWN | {"owner": 1}
+PAGE = {"total_items": 1, "current_page": 1, "per_page": 1, "total_pages": 1}
+DUMPED: dict[str, tuple[t.Callable[[TypeDAL], t.Any], t.Any]] = {
+    "model": (lambda db: HidesPlain(1), SHOWN_PLAIN),
+    "joined model": (lambda db: HidesPlain.join("owner").first(), SHOWN | {"owner": SHOWN}),
+    "in containers": (lambda db: {"x": [HidesPlain(1), (HidesOwn(1),)]}, {"x": [SHOWN_PLAIN, [SHOWN]]}),
+    "typed rows": (lambda db: HidesOwn.all(), {1: SHOWN}),
+    "page": (lambda db: HidesOwn.paginate(limit=1), {"data": {1: SHOWN}, "pagination": PAGE}),
+    "pydal row": (lambda db: db(db.hides_own).select().first(), SHOWN),
+    "pydal rows": (lambda db: db(db.hides_own).select(), {1: SHOWN}),
+    "joined pydal row": (
+        lambda db: db(db.hides_own.id == db.hides_plain.owner).select().first(),
+        {"hides_own": SHOWN, "hides_plain": SHOWN_PLAIN},
+    ),
+    "alias": (lambda db: _alias_row(db).first(), SHOWN),
+    "alias after commit": (lambda db: (_alias_row(db), db.commit())[0], {1: SHOWN}),
+    "row without a table": (lambda db: Row(name="a", items=[Row(b=1), 2]), {"name": "a", "items": [{"b": 1}, 2]}),
+}
+
+
 class OrderAuthor(TypedTable):
     name: str
     posts = relationship(list["OrderPost"], lambda author, post: author.id == post.author, join="left")
@@ -72,9 +123,6 @@ def test_orderby_values_stay_in_the_order_by(blog: None) -> None:
 
 
 # define these models at module level because the cache stores rows with `dill`
-
-
-CURRENT = {"tenant": 1}
 
 
 class CachedDoc(TypedTable):
@@ -438,35 +486,6 @@ def salaries(dal_sqlite: TypeDAL) -> tuple[type[Person], type[Salary]]:
     return Person, Salary
 
 
-READS: dict[str, t.Callable[[t.Any, t.Any], t.Any]] = {
-    "id": lambda person, salary: salary(1),
-    "query": lambda person, salary: salary(salary.id == 1),
-    "filters": lambda person, salary: salary(amount=5000),
-    "item": lambda person, salary: salary[1],
-    "key": lambda person, salary: salary[{"id": 1}],
-    "collect": lambda person, salary: salary.collect(),
-    "left join": lambda person, salary: person.join("salary").collect(),
-    "inner join": lambda person, salary: person.join("salary", method="inner").first(),
-    "on join": lambda person, salary: person.join("salary_on").paginate(limit=1),
-    "join execute": lambda person, salary: person.join("salary").execute(),
-    "join everything": lambda person, salary: person.join().collect(),
-    "count joined": lambda person, salary: person.join("salary", method="inner").count(),
-    "count filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).count(),
-    "exists filtered": lambda person, salary: person.join("salary").where(salary.amount == 5000).exists(),
-    "lazy allow": lambda person, salary: person(1).salary,
-    "lazy tolerate": lambda person, salary: person(1).lazy_salary,
-    "select": lambda person, salary: person.where(salary.person == person.id).select(salary.ALL).execute(),
-    "select by name": lambda person, salary: person.where(salary.person == person.id).select("salary.amount").execute(),
-    "orderby": lambda person, salary: person.where(salary.person == person.id).orderby(salary.amount).collect(),
-    "select left": lambda person, salary: person.select(left=salary.on(salary.person == person.id)).execute(),
-    "cross join": lambda person, salary: person.cross_join(salary).collect(),
-    "subquery": lambda person, salary: person.where(person.id.belongs(salary.select(salary.person))).collect(),
-    "rows join": lambda person, salary: person.collect().join(salary.person),
-    "cached": lambda person, salary: person.join("salary").cache().collect(),
-    "upsert": lambda person, salary: salary.upsert({"amount": 5000}),
-}
-
-
 @pytest.mark.filterwarnings("ignore:Lazy loading")
 @pytest.mark.parametrize("read", READS.values(), ids=READS.keys())
 def test_denied_read_holds_for_every_read(salaries: tuple[t.Any, t.Any], read: t.Callable[..., t.Any]) -> None:
@@ -536,9 +555,6 @@ def tenants(dal_sqlite: TypeDAL) -> tuple[type[Owner], type[Doc]]:
 
 def related(builder: t.Any, name: str) -> list[str]:
     return sorted(doc.title for row in builder.collect() for doc in row[name])
-
-
-TENANT_TITLES = {1: ["child of one", "one"], 2: ["hidden child", "two"]}
 
 
 @pytest.mark.parametrize("name", ["docs", "raw_docs", "raw_on"])
@@ -721,9 +737,6 @@ class HidesPlain(TypedTable):
     owner: HidesOwn | None
 
 
-HIDDEN_VALUE = "not for output"
-
-
 @pytest.fixture
 def hidden_db(dal_sqlite: TypeDAL) -> Iterator[TypeDAL]:
     models = (HidesFromMixin, ShowsAll, HidesInherited, HidesOwn, HidesPlain)
@@ -765,26 +778,7 @@ def _alias_row(db: TypeDAL) -> t.Any:
     return db(alias.id > 0).select(alias.ALL)
 
 
-SHOWN = {"id": 1, "name": "a"}
-SHOWN_PLAIN = SHOWN | {"owner": 1}
-PAGE = {"total_items": 1, "current_page": 1, "per_page": 1, "total_pages": 1}
 PAGE |= {"has_next_page": False, "has_prev_page": False, "next_page": None, "prev_page": None}
-DUMPED: dict[str, tuple[t.Callable[[TypeDAL], t.Any], t.Any]] = {
-    "model": (lambda db: HidesPlain(1), SHOWN_PLAIN),
-    "joined model": (lambda db: HidesPlain.join("owner").first(), SHOWN | {"owner": SHOWN}),
-    "in containers": (lambda db: {"x": [HidesPlain(1), (HidesOwn(1),)]}, {"x": [SHOWN_PLAIN, [SHOWN]]}),
-    "typed rows": (lambda db: HidesOwn.all(), {1: SHOWN}),
-    "page": (lambda db: HidesOwn.paginate(limit=1), {"data": {1: SHOWN}, "pagination": PAGE}),
-    "pydal row": (lambda db: db(db.hides_own).select().first(), SHOWN),
-    "pydal rows": (lambda db: db(db.hides_own).select(), {1: SHOWN}),
-    "joined pydal row": (
-        lambda db: db(db.hides_own.id == db.hides_plain.owner).select().first(),
-        {"hides_own": SHOWN, "hides_plain": SHOWN_PLAIN},
-    ),
-    "alias": (lambda db: _alias_row(db).first(), SHOWN),
-    "alias after commit": (lambda db: (_alias_row(db), db.commit())[0], {1: SHOWN}),
-    "row without a table": (lambda db: Row(name="a", items=[Row(b=1), 2]), {"name": "a", "items": [{"b": 1}, 2]}),
-}
 
 
 @pytest.mark.parametrize(("make", "expected"), DUMPED.values(), ids=DUMPED.keys())

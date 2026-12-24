@@ -15,6 +15,69 @@ from .compat_support import compat_uri, drop_all, is_postgres, make_db
 __all__ = ["compat_uri"]
 
 
+WRITES: dict[str, t.Callable[[TypeDAL], t.Any]] = {
+    "pydal_insert": lambda db: db.cache_pet.insert(name="a1", owner=1),
+    "pydal_bulk_insert": lambda db: db.cache_pet.bulk_insert([{"name": "b1"}, {"name": "b2", "owner": 2}]),
+    "model_insert": lambda db: CachePet.insert(name="c1", owner=2),
+    "model_bulk_insert": lambda db: CachePet.bulk_insert([{"name": "d1", "owner": 1}, {"name": "d2"}]),
+    "model_bulk_insert_empty": lambda db: CachePet.bulk_insert([]),
+    "validate_and_insert": lambda db: CachePet.validate_and_insert(name="e1"),
+    "upsert_insert": lambda db: CachePet.upsert({"code": "new"}, name="u1"),
+    "upsert_update": lambda db: CachePet.upsert({"code": "c03"}, name="u2"),
+    "update_or_insert_insert": lambda db: CachePet.update_or_insert(CachePet.name == "nope", name="ui1"),
+    "update_or_insert_update": lambda db: CachePet.update_or_insert(CachePet.name == "p04", name="ui2"),
+    "pydal_update_one": lambda db: db(db.cache_pet.name == "p01").update(name="q1"),
+    "pydal_update_all": lambda db: db(db.cache_pet.id > 0).update(name=db.cache_pet.name + "x"),
+    "pydal_setitem": lambda db: db.cache_pet.__setitem__(2, dict(name="q2")),
+    "builder_update": lambda db: CachePet.where(CachePet.name.like("p1%")).update(name="q3"),
+    "rows_update": lambda db: CachePet.where(owner=1).collect().update(name="q4"),
+    "update_record": lambda db: pet(db, "p06").update_record(name="q6"),
+    "setattr_then_update_record": lambda db: _setattr_update(pet(db, "p07")),
+    "validate_and_update": lambda db: CachePet.validate_and_update(CachePet.name == "p08", name="q8"),
+    "move_owner": lambda db: CachePet.where(name="p09").update(owner=1),
+    "pydal_delete_one": lambda db: db(db.cache_pet.name == "p10").delete(),
+    "pydal_delete_many": lambda db: db(db.cache_pet.name.like("p%")).delete(),
+    "pydal_delitem": lambda db: db.cache_pet.__delitem__(3),
+    "builder_delete": lambda db: CachePet.where(CachePet.name.like("p2%")).delete(),
+    "builder_delete_nothing": lambda db: CachePet.where(name="nope").delete(),
+    "rows_delete": lambda db: CachePet.where(owner=2).collect().delete(),
+    "delete_record": lambda db: pet(db, "p11").delete_record(),
+    "delete_owner": lambda db: CacheOwner.where(name="o2").delete(),
+    "truncate": lambda db: db.cache_pet.truncate(),
+    "other_table_insert": lambda db: CacheOther.insert(name="o"),
+    "other_table_bulk": lambda db: CacheOther.bulk_insert([{"name": "o2"}]),
+}
+NO_CHANGE = {"model_bulk_insert_empty", "builder_delete_nothing", "other_table_insert", "other_table_bulk"}
+WRITER = """
+import sys
+from src.typedal import TypeDAL
+from tests.test_compat_cache import CacheOwner, CachePet
+db = TypeDAL(sys.argv[1], folder=sys.argv[2], migrate=False, use_pyproject=False, use_env=False, attempts=1)
+db.define(CacheOwner)
+db.define(CachePet)
+for line in sys.stdin:
+    cmd, *args = line.split()
+    if cmd == "insert":
+        CachePet.insert(name=args[0])
+    elif cmd == "delete":
+        CachePet.where(name=args[0]).delete()
+    elif cmd == "update":
+        CachePet.where(name=args[0]).update(name=args[1])
+    db.commit()
+    print("ok", flush=True)
+db.close()
+"""
+LIMITED_READS: dict[str, t.Callable[[t.Any], t.Any]] = {
+    "first": lambda builder: (builder.first() or CachePet()).get("name"),
+    "first_or_fail": lambda builder: builder.first_or_fail().name,
+    "chunk": lambda builder: [[pet.name for pet in chunk] for chunk in builder.chunk(1)],
+    "window": lambda builder: [pet.name for pet in builder.window(2)],
+    "first joined": lambda builder: builder.join("owned_by").first().name,
+    "first_async": lambda builder: asyncio.run(builder.first_async()).name,
+    "chunk_async": lambda builder: asyncio.run(_async_chunks(builder)),
+}
+
+
 # define these models at module level because the cache stores rows with `dill`
 class CachePet(TypedTable):
     name: str
@@ -96,46 +159,9 @@ def pet(db: TypeDAL, name: str) -> CachePet:
     return t.cast(CachePet, CachePet.where(name=name).first())
 
 
-WRITES: dict[str, t.Callable[[TypeDAL], t.Any]] = {
-    "pydal_insert": lambda db: db.cache_pet.insert(name="a1", owner=1),
-    "pydal_bulk_insert": lambda db: db.cache_pet.bulk_insert([{"name": "b1"}, {"name": "b2", "owner": 2}]),
-    "model_insert": lambda db: CachePet.insert(name="c1", owner=2),
-    "model_bulk_insert": lambda db: CachePet.bulk_insert([{"name": "d1", "owner": 1}, {"name": "d2"}]),
-    "model_bulk_insert_empty": lambda db: CachePet.bulk_insert([]),
-    "validate_and_insert": lambda db: CachePet.validate_and_insert(name="e1"),
-    "upsert_insert": lambda db: CachePet.upsert({"code": "new"}, name="u1"),
-    "upsert_update": lambda db: CachePet.upsert({"code": "c03"}, name="u2"),
-    "update_or_insert_insert": lambda db: CachePet.update_or_insert(CachePet.name == "nope", name="ui1"),
-    "update_or_insert_update": lambda db: CachePet.update_or_insert(CachePet.name == "p04", name="ui2"),
-    "pydal_update_one": lambda db: db(db.cache_pet.name == "p01").update(name="q1"),
-    "pydal_update_all": lambda db: db(db.cache_pet.id > 0).update(name=db.cache_pet.name + "x"),
-    "pydal_setitem": lambda db: db.cache_pet.__setitem__(2, dict(name="q2")),
-    "builder_update": lambda db: CachePet.where(CachePet.name.like("p1%")).update(name="q3"),
-    "rows_update": lambda db: CachePet.where(owner=1).collect().update(name="q4"),
-    "update_record": lambda db: pet(db, "p06").update_record(name="q6"),
-    "setattr_then_update_record": lambda db: _setattr_update(pet(db, "p07")),
-    "validate_and_update": lambda db: CachePet.validate_and_update(CachePet.name == "p08", name="q8"),
-    "move_owner": lambda db: CachePet.where(name="p09").update(owner=1),
-    "pydal_delete_one": lambda db: db(db.cache_pet.name == "p10").delete(),
-    "pydal_delete_many": lambda db: db(db.cache_pet.name.like("p%")).delete(),
-    "pydal_delitem": lambda db: db.cache_pet.__delitem__(3),
-    "builder_delete": lambda db: CachePet.where(CachePet.name.like("p2%")).delete(),
-    "builder_delete_nothing": lambda db: CachePet.where(name="nope").delete(),
-    "rows_delete": lambda db: CachePet.where(owner=2).collect().delete(),
-    "delete_record": lambda db: pet(db, "p11").delete_record(),
-    "delete_owner": lambda db: CacheOwner.where(name="o2").delete(),
-    "truncate": lambda db: db.cache_pet.truncate(),
-    "other_table_insert": lambda db: CacheOther.insert(name="o"),
-    "other_table_bulk": lambda db: CacheOther.bulk_insert([{"name": "o2"}]),
-}
-
-
 def _setattr_update(p: CachePet) -> None:
     p.name = "q7"
     p.update_record()
-
-
-NO_CHANGE = {"model_bulk_insert_empty", "builder_delete_nothing", "other_table_insert", "other_table_bulk"}
 
 
 @pytest.mark.parametrize("write", sorted(WRITES))
@@ -249,27 +275,6 @@ def test_cache_entries_are_removed_by_writes(cdb: TypeDAL) -> None:
     assert dependency.count() == 0
 
 
-WRITER = """
-import sys
-from src.typedal import TypeDAL
-from tests.test_compat_cache import CacheOwner, CachePet
-db = TypeDAL(sys.argv[1], folder=sys.argv[2], migrate=False, use_pyproject=False, use_env=False, attempts=1)
-db.define(CacheOwner)
-db.define(CachePet)
-for line in sys.stdin:
-    cmd, *args = line.split()
-    if cmd == "insert":
-        CachePet.insert(name=args[0])
-    elif cmd == "delete":
-        CachePet.where(name=args[0]).delete()
-    elif cmd == "update":
-        CachePet.where(name=args[0]).update(name=args[1])
-    db.commit()
-    print("ok", flush=True)
-db.close()
-"""
-
-
 def test_writes_on_another_connection_invalidate(compat_uri: str, tmp_path: Path, cdb: TypeDAL) -> None:
     if not is_postgres(cdb):
         pytest.skip("needs a second connection to the same database")
@@ -336,17 +341,6 @@ def pets_of_tenant(tenant: int = 7) -> t.Any:
 
 async def _async_chunks(builder: t.Any) -> list[list[str]]:
     return [[pet.name for pet in chunk] async for chunk in builder.chunk_async(1)]
-
-
-LIMITED_READS: dict[str, t.Callable[[t.Any], t.Any]] = {
-    "first": lambda builder: (builder.first() or CachePet()).get("name"),
-    "first_or_fail": lambda builder: builder.first_or_fail().name,
-    "chunk": lambda builder: [[pet.name for pet in chunk] for chunk in builder.chunk(1)],
-    "window": lambda builder: [pet.name for pet in builder.window(2)],
-    "first joined": lambda builder: builder.join("owned_by").first().name,
-    "first_async": lambda builder: asyncio.run(builder.first_async()).name,
-    "chunk_async": lambda builder: asyncio.run(_async_chunks(builder)),
-}
 
 
 @pytest.mark.parametrize("read", LIMITED_READS.values(), ids=LIMITED_READS.keys())

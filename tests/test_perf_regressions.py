@@ -24,6 +24,9 @@ from .compat_support import SQLiteRepresenter, adapters, compat_uri, dialects, d
 __all__ = ["compat_uri"]
 
 
+set_items: list[str] = []
+
+
 class RegAuthor(TypedTable):
     name: str
     posts = relationship(list["RegPost"], lambda author, post: post.author == author.id, join="left")
@@ -384,7 +387,7 @@ def test_encode_with_an_encoder_class() -> None:
 
 def test_dump_pydantic_with_collection_subclasses() -> None:
     assert dump_pydantic(OrderedDict(a=OrderedDict(b=1))) == {"a": {"b": 1}}
-    assert dump_pydantic(frozenset({1})) == frozenset({1})
+    assert dump_pydantic(frozenset((1,))) == frozenset((1,))
     assert dump_pydantic(ListSubclass([1, OrderedDict(b=1)])) == [1, {"b": 1}]
 
 
@@ -489,9 +492,6 @@ def test_pydantic_fields_are_collected_again_after_a_define(db: t.Any) -> None:
         name: str
 
     assert RegSecret._pydantic_fields_cached() is not before
-
-
-set_items: list[str] = []
 
 
 class RegSetItem(TypedTable):

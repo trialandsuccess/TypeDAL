@@ -12,6 +12,9 @@ BASE_TIME = dt.datetime(2024, 1, 1)
 BODY = " ".join(["lorem ipsum dolor sit amet"] * 8)
 
 
+_SQL_CACHE: dict[tuple[str, str, int, int], list[str]] = {}
+
+
 class BenchAuthor(TypedTable):
     name: str
     email: str
@@ -82,9 +85,6 @@ def reset(db: DAL) -> None:
         db.executesql('DELETE FROM "bench_author";')
         db.executesql("DELETE FROM sqlite_sequence WHERE name IN ('bench_post', 'bench_author');")
     db.commit()
-
-
-_SQL_CACHE: dict[tuple[str, str, int, int], list[str]] = {}
 
 
 def _raw_insert(db: DAL, tablename: str, rows: list[dict[str, t.Any]], batch: int = 500) -> None:

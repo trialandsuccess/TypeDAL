@@ -13,6 +13,14 @@ METHODS = ["as_dict", "__json__", "as_json", "as_xml", "update", "delete_record"
 mixin_log: list[str] = []
 
 
+ROWS = [
+    {"id": 1, "name": "plain"},
+    {"id": 1, "name": "a", "keys": lambda: ("id",)},
+    {"id": 1, 2: "int key"},
+    {"id": 1, "_extra": {"name": "extra"}, "name": "own"},
+]
+
+
 class LoggingMixin:
     def __setattr__(self, key: str, value: t.Any) -> None:
         mixin_log.append(key)
@@ -103,14 +111,6 @@ def test_own_ensure_table_defined(hdb: TypeDAL) -> None:
 
 class OwnRow(Row):
     """Use `row[key]` to read values from row subclasses because they can override lookups."""
-
-
-ROWS = [
-    {"id": 1, "name": "plain"},
-    {"id": 1, "name": "a", "keys": lambda: ("id",)},
-    {"id": 1, 2: "int key"},
-    {"id": 1, "_extra": {"name": "extra"}, "name": "own"},
-]
 
 
 @pytest.mark.parametrize("data", ROWS)

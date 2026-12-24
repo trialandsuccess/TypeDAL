@@ -12,6 +12,11 @@ from src.typedal import TypeDAL, TypedRows, TypedTable, relationship
 from .compat_support import make_db
 
 
+setattr_log: list[str] = []
+override_log: list[str] = []
+METHODS = ["as_dict", "__json__", "as_json", "as_xml", "update"]
+
+
 class InstOwner(TypedTable):
     name: str
     things = relationship(list["InstThing"], lambda self, other: other.owner == self.id)
@@ -38,18 +43,12 @@ class InstWithoutSuper(TypedTable):
         setattr(self, "extra", "own only")
 
 
-setattr_log: list[str] = []
-
-
 class InstOwnSetattr(TypedTable):
     name: str
 
     def __setattr__(self, key: str, value: t.Any) -> None:
         setattr_log.append(key)
         super().__setattr__(key, value)
-
-
-override_log: list[str] = []
 
 
 class InstPublicOverride(TypedTable):
@@ -86,9 +85,6 @@ def idb(tmp_path: Path) -> t.Iterator[TypeDAL]:
         yield db
     finally:
         db.close()
-
-
-METHODS = ["as_dict", "__json__", "as_json", "as_xml", "update"]
 
 
 def first(model: type[TypedTable]) -> t.Any:

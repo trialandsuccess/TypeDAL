@@ -13,6 +13,70 @@ from .compat_support import compat_uri, drop_all, make_db, norm
 __all__ = ["compat_uri"]
 
 
+SELECTS: dict[str, t.Callable[[t.Any], t.Any]] = {
+    "plain": lambda db: db(db.p_thing).select(orderby=db.p_thing.id),
+    "cacheable": lambda db: db(db.p_thing).select(orderby=db.p_thing.id, cacheable=True),
+    "some_fields": lambda db: db(db.p_thing).select(
+        db.p_thing.id, db.p_thing.j, db.p_thing.fo_f, orderby=db.p_thing.id
+    ),
+    "no_id": lambda db: db(db.p_thing).select(db.p_thing.s, db.p_thing.fo_b, db.p_thing.c, orderby=db.p_thing.id),
+    "inner_join": lambda db: db(db.p_thing.o == db.p_owner.id).select(
+        db.p_thing.id, db.p_thing.dtm, db.p_owner.name, db.p_thing.lr, orderby=db.p_thing.id
+    ),
+    "inner_join_all": lambda db: db(db.p_thing.o == db.p_owner.id).select(orderby=db.p_thing.id | db.p_owner.id),
+    "left_join": lambda db: db(db.p_thing).select(
+        db.p_thing.s,
+        db.p_thing.fo_i,
+        db.p_owner.name,
+        left=db.p_owner.on(db.p_thing.o == db.p_owner.id),
+        orderby=db.p_thing.id,
+    ),
+    "aggregate": lambda db: db(db.p_thing).select(
+        db.p_thing.b,
+        db.p_thing.i.sum().with_alias("total"),
+        db.p_thing.id.count(),
+        db.p_thing.dtm.max(),
+        groupby=db.p_thing.b,
+        orderby=db.p_thing.b,
+    ),
+    "field_alias": lambda db: db(db.p_thing).select(
+        db.p_thing.s.with_alias("ss"), db.p_thing.fo_f.with_alias("ff"), db.p_thing.b, orderby=db.p_thing.id
+    ),
+    "table_alias": lambda db: db(db.p_thing.with_alias("t2")).select(
+        db.p_thing.with_alias("t2").id,
+        db.p_thing.with_alias("t2").dtm,
+        db.p_thing.with_alias("t2").fo_j,
+        orderby=db.p_thing.with_alias("t2").id,
+    ),
+    "distinct": lambda db: db(db.p_thing).select(db.p_thing.o, distinct=True, orderby=db.p_thing.o),
+    "nested": lambda db: db(db.p_thing.o.belongs(db(db.p_owner.name == "o1")._select(db.p_owner.id))).select(
+        orderby=db.p_thing.id
+    ),
+    "limit": lambda db: db(db.p_thing).select(limitby=(1, 3), orderby=db.p_thing.id),
+    "executesql_fields": lambda db: db.executesql(
+        "SELECT id, j, dtm, fo_f, c FROM p_thing ORDER BY id;",
+        fields=[db.p_thing.id, db.p_thing.j, db.p_thing.dtm, db.p_thing.fo_f, db.p_thing.c],
+    ),
+    "executesql_colnames": lambda db: db.executesql(
+        "SELECT id, s FROM p_thing ORDER BY id;", colnames=["p_thing.id", "p_thing.s"]
+    ),
+    "executesql_dict": lambda db: db.executesql("SELECT id, s, i FROM p_thing ORDER BY id;", as_dict=True),
+    "executesql_raw": lambda db: db.executesql("SELECT id, s, i FROM p_thing ORDER BY id;"),
+    "as_list": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).as_list(),
+    "as_dict": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).as_dict(),
+    "first_as_dict": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).first().as_dict(),
+    "virtual_and_methods": lambda db: [
+        (r.vv, r.mm(), r.double_i) for r in db(db.p_thing).select(orderby=db.p_thing.id)
+    ],
+    "follow_reference": lambda db: [r.o.name if r.o else None for r in db(db.p_thing).select(orderby=db.p_thing.id)],
+    "referenced_by": lambda db: db.p_owner(1).p_thing.select(orderby=db.p_thing.id),
+    "by_id": lambda db: db.p_thing(1),
+    "by_index": lambda db: db.p_thing[3],
+    "model_table": lambda db: db(db.compat_item).select(orderby=db.compat_item.id),
+    "model_join": lambda db: db(db.compat_item.owner == db.compat_owner.id).select(orderby=db.compat_item.id),
+}
+
+
 class CompatOwner(TypedTable):
     name: str
     items = relationship(list["CompatItem"], lambda self, other: other.owner == self.id)
@@ -200,70 +264,6 @@ def fill(db: TypeDAL) -> None:
     )
     db.compat_item.insert(owner=1)
     db.compat_item.insert(s="", i=0, b=False, owner=None)
-
-
-SELECTS: dict[str, t.Callable[[t.Any], t.Any]] = {
-    "plain": lambda db: db(db.p_thing).select(orderby=db.p_thing.id),
-    "cacheable": lambda db: db(db.p_thing).select(orderby=db.p_thing.id, cacheable=True),
-    "some_fields": lambda db: db(db.p_thing).select(
-        db.p_thing.id, db.p_thing.j, db.p_thing.fo_f, orderby=db.p_thing.id
-    ),
-    "no_id": lambda db: db(db.p_thing).select(db.p_thing.s, db.p_thing.fo_b, db.p_thing.c, orderby=db.p_thing.id),
-    "inner_join": lambda db: db(db.p_thing.o == db.p_owner.id).select(
-        db.p_thing.id, db.p_thing.dtm, db.p_owner.name, db.p_thing.lr, orderby=db.p_thing.id
-    ),
-    "inner_join_all": lambda db: db(db.p_thing.o == db.p_owner.id).select(orderby=db.p_thing.id | db.p_owner.id),
-    "left_join": lambda db: db(db.p_thing).select(
-        db.p_thing.s,
-        db.p_thing.fo_i,
-        db.p_owner.name,
-        left=db.p_owner.on(db.p_thing.o == db.p_owner.id),
-        orderby=db.p_thing.id,
-    ),
-    "aggregate": lambda db: db(db.p_thing).select(
-        db.p_thing.b,
-        db.p_thing.i.sum().with_alias("total"),
-        db.p_thing.id.count(),
-        db.p_thing.dtm.max(),
-        groupby=db.p_thing.b,
-        orderby=db.p_thing.b,
-    ),
-    "field_alias": lambda db: db(db.p_thing).select(
-        db.p_thing.s.with_alias("ss"), db.p_thing.fo_f.with_alias("ff"), db.p_thing.b, orderby=db.p_thing.id
-    ),
-    "table_alias": lambda db: db(db.p_thing.with_alias("t2")).select(
-        db.p_thing.with_alias("t2").id,
-        db.p_thing.with_alias("t2").dtm,
-        db.p_thing.with_alias("t2").fo_j,
-        orderby=db.p_thing.with_alias("t2").id,
-    ),
-    "distinct": lambda db: db(db.p_thing).select(db.p_thing.o, distinct=True, orderby=db.p_thing.o),
-    "nested": lambda db: db(db.p_thing.o.belongs(db(db.p_owner.name == "o1")._select(db.p_owner.id))).select(
-        orderby=db.p_thing.id
-    ),
-    "limit": lambda db: db(db.p_thing).select(limitby=(1, 3), orderby=db.p_thing.id),
-    "executesql_fields": lambda db: db.executesql(
-        "SELECT id, j, dtm, fo_f, c FROM p_thing ORDER BY id;",
-        fields=[db.p_thing.id, db.p_thing.j, db.p_thing.dtm, db.p_thing.fo_f, db.p_thing.c],
-    ),
-    "executesql_colnames": lambda db: db.executesql(
-        "SELECT id, s FROM p_thing ORDER BY id;", colnames=["p_thing.id", "p_thing.s"]
-    ),
-    "executesql_dict": lambda db: db.executesql("SELECT id, s, i FROM p_thing ORDER BY id;", as_dict=True),
-    "executesql_raw": lambda db: db.executesql("SELECT id, s, i FROM p_thing ORDER BY id;"),
-    "as_list": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).as_list(),
-    "as_dict": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).as_dict(),
-    "first_as_dict": lambda db: db(db.p_thing).select(orderby=db.p_thing.id).first().as_dict(),
-    "virtual_and_methods": lambda db: [
-        (r.vv, r.mm(), r.double_i) for r in db(db.p_thing).select(orderby=db.p_thing.id)
-    ],
-    "follow_reference": lambda db: [r.o.name if r.o else None for r in db(db.p_thing).select(orderby=db.p_thing.id)],
-    "referenced_by": lambda db: db.p_owner(1).p_thing.select(orderby=db.p_thing.id),
-    "by_id": lambda db: db.p_thing(1),
-    "by_index": lambda db: db.p_thing[3],
-    "model_table": lambda db: db(db.compat_item).select(orderby=db.compat_item.id),
-    "model_join": lambda db: db(db.compat_item.owner == db.compat_owner.id).select(orderby=db.compat_item.id),
-}
 
 
 @pytest.mark.parametrize("name", sorted(SELECTS))

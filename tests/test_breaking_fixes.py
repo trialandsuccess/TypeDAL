@@ -20,6 +20,24 @@ from src.typedal.cli import _as_environment
 from src.typedal.config import TypeDALConfig
 
 
+current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user", default="nobody")
+MIGRATION = """
+from edwh_migrate import migration
+
+@migration
+def break_20260101_001(db):
+    db.executesql("CREATE TABLE thing(id INT PRIMARY KEY)")
+    return True
+"""
+PYPROJECT = """[tool.typedal]
+database = "sqlite://app.db"
+dialect = "sqlite"
+flag_location = "flags"
+migrate_table = "app_table"
+output = "migrations.py"
+"""
+
+
 class BreakDoc(TypedTable):
     owner: int
     status: str
@@ -361,9 +379,6 @@ def test_a_collect_into_target_can_outlive_its_database(tmp_path: Path) -> None:
     SharedView.unbind()
 
 
-current_user: contextvars.ContextVar[str] = contextvars.ContextVar("current_user", default="nobody")
-
-
 class CtxEvent(TypedTable):
     tag: str
     who: str | None
@@ -533,24 +548,6 @@ def test_a_session_in_use_cannot_join_another_tasks_session(events: t.Any, joine
     asyncio.run(asyncio.wait_for(main(), 20))
     db.rollback()
     assert [row.tag for row in events.orderby(events.id)] == ["kept", "nested"]
-
-
-MIGRATION = """
-from edwh_migrate import migration
-
-@migration
-def break_20260101_001(db):
-    db.executesql("CREATE TABLE thing(id INT PRIMARY KEY)")
-    return True
-"""
-
-PYPROJECT = """[tool.typedal]
-database = "sqlite://app.db"
-dialect = "sqlite"
-flag_location = "flags"
-migrate_table = "app_table"
-output = "migrations.py"
-"""
 
 
 @pytest.mark.parametrize(

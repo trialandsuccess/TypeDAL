@@ -26,6 +26,12 @@ from .tables import TableMeta, TypedTable, _TypedTable
 from .types import Field, OpRow, Reference, Row, Rows, Set, T_MetaInstance, Table
 
 
+_DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
+_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 class Mixin(_TypedTable, metaclass=TableMeta):
     """
     A mixin should be derived from this class.
@@ -270,9 +276,6 @@ except ImportError:
     BaseModel = BaseModeProtocol
 
 
-_DUMP_PRIMITIVES = frozenset((str, int, float, bool, bytes))
-
-
 class _PydanticFields(t.NamedTuple):
     """Store fields for serialization and check `readable` each time because it can change."""
 
@@ -289,11 +292,6 @@ class _PydanticFields(t.NamedTuple):
                 model._ensure_pydantic_compatible_type(field_name, field_type)
                 self.checked.add(field_name)
             yield field_name, field_type
-
-
-_PYDANTIC_FIELDS_CACHE: "weakref.WeakKeyDictionary[type, tuple[object, dict[tuple[bool, bool], _PydanticFields]]]" = (
-    weakref.WeakKeyDictionary()
-)
 
 
 def _readable_rows(rows: Rows) -> dict[t.Any, t.Any]:

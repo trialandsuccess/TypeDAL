@@ -25,27 +25,6 @@ MAX_SQL_BYTES = 1 << 20
 _PURE_TYPES = (NativeTimestampField, NativePointField, NativeUUIDField)
 
 
-def _custom_type(field_type: t.Any) -> bool:
-    return isinstance(field_type, SQLCustomType) and not any(field_type is own for own in _PURE_TYPES)
-
-
-def _can_batch(table: Table) -> bool:
-    db = table._db
-    adapter = db._adapter
-    return (
-        bool(getattr(adapter.dialect, "update_returning_supported", False))
-        and from_pydal(type(adapter))
-        and from_pydal(type(adapter.dialect))
-        and type(table).bulk_insert is PydalTable.bulk_insert
-        and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
-        and not _autocommit(adapter.connection)
-        and not _custom_handlers(adapter)
-        and not any(_custom_type(field.type) for field in table)
-        and not hasattr(table, "_on_insert_error")
-        and not hasattr(table, "_primarykey")
-    )
-
-
 # Skip batching if PostgreSQL can't resolve the table or if the table has row-level security, partitions, child tables,
 # or logic that runs on INSERT. Even CHECK constraints can call functions.
 _PG_NOT_PLAIN = """
@@ -67,7 +46,6 @@ SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass(%s) AND
     WHERE d.adrelid = c.oid AND NOT a.attname = ANY(%s)
   )
 );"""
-
 # Skip batching for SQLite tables with triggers, conflict clauses, self-referencing foreign keys, or defaults on columns
 # omitted by any row. A clause such as ON CONFLICT IGNORE can skip rows.
 _SQLITE_NOT_PLAIN = """
@@ -79,9 +57,32 @@ UNION ALL SELECT 1 FROM sqlite_temp_master
   WHERE type = 'table' AND tbl_name = ? COLLATE NOCASE AND UPPER(sql) LIKE '%ON CONFLICT%'
 UNION ALL SELECT 1 FROM pragma_foreign_key_list(?) WHERE "table" = ? COLLATE NOCASE
 UNION ALL SELECT 1 FROM pragma_table_info(?) WHERE dflt_value IS NOT NULL AND name NOT IN ({given});"""
-
-
 _PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BUILTIN_HANDLERS = frozenset((TimingHandler, DebugHandler, BlockingAccessHandler))
+_INT_TYPES = frozenset(("integer", "bigint", "id"))
+_FLOAT_TYPES = frozenset(("double", "float"))
+_STR_TYPES = frozenset(("string", "text"))
+
+
+def _custom_type(field_type: t.Any) -> bool:
+    return isinstance(field_type, SQLCustomType) and not any(field_type is own for own in _PURE_TYPES)
+
+
+def _can_batch(table: Table) -> bool:
+    db = table._db
+    adapter = db._adapter
+    return (
+        bool(getattr(adapter.dialect, "update_returning_supported", False))
+        and from_pydal(type(adapter))
+        and from_pydal(type(adapter.dialect))
+        and type(table).bulk_insert is PydalTable.bulk_insert
+        and type(table)._fields_and_values_for_insert is PydalTable._fields_and_values_for_insert
+        and not _autocommit(adapter.connection)
+        and not _custom_handlers(adapter)
+        and not any(_custom_type(field.type) for field in table)
+        and not hasattr(table, "_on_insert_error")
+        and not hasattr(table, "_primarykey")
+    )
 
 
 def _plain_table(table: Table, values: list[t.Any]) -> bool:
@@ -107,9 +108,6 @@ def _plain_table(table: Table, values: list[t.Any]) -> bool:
     else:  # pragma: no cover - only PostgreSQL and SQLite support RETURNING here
         return False
     return not adapter.fetchall()
-
-
-_BUILTIN_HANDLERS = frozenset({TimingHandler, DebugHandler, BlockingAccessHandler})
 
 
 def _custom_handlers(adapter: t.Any) -> bool:
@@ -154,11 +152,6 @@ def _insert_like_pydal(table: Table, data: list[t.Any], values: list[t.Any]) -> 
         for row, row_id in zip(data, result, strict=True):
             hook(row, row_id)
     return t.cast(list[t.Any], result)
-
-
-_INT_TYPES = frozenset(("integer", "bigint", "id"))
-_FLOAT_TYPES = frozenset(("double", "float"))
-_STR_TYPES = frozenset(("string", "text"))
 
 
 def _row_renderer(adapter: SQLAdapter) -> t.Callable[[t.Any], str]:

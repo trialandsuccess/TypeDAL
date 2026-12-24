@@ -19,6 +19,10 @@ from src.typedal.query_builder import _in_order
 from src.typedal.rows import TypedRows
 
 
+TAGS = {"one": ["blue", "red"], "two": ["blue"], "three": []}
+ARTICLES = {"red": ["one"], "blue": ["one", "two"], "unused": []}
+
+
 @pytest.fixture(scope="module")
 def mysql_uri() -> Iterator[str]:
     with MySqlContainer("mysql:8.4", dialect="pymysql") as container:
@@ -119,10 +123,6 @@ def total(builder: t.Any) -> int:
     MySQL doesn't support `LIMIT` in the page query's subquery.
     """
     return builder._QueryBuilder__pagination_count()
-
-
-TAGS = {"one": ["blue", "red"], "two": ["blue"], "three": []}
-ARTICLES = {"red": ["one"], "blue": ["one", "two"], "unused": []}
 
 
 def test_join_everything_with_options(db: TypeDAL) -> None:
