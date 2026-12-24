@@ -63,7 +63,7 @@ class Relationship[To_Type]:
 
         self._type = _type
         self.condition = condition
-        self.join = "left" if on else join  # .on is always left join!
+        self.join = join or ("left" if on else None)
         self.on = on
         self.condition_and = condition_and
         self._lazy = lazy
@@ -101,7 +101,7 @@ class Relationship[To_Type]:
         return self.__class__(
             update.get("_type") or self._type,
             None if on else (condition or self.condition),
-            update.get("join") or self.join,
+            update.get("join") or ("left" if on else self.join),
             None if condition else (on or self.on),
             update.get("condition_and") or self.condition_and,
             (self.nested | extra) if (extra := update.get("nested")) else self.nested,  # type: ignore
@@ -288,7 +288,8 @@ class Relationship[To_Type]:
         try:
             resolved_table = self.get_table(db)
 
-            builder = owner.where(id=instance.id).join(self.name)
+            # a left join, so an `on` without a match gives the empty value
+            builder = owner.where(id=instance.id).join(self.name, method="left" if self.on else None)
             if issubclass(resolved_table, TypedTable) or isinstance(resolved_table, Table):  # pragma: no branch
                 # is a table so we can select ALL and ignore non-required fields of parent row:
                 builder = builder.select(owner.id, resolved_table.ALL)
@@ -446,7 +447,7 @@ def relationship(
                 Tag.on((Tagged.tag == tag.id)),
             ])
 
-    If you'd try to capture this in a single 'condition', pydal would create a cross join which is much less efficient.
+    A single 'condition' through a pivot table works as well, but 'on' gives you control over the joins.
     """
     return Relationship(_type, condition, join, on, lazy=lazy, explicit=explicit, label=label)
 

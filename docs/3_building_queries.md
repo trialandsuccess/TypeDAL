@@ -183,6 +183,40 @@ This can be overwritten with the `method` keyword argument (left or inner)
 Person.join("articles", method="inner")  # will only yield persons that have related articles
 ```
 
+Below a left join every nested relationship is a left join too, whatever its own method is: `Person.join("articles.main_tag")`
+keeps the persons without articles.
+
+`condition_and` adds an extra condition to a join. For a path it is about the last relationship, and gets the two tables of
+that one. `condition` replaces the condition of the relationship. Both can also be a query, in which a plain table means the
+joined one:
+
+```python
+Person.join("articles", condition_and=lambda person, article: article.published == True)
+Person.join("articles", condition_and=Article.published == True)  # the same
+Person.join("articles.comments", condition_and=lambda article, comment: comment.approved == True)
+```
+
+Joining a relationship again adds to the earlier join: nested relationships are combined, and options that aren't given
+again stay as they were. A second `condition_and` replaces the first.
+
+```python
+published = Person.join("articles", method="inner", condition_and=Article.published == True)
+published.join("articles.comments")  # still an inner join, with only published articles
+```
+
+`select(join=..., left=...)` can be combined with relationships. In their conditions a plain table means the joined
+relationship, just like in `where()`. When several relationships join that table, it raises `AliasedTableMismatchError`.
+
+> **BREAKING after 6.1.4:** these joins now do what was asked for, so queries can return other rows than before:
+>
+> - `join(method=..., condition_and=...)` without names ignored both arguments;
+> - `condition_and` was ignored for relationships with `on=`, and `condition_and` of `"articles.comments"` was about the articles;
+> - a query as `condition` combined every row with every other row, and one as `condition_and` was ignored;
+> - joining a relationship again dropped its earlier nested relationships and options;
+> - an inner relationship below a left join combined every row with every other row, or raised `ImplicitCrossJoinError`;
+> - `select(left=...)` was dropped next to any relationship, and `select(join=...)` next to an inner joined one;
+> - selecting fields of an unrelated table next to a `join()` now raises `ImplicitCrossJoinError`, as it does without one.
+
 For more details about relationships and joins, see [4. Relationships](./4_relationships.md).
 
 ### cross_join
@@ -335,7 +369,8 @@ Supported flags are `read`, `insert`, `update`, and `delete`.
 
 The Query Builder has a few operations that don't return a new builder instance:
 
-- count: get the number of rows this query matches
+- count: get the number of rows this query matches. With `groupby` that is the number of groups that `having` leaves, and
+  with `select(..., distinct=True)` the number of different rows. A left join only counts when the query uses it.
 - collect: get a TypedRows result set of items matching your query, possibly with relationships loaded (if .join was
   used). TypedRows is almost the same as
   pydal [Rows](http://www.web2py.com/books/default/chapter/29/06/the-database-abstraction-layer#select), except they can
@@ -355,6 +390,10 @@ The Query Builder has a few operations that don't return a new builder instance:
 - delete: instead of selecting rows, delete those matching the current query (see [Delete](#delete))
 
 Additionally, you can directly call `.all()`, `.collect()`, `.count()`, `.first()` on a model (e.g. `User.all()`).
+
+> **BREAKING after 6.1.4:** `count()`, `exists()` and the totals of `paginate()` take `groupby`, `having`, `distinct` and the
+> joins of `select(join=..., left=...)` into account. They used to count as if those weren't there. `count(distinct=<field>)`
+> together with `groupby` or `having` raises a `ValueError`.
 
 #### Chunking and windowed iteration
 

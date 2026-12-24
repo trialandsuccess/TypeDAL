@@ -242,8 +242,8 @@ class PaginationMetadata(t.TypedDict):
 class SelectKwargs(t.TypedDict, total=False):
     """Possible keyword arguments for .select()."""
 
-    join: t.Optional[list[Expression]]
-    left: t.Optional[list[Expression]]
+    join: t.Optional[t.Sequence[Expression | Table]]
+    left: t.Optional[t.Sequence[Expression | Table]]
     orderby: "OrderBy | t.Iterable[OrderBy] | None"
     groupby: "GroupBy | t.Iterable[GroupBy] | None"
     having: "Having | None"

@@ -170,11 +170,23 @@ class Tagged(TypedTable):
     post: Post
 ```
 
-Instead of a `condition`, it is recommended to define an `on`. Using a condition is possible, but could lead to pydal
-generating a `CROSS JOIN` instead of a `LEFT JOIN`, which is bad for performance.
+Instead of a `condition`, it is recommended to define an `on`. Using a condition is possible too:
+`condition=lambda tag, post: (Tagged.tag == tag.id) & (Tagged.post == post.id)`. On a left join the pivot table is then
+joined together with the related table.
 In this example, `Tag` is connected to `Post` and vice versa via the `Tagged` table.
 It is recommended to use the tables received as arguments from the lambda (e.g. `tag.on` instead of `Tag.on` directly),
 since these use aliases under the hood, which prevents conflicts when joining the same table multiple times.
+
+A relationship with `on` is a left join, unless you ask for an inner join with `join="inner"` or
+`.join("tags", method="inner")`. Then all joins in its list are inner joins, so only rows with a match are left.
+
+> **BREAKING after 6.1.4:**
+>
+> - `join="inner"` and `method="inner"` were ignored for relationships with `on`, so rows without a match were included;
+> - a left joined `condition` through a pivot table used to combine every row with every row of the pivot table. No rows
+>   came back at all when the pivot table was empty, and `where(Post.id == None)` also gave tags that do have posts;
+> - `Tagged.join("tag.posts")` now loads all posts of the tag, not only the one of that `Tagged` row (or none). This is about
+>   a `condition` or `condition_and` that compares the table that the query starts with to both sides of the join.
 
 ## Lazy Loading and Explicit Relationships
 
