@@ -2,6 +2,22 @@
 
 <!--next-version-placeholder-->
 
+## v7.0.0 (2026-12-24)
+
+### Fix
+* **mixins:** leave out readable=False fields in model_dump() and schemas
+
+### Breaking Changes
+* **joins:** apply all join options, and count what a query returns
+* **async:** pass context variables to worker threads and join nested sessions
+* **cli:** use the project's own configuration
+
+### Documentation
+* **performance:** document bulk inserts and fast paths
+
+### Performance
+* **parse:** decide once per column how to parse selected rows
+
 ## v6.1.4 (2026-12-17)
 
 ### Fixes
