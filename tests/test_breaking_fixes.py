@@ -1,6 +1,7 @@
 """Tests for fixes that existing code can notice. The docs mark each of them as BREAKING."""
 
 import asyncio
+import contextlib
 import contextvars
 import os
 import sqlite3
@@ -506,6 +507,33 @@ def test_a_session_belongs_to_one_task(events: t.Any, monkeypatch: pytest.Monkey
     asyncio.run(asyncio.wait_for(main(), 20))
     db.rollback()
     assert [row.tag for row in events.collect()] == ["mine"]
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_session_in_use_cannot_join_another_tasks_session(events: t.Any, joined: bool) -> None:
+    db = events._db
+
+    async def enter(session: t.Any) -> None:
+        async with db.session() as own:
+            with pytest.raises(RuntimeError, match="in use by another task"):
+                async with session:
+                    pass  # pragma: no cover
+            await events.insert_async(tag="undone")
+            await own.rollback()
+
+    async def main() -> None:
+        shared = db.session()
+        async with db.session() if joined else contextlib.nullcontext(), shared:
+            await asyncio.create_task(enter(shared))
+            await shared.run_sync(events.insert, tag="kept")
+            async with shared:  # its own task can still enter it again
+                await shared.run_sync(events.insert, tag="nested")
+            await shared.commit()
+        assert len(db._async_workers._idle) == db._async_workers._created
+
+    asyncio.run(asyncio.wait_for(main(), 20))
+    db.rollback()
+    assert [row.tag for row in events.orderby(events.id)] == ["kept", "nested"]
 
 
 # --- migrations ---

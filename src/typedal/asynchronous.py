@@ -464,13 +464,15 @@ class AsyncSession:
 
     async def __aenter__(self) -> "AsyncSession":
         """Bind this session to the current task, or join an outer one for the same database."""
-        if outer := current_session(self._db):
+        outer = current_session(self._db)
+        if self._joined and outer is not (self._outer or self):
+            # check this before joining `outer`, which would move the other task's statements to our transaction.
+            raise RuntimeError("This session is in use by another task. Open a session with db.session() in each task")
+
+        if outer:
             # nested `async with db.session()` in one task: one transaction, not two.
             self._joined.append(outer)
             return outer
-
-        if self._joined:
-            raise RuntimeError("This session is in use by another task. Open a session with db.session() in each task")
 
         sessions = dict(ACTIVE_SESSIONS.get({}))
         sessions[id(self._db)] = SessionBinding(self, asyncio.current_task())
