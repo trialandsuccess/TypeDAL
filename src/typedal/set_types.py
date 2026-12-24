@@ -12,12 +12,14 @@ import operator
 import typing as t
 from dataclasses import dataclass
 
+from pydal.objects import Expression as PydalExpression
+from pydal.objects import Query as PydalQuery
 from pydal.objects import Set
 
 if t.TYPE_CHECKING:
     from pydal import DAL
 
-    from .types import Field, OpRow, PrimaryKey, Query, Table, UpsertKeyValue
+    from .types import Expression, Field, OpRow, PrimaryKey, Query, Table, UpsertKeyValue
 
 
 @dataclass
@@ -71,6 +73,28 @@ def ids_query(table: Table, ids: list[PrimaryKey]) -> Query:
 def affected_set(table: Table, ids: list[PrimaryKey]) -> AffectedSet:
     """After-hooks must still see rows that no longer match a common filter."""
     return AffectedSet(table._db, ids_query(table, ids), ids)
+
+
+def as_query(db: DAL, condition: Expression) -> Query:
+    """
+    Turn an expression, such as a `sql_expression()`, into a Query that can be combined with others.
+
+    It is put between parentheses, since it can contain an OR. And `|` on an Expression means the comma of an ORDER BY.
+    """
+
+    def grouped(raw: Expression, query_env: dict[str, t.Any] | None = None) -> str:
+        return f"({db._adapter.expand(raw, query_env=query_env or {})})"
+
+    return PydalQuery(db, grouped, condition)
+
+
+def is_raw_sql(condition: object) -> bool:
+    """Whether this is an expression with SQL as text, which PyDAL doesn't put between parentheses."""
+    return (
+        isinstance(condition, PydalExpression)
+        and not isinstance(condition, PydalQuery)
+        and getattr(condition.op, "__name__", None) == "raw"
+    )
 
 
 class UpdateSet(Set):

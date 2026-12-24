@@ -87,10 +87,16 @@ In pydal, this is the part that would be in `db(...)`.
 Can be used in multiple ways:
 
 - `.where(query)` -> with a direct query such as `query = (Table.id == 5)`
-- `.where(lambda table: table.id == 5)` -> with a query via a lambda
+- `.where(lambda table: table.id == 5)` -> with a query via a lambda; return `None` for no condition
 - `.where(id=5)` -> via keyword arguments
 - `.where({"id": 5})` -> via a dictionary (equivalent to keyword args)
 - `.where(Table.field)` -> with a Field directly, checks if field is not null
+
+> **BREAKING after 6.1.4:** what a lambda returns always counts, except `None`.
+> - `False` matches nothing. It used to be ignored, so `lambda row: flag and row.x == 1` gave every row when `flag` was
+>   `False`. Write `lambda row: row.x == 1 if flag else None` for a filter that is only used when `flag` is set.
+> - Anything that isn't a condition raises a `ValueError`. An empty string, `0` or empty list used to be ignored, as in
+>   `lambda row: search and row.name == search`. A string with SQL used to work; use `db.sql_expression()` for that.
 
 When using multiple `.where()` calls, they will be ANDed together:
 `.where(lambda table: table.id == 5).where(active=True)` equals `(table.id == 5) & (table.active == True)`
@@ -157,6 +163,11 @@ Person.where(expr).collect()
 ```
 
 Expressions can be used in `where()`, `select()`, `orderby()`, and other query methods.
+
+> **BREAKING after 6.1.4:** a raw expression is kept together (between parentheses) when it is combined with other
+> conditions. `.where(owner=1).where(db.sql_expression("a OR b"))` now means `owner = 1 AND (a OR b)`, also for `update()`
+> and `delete()`, in `condition_and=` and in `db(query & expression)`. It used to mean `(owner = 1 AND a) OR b`. The
+> text of the generated SQL changes too.
 
 ### join
 
@@ -225,6 +236,11 @@ builder.where(lambda article, reviewer: reviewer.name == "ann")
 ```
 
 `delete()` and `update()` ignore joins, so they refuse a builder with such a lambda.
+
+> **BREAKING after 6.1.4:** `delete()` and `update()` on a query builder only write the rows of its `limitby`, in the order of
+> its `orderby`: the same rows that `collect()` gives, so an inner join counts for the limit. The limit used to be ignored,
+> so every matching row was written. A builder with `groupby` or `having` raises
+> a `ValueError`, as those can't be applied to a write. `_delete()` and `_update()` select the ids for a limit too.
 
 If you want a second, independent copy of a joined table, `cross_join(Article)` makes it explicit: the table name
 then means that copy, not the joined one.

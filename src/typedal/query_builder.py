@@ -34,6 +34,7 @@ from .helpers import (
     throw,
 )
 from .pydal_compat import inline_sql
+from .set_types import as_query
 from .tables import TableMeta, TypedTable, _TypedTable, stock_hydration
 from .types import (
     AnyDict,
@@ -528,7 +529,7 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
             if isinstance(query_part, Field) or is_typed_field(query_part):
                 subquery |= query_part != None
             elif isinstance(query_part, (Query, Expression)):
-                subquery |= t.cast(Query, query_part)
+                subquery |= self._as_condition(query_part)
             elif isinstance(query_part, dict):
                 subsubquery = DummyQuery()
                 for field, value in query_part.items():
@@ -537,12 +538,28 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
                     # DummyQuery is falsy, so reaching here means it became a Query.
                     subquery |= t.cast(Query, subsubquery)
             elif callable(query_part):
-                if result := query_part(self.model, *self._bind_joined_tables(query_part, joined)):
-                    subquery |= t.cast(Query, result)
+                result = query_part(self.model, *self._bind_joined_tables(query_part, joined))
+                if result is not None:
+                    subquery |= self._as_condition(result)
             else:
                 raise ValueError(f"Unexpected query type ({type(query_part)}).")
 
         return subquery
+
+    def _as_condition(self, value: t.Any) -> Query:
+        """A condition given to where(), or returned by its lambda, as a Query that can be combined with others."""
+        if isinstance(value, Query):
+            return value
+        elif isinstance(value, Expression):
+            return as_query(self._get_db(), value)
+        elif isinstance(value, bool):
+            table_id = self._ensure_table_defined()._id
+            return table_id != None if value else table_id.belongs([])
+
+        raise ValueError(
+            f"A where() lambda returned {value!r} ({type(value)}) instead of a condition. "
+            f"Return None for no condition, for example `lambda row: row.name == name if name else None`."
+        )
 
     def _bind_joined_tables(self, fn: t.Callable[..., t.Any], joined: dict[str, Table]) -> list[Table]:
         """Look up the joined tables that a where() lambda asks for, by the names of its extra arguments."""
@@ -766,11 +783,28 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         The query for delete and update, which ignore joins.
 
         A where() lambda that asks for joined tables only filters through those joins, so leaving it out would
-        delete or update more rows than asked for.
+        delete or update more rows than asked for. The same goes for `groupby` and `having`. A `limitby` is applied (in
+        the order of `orderby`) by selecting the ids first.
         """
         if self.deferred_queries:
             raise ValueError("delete() and update() can't use where() lambdas that ask for joined relationships")
-        return self.query
+        if refused := [option for option in ("groupby", "having") if self.select_kwargs.get(option)]:
+            raise ValueError(f"delete() and update() can't be combined with {' and '.join(refused)}")
+
+        if not self.select_kwargs.get("limitby"):
+            return self.query
+
+        table_id = self._ensure_table_defined()._id
+        # through the same steps as collect(), so joins that decide which rows are in the limit count as well
+        limited = self._extend()
+        limited.select_args = [table_id]
+        query, _, select_kwargs = limited._before_query({}, add_id=False)
+        if "limitby" not in select_kwargs:
+            # it is in a subquery already, because of a relationship; no need for a row per related record then
+            select_kwargs.pop("orderby", None)
+            select_kwargs["distinct"] = True
+        rows = self._get_db()(query).select(table_id, **select_kwargs)
+        return self.query & table_id.belongs(list(dict.fromkeys(row[table_id] for row in rows)))
 
     def delete(self) -> list[int]:
         """
@@ -778,12 +812,13 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         require_permission(self._permissions, "delete")
         db = self._get_db()
-        selection = db(self._mutation_query())
+        query = self._mutation_query()
+        selection = db(query)
         if plain_rows(selection):
             removed_ids = t.cast(list[int], selection.select("id", processor=first_column))
         else:  # custom set, adapter, Row or Rows: let them build the ids, as before
             removed_ids = [_.id for _ in selection.select("id")]
-        if db(self._mutation_query()).delete():
+        if db(query).delete():
             # success!
             return removed_ids
 
@@ -800,7 +835,6 @@ class QueryBuilder[T_MetaInstance: _TypedTable](Select):
         """
         Based on the current query, update `fields` and return a list of updated IDs.
         """
-        # todo: limit?
         require_permission(self._permissions, "update")
         db = self._get_db()
         rows = t.cast(UpdateSet, db(self._mutation_query()))

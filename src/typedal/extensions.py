@@ -4,11 +4,13 @@ Instance-local extensions TypeDAL installs on each database's PyDAL adapter.
 They patch only that adapter and its dialect, never PyDAL's global registrations.
 """
 
+import functools
 import typing as t
 from decimal import Decimal, InvalidOperation
 
 from .parsing import install_parse
-from .pydal_compat import BaseAdapter
+from .pydal_compat import BaseAdapter, SQLDialect
+from .set_types import as_query, is_raw_sql
 from .updates import install_update
 from .upsert import install_upsert
 
@@ -84,9 +86,29 @@ def _install_bind_guard(adapter: BaseAdapter) -> None:
         compiler._adapt_for_bind = guarded
 
 
+def install_raw_condition_guard(adapter: BaseAdapter) -> None:
+    """
+    Keep a raw condition (`sql_expression()`) together when it is combined with another one, on this dialect only.
+
+    The raw SQL can contain an OR, so it gets parentheses of its own: `(x AND (a OR b))`.
+    """
+    dialect = adapter.dialect
+    if not isinstance(dialect, SQLDialect):  # pragma: no cover - TypeDAL's tests only use SQL databases
+        return
+    both = dialect._and
+
+    @functools.wraps(both)
+    def _and(first: t.Any, second: t.Any, query_env: dict[str, t.Any] | None = None) -> str:
+        first, second = (as_query(adapter.db, part) if is_raw_sql(part) else part for part in (first, second))
+        return t.cast(str, both(first, second, query_env=query_env or {}))
+
+    setattr(dialect, "_and", _and)
+
+
 def install_extensions(adapter: BaseAdapter) -> None:
-    """Install the decimal guard, the upsert and affected-ID update extensions and the row parser on `adapter`."""
+    """Install the guards, the upsert and affected-ID update extensions and the row parser on `adapter`."""
     install_decimal_guard(adapter)
+    install_raw_condition_guard(adapter)
     install_upsert(adapter)
     install_update(adapter)
     install_parse(adapter)
